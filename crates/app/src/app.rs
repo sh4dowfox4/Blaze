@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use eframe::egui;
 use stl_core::{Command, Config, Core};
 
 use crate::screens;
+use crate::season_config::SEASON_MANIFEST_URL;
 use crate::state::{Account, Screen, State};
 use crate::theme;
 
@@ -19,9 +21,6 @@ pub struct App {
     skin_tx: Sender<(String, std::result::Result<Vec<u8>, String>)>,
     skin_rx: Receiver<(String, std::result::Result<Vec<u8>, String>)>,
     skin_texture: Option<(String, egui::TextureHandle)>,
-    background_texture: Option<(String, egui::TextureHandle)>,
-    background_source: Option<(String, image::DynamicImage)>,
-    background_cache_key: Option<String>,
     base_style: egui::Style,
 }
 
@@ -34,9 +33,7 @@ enum SidebarAction {
 
 impl App {
     pub fn new(ctx: egui::Context, data: PathBuf) -> Result<Self> {
-        // Keep an immutable copy of the launcher theme. User-selected opacity
-        // and font scaling are always derived from this base style, never from
-        // a style already modified on a previous frame.
+        // Keep a stable copy of the stock dark theme for each UI frame.
         let base_style = (*ctx.style_of(egui::Theme::Dark)).clone();
         // Coalesces bursts of game output into one repaint per frame or so.
         let notify_ctx = ctx.clone();
@@ -45,6 +42,12 @@ impl App {
         let (skin_tx, skin_rx) = mpsc::channel();
         #[allow(unused_mut)]
         let mut state = State::default();
+        if !SEASON_MANIFEST_URL.trim().is_empty() {
+            state.season_loading = true;
+            core.send(Command::LoadSeasonManifest(
+                SEASON_MANIFEST_URL.to_owned(),
+            ));
+        }
         #[cfg(feature = "test-launch")]
         {
             state.nickname = "Tester".into();
@@ -56,9 +59,6 @@ impl App {
             skin_tx,
             skin_rx,
             skin_texture: None,
-            background_texture: None,
-            background_source: None,
-            background_cache_key: None,
             base_style,
         })
     }
@@ -174,70 +174,291 @@ impl App {
         }
     }
 
-    fn sync_background(&mut self, ctx: &egui::Context) {
-        let path = self.state.settings.background_path.clone();
-        let key = format!(
-            "{}|{:.3}|{:.3}",
-            path.clone().unwrap_or_default(),
-            self.state.settings.background_blur,
-            self.state.settings.background_brightness,
-        );
-        if self.background_cache_key.as_deref() == Some(key.as_str()) {
-            return;
-        }
-
-        self.background_cache_key = Some(key.clone());
-        self.background_texture = None;
-        let Some(path) = path else {
-            self.background_source = None;
-            return;
-        };
-
-        // Decode the selected file only once. While the user drags blur or
-        // brightness sliders, reuse this reduced source image instead of
-        // repeatedly reading and decoding a potentially huge wallpaper.
-        let source_needs_reload = self
-            .background_source
+    fn show_season_progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = self
+            .state
+            .job
             .as_ref()
-            .is_none_or(|(cached_path, _)| cached_path != &path);
-        if source_needs_reload {
-            let Ok(bytes) = std::fs::read(&path) else {
-                self.background_source = None;
-                return;
-            };
-            let Ok(image) = image::load_from_memory(&bytes) else {
-                self.background_source = None;
-                return;
-            };
-            let image = image.thumbnail(1920, 1080);
-            self.background_source = Some((path.clone(), image));
-        }
-
-        let Some((_, source)) = self.background_source.as_ref() else {
+            .filter(|job| job.kind == stl_core::JobKind::SeasonInstall)
+        else {
             return;
         };
-        let mut image = source.clone();
-        let blur = self.state.settings.background_blur;
-        if blur > 0.1 {
-            image = image::DynamicImage::ImageRgba8(
-                image::imageops::blur(&image.to_rgba8(), blur),
-            );
-        }
 
-        let brightness = self.state.settings.background_brightness;
-        let mut rgba = image.to_rgba8();
-        for pixel in rgba.pixels_mut() {
-            for channel in 0..3 {
-                pixel[channel] = (pixel[channel] as f32 * brightness)
-                    .clamp(0.0, 255.0) as u8;
+        let stage = job.stage.to_owned();
+        let fallback_name = self.state.instance_name(&job.instance);
+        let instance_name = self
+            .state
+            .season_manifest
+            .as_ref()
+            .map(|manifest| manifest.season.name.as_str())
+            .unwrap_or(fallback_name)
+            .to_owned();
+        let result = job.result.as_ref().map(|result| match result {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        });
+        let job_finished = result.is_some();
+        let job_succeeded = matches!(&result, Some(Ok(())));
+        let logs: Vec<String> = self.state.job_logs.iter().rev().take(8).cloned().collect();
+        let game_progress = self.core.progress();
+        let content_progress = self.core.season_content_progress();
+        let is_russian = self.state.settings.language == "ru";
+        let game_label = self
+            .state
+            .season_manifest
+            .as_ref()
+            .map(|manifest| match manifest.season.loader.kind {
+                stl_core::SeasonLoaderKind::Vanilla => "Vanilla",
+                stl_core::SeasonLoaderKind::Fabric => "Fabric",
+                stl_core::SeasonLoaderKind::Forge => "Forge",
+                stl_core::SeasonLoaderKind::NeoForge => "NeoForge",
+            })
+            .unwrap_or("mod loader");
+        let game_label = format!("Minecraft + {game_label}");
+        let stage_label = if is_russian {
+            match stage.as_str() {
+                "Starting" => "Подготовка установки".to_owned(),
+                "Installing Minecraft and mod loader" => {
+                    "Загрузка Minecraft и загрузчика".to_owned()
+                }
+                "Downloading season mods and configuration" => {
+                    "Загрузка модов и конфигурации".to_owned()
+                }
+                "Downloading season icon" => "Загрузка иконки сезона".to_owned(),
+                "Finishing season setup" => "Завершение установки".to_owned(),
+                other => other.to_owned(),
             }
+        } else {
+            stage.clone()
+        };
+        let game_complete = job_succeeded
+            || matches!(
+                stage.as_str(),
+                "Downloading season mods and configuration"
+                    | "Downloading season icon"
+                    | "Finishing season setup"
+            );
+        let content_complete = job_succeeded
+            || matches!(
+                stage.as_str(),
+                "Downloading season icon" | "Finishing season setup"
+            );
+        let game_active = !job_finished && stage == "Installing Minecraft and mod loader";
+        let content_active =
+            !job_finished && stage == "Downloading season mods and configuration";
+        let finalization_active = !job_finished
+            && matches!(
+                stage.as_str(),
+                "Downloading season icon" | "Finishing season setup"
+            );
+        let finalization_complete = job_succeeded;
+        let mut cancel_clicked = false;
+        let mut close_clicked = false;
+
+        egui::Area::new(egui::Id::unique("season-install-progress"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(350.0);
+                        ui.horizontal(|ui| {
+                            ui.heading(if is_russian {
+                                "Установка сезона"
+                            } else {
+                                "Installing server season"
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new(&instance_name).weak());
+                                },
+                            );
+                        });
+                        ui.label(egui::RichText::new(&stage_label).color(theme::WARNING));
+                        ui.add_space(8.0);
+
+                        draw_progress_row(
+                            ui,
+                            &game_label,
+                            &game_progress,
+                            game_active,
+                            game_complete,
+                            if is_russian { "файлов" } else { "files" },
+                            false,
+                            is_russian,
+                        );
+                        ui.add_space(8.0);
+                        draw_progress_row(
+                            ui,
+                            if is_russian {
+                                "Моды и конфигурация"
+                            } else {
+                                "Mods and configuration"
+                            },
+                            &content_progress,
+                            content_active,
+                            content_complete,
+                            if is_russian { "архивов" } else { "archives" },
+                            true,
+                            is_russian,
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(if is_russian {
+                                "Иконка и завершение"
+                            } else {
+                                "Icon and final setup"
+                            })
+                            .strong(),
+                        );
+                        let final_fraction = if finalization_complete { 1.0 } else { 0.0 };
+                        ui.add(
+                            egui::ProgressBar::new(final_fraction)
+                                .animate(finalization_active && !finalization_complete)
+                                .show_percentage(),
+                        );
+
+                        if !logs.is_empty() {
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(if is_russian {
+                                    "Журнал установки"
+                                } else {
+                                    "Installation log"
+                                })
+                                .strong(),
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(105.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in logs.iter().rev() {
+                                        ui.label(egui::RichText::new(line).small().weak());
+                                    }
+                                });
+                        }
+
+                        if let Some(result) = result {
+                            ui.add_space(10.0);
+                            match result {
+                                Ok(()) => {
+                                    ui.colored_label(theme::accent(), if is_russian {
+                                        "Сезон установлен"
+                                    } else {
+                                        "Season installed successfully"
+                                    });
+                                }
+                                Err(error) => {
+                                    ui.colored_label(theme::ERROR, error);
+                                }
+                            }
+                            if ui
+                                .button(if is_russian { "Закрыть" } else { "Close" })
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        } else {
+                            ui.add_space(10.0);
+                            if ui
+                                .button(if is_russian {
+                                    "Отменить установку"
+                                } else {
+                                    "Cancel installation"
+                                })
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        }
+                    });
+            });
+
+        if cancel_clicked {
+            self.core.send(stl_core::Command::CancelJob);
         }
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        self.background_texture = Some((
-            key,
-            ctx.load_texture("launcher-background", color, egui::TextureOptions::LINEAR),
-        ));
+        if close_clicked {
+            self.state.job = None;
+            self.state.job_logs.clear();
+        }
+    }
+}
+
+fn draw_progress_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    progress: &stl_core::Progress,
+    active: bool,
+    complete: bool,
+    item_unit: &str,
+    per_item_bytes: bool,
+    is_russian: bool,
+) {
+    let files_done = progress.files_done.load(Ordering::Relaxed);
+    let files_total = progress.files_total.load(Ordering::Relaxed);
+    let bytes_done = progress.bytes_done.load(Ordering::Relaxed);
+    let bytes_total = progress.bytes_total.load(Ordering::Relaxed);
+
+    ui.label(egui::RichText::new(label).strong());
+    let fraction = if complete {
+        Some(1.0)
+    } else if per_item_bytes && files_total > 0 && bytes_total > 0 {
+        let current_item = (bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0);
+        Some(((files_done as f32 + current_item) / files_total as f32).clamp(0.0, 1.0))
+    } else if !per_item_bytes && bytes_total > 0 {
+        Some((bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0))
+    } else if active {
+        None
+    } else if files_total > 0 {
+        Some((files_done as f32 / files_total as f32).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+
+    if let Some(fraction) = fraction {
+        ui.add(egui::ProgressBar::new(fraction).show_percentage());
+    } else if active {
+        ui.add(egui::ProgressBar::new(0.0).animate(true));
+    } else {
+        ui.add(egui::ProgressBar::new(0.0));
+    }
+
+    if files_total > 0 {
+        let detail = if bytes_total > 0 {
+            format!(
+                "{files_done}/{files_total} · {:.1}/{:.1} MB",
+                bytes_done as f64 / 1_048_576.0,
+                bytes_total as f64 / 1_048_576.0
+            )
+        } else {
+            format!("{files_done}/{files_total} {item_unit}")
+        };
+        ui.label(egui::RichText::new(detail).small().weak());
+    } else if complete {
+        ui.label(
+            egui::RichText::new(if is_russian { "Готово" } else { "Complete" })
+                .small()
+                .weak(),
+        );
+    } else if active {
+        ui.label(
+            egui::RichText::new(if is_russian {
+                "Подготовка..."
+            } else {
+                "Preparing..."
+            })
+            .small()
+            .weak(),
+        );
+    } else {
+        ui.label(
+            egui::RichText::new(if is_russian { "Ожидание" } else { "Waiting" })
+                .small()
+                .weak(),
+        );
     }
 }
 
@@ -506,9 +727,7 @@ fn sidebar(
                 } else {
                     theme::SURFACE
                 };
-                let fill = base_fill.gamma_multiply(
-                    state.settings.button_opacity.clamp(0.15, 1.0),
-                );
+                let fill = base_fill;
                 let row = egui::Frame::new()
                     .fill(fill)
                     .stroke(egui::Stroke::new(
@@ -616,7 +835,6 @@ impl eframe::App for App {
             }
         }
         self.sync_skin(ctx);
-        self.sync_background(ctx);
         if self.state.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -624,35 +842,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let [accent_r, accent_g, accent_b, accent_a] = self.state.settings.accent_color;
-        theme::set_accent(egui::Color32::from_rgba_unmultiplied(
-            accent_r, accent_g, accent_b, accent_a,
-        ));
-        // UI controls can change settings during the previous immediate-mode
-        // frame; synchronize now so background updates are visible at once.
-        self.sync_background(&ctx);
-
+        // Keep the launcher on the stock dark theme.
         let mut style = self.base_style.clone();
-        let font_scale = (self.state.settings.font_size / 15.0).clamp(0.85, 1.35);
-        for (_, font) in style.text_styles.iter_mut() {
-            font.size *= font_scale;
-        }
         style.spacing.item_spacing = egui::vec2(12.0, 12.0);
         style.spacing.button_padding = egui::vec2(15.0, 9.0);
         style.spacing.interact_size.y = 36.0;
-        let opacity = self.state.settings.button_opacity.clamp(0.15, 1.0);
-        let accent = theme::accent();
-        style.visuals.selection.bg_fill = accent.gamma_multiply(0.28);
-        style.visuals.selection.stroke = egui::Stroke::new(1.0, accent);
-        style.visuals.widgets.active.bg_fill = accent.gamma_multiply(0.35);
-        style.visuals.widgets.inactive.bg_fill = style.visuals.widgets.inactive.bg_fill
-            .gamma_multiply(opacity);
-        style.visuals.widgets.hovered.bg_fill = style.visuals.widgets.hovered.bg_fill
-            .gamma_multiply(opacity);
-        style.visuals.widgets.active.bg_fill = style.visuals.widgets.active.bg_fill
-            .gamma_multiply(opacity);
-        style.visuals.selection.bg_fill = style.visuals.selection.bg_fill
-            .gamma_multiply(opacity);
         ctx.set_style_of(egui::Theme::Dark, style);
         let height = ui.available_height();
         ui.horizontal(|root| {
@@ -709,23 +903,6 @@ impl eframe::App for App {
                 egui::vec2(content_width, height),
                 egui::Layout::top_down(egui::Align::Min),
                 |content| {
-                    if let Some((_, texture)) = &self.background_texture {
-                        let rect = content.max_rect();
-                        content.painter().image(
-                            texture.id(),
-                            rect,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
-                            egui::Color32::WHITE,
-                        );
-                        content.painter().rect_filled(
-                            rect,
-                            0.0,
-                            egui::Color32::from_black_alpha(72),
-                        );
-                    }
                     egui::Frame::new()
                         .fill(egui::Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::symmetric(22, 18))
@@ -774,6 +951,8 @@ impl eframe::App for App {
                 },
             );
         });
+
+        self.show_season_progress(&ctx);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

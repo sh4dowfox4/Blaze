@@ -104,6 +104,9 @@ pub(crate) fn launch_spec(
     let mut args: Vec<String> = plan.jvm_args.iter().map(fill).collect();
     args.push(plan.main_class.clone());
     args.extend(plan.game_args.iter().map(fill));
+
+    append_server_quick_play_args(&mut args, instance);
+
     let mut secrets = Vec::new();
     if player.demo {
         args.push("--demo".into());
@@ -117,4 +120,56 @@ pub(crate) fn launch_spec(
         cwd: game_dir,
         secrets,
     })
+}
+
+
+/// Adds Minecraft Quick Play arguments only to server-season instances.
+fn append_server_quick_play_args(args: &mut Vec<String>, instance: &Instance) {
+    let Some(server_address) = instance
+        .season
+        .as_ref()
+        .and_then(|season| season.server_address.as_deref())
+    else {
+        return;
+    };
+
+    args.push("--quickPlayMultiplayer".into());
+    args.push(server_address.to_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::season::SeasonInstance;
+
+    #[test]
+    fn adds_quick_play_only_for_server_season_instances() {
+        let mut instance = Instance::default();
+        instance.season = Some(SeasonInstance {
+            id: "season-7".into(),
+            revision: 1,
+            server_address: Some("play.example.com:25565".into()),
+        });
+
+        let mut args = Vec::new();
+        append_server_quick_play_args(&mut args, &instance);
+
+        assert_eq!(
+            args,
+            vec![
+                "--quickPlayMultiplayer".to_owned(),
+                "play.example.com:25565".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn personal_instances_do_not_receive_quick_play_args() {
+        let instance = Instance::default();
+        let mut args = Vec::new();
+
+        append_server_quick_play_args(&mut args, &instance);
+
+        assert!(args.is_empty());
+    }
 }

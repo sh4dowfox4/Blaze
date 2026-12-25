@@ -1,59 +1,11 @@
 use eframe::egui;
 use stl_core::{Command, Core};
 
-use crate::state::{SettingsTab, State};
-use crate::theme;
+use crate::state::State;
 
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core, ctx: &egui::Context) {
     let is_russian = state.settings.language == "ru";
-
-    // The page title is rendered by the app header. These are the two inner tabs.
-    ui.horizontal(|ui| {
-        let available_width = ui.available_width();
-        let tab_width = ((available_width - 10.0) / 2.0).max(150.0);
-        let inactive_fill = ui.style().visuals.widgets.inactive.bg_fill;
-
-        let launcher_label = if is_russian { "Лаунчер" } else { "Launcher" };
-        let launcher_fill = if state.settings_tab == SettingsTab::Launcher {
-            theme::accent().gamma_multiply(0.22)
-        } else {
-            inactive_fill
-        };
-        let launcher_button = egui::Button::new(egui::RichText::new(launcher_label).strong())
-            .fill(launcher_fill);
-
-        if ui.add_sized([tab_width, 38.0], launcher_button).clicked() {
-            state.settings_tab = SettingsTab::Launcher;
-        }
-
-        let customization_label = if is_russian {
-            "Кастомизация"
-        } else {
-            "Customization"
-        };
-        let customization_fill = if state.settings_tab == SettingsTab::Customization {
-            theme::accent().gamma_multiply(0.22)
-        } else {
-            inactive_fill
-        };
-        let customization_button =
-            egui::Button::new(egui::RichText::new(customization_label).strong())
-                .fill(customization_fill);
-
-        if ui
-            .add_sized([tab_width, 38.0], customization_button)
-            .clicked()
-        {
-            state.settings_tab = SettingsTab::Customization;
-        }
-    });
-
-    ui.add_space(18.0);
-
-    match state.settings_tab {
-        SettingsTab::Launcher => launcher_settings(ui, state, core, ctx, is_russian),
-        SettingsTab::Customization => crate::screens::customization::show(ui, state, core),
-    }
+    launcher_settings(ui, state, core, ctx, is_russian);
 }
 
 fn section<R>(

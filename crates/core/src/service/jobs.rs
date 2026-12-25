@@ -8,8 +8,231 @@ use stl_fetch::{Downloader, Progress};
 use tokio_util::sync::CancellationToken;
 
 use super::{Event, JobKind, Shared};
+use crate::instance::{Instance, Loader, LoaderKind};
 use crate::player::Player;
-use crate::instance::LoaderKind;
+use crate::season::{self, SeasonInstance, SeasonLoaderKind, SeasonManifest};
+
+pub(super) fn load_season_manifest(shared: Arc<Shared>, url: String) {
+    if url.trim().is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let fetched = async {
+            let manifest = shared.client.get_json::<SeasonManifest>(&url).await?;
+            manifest.validate()?;
+            stl_fetch::write_json(&shared.layout.season_manifest(), &manifest)?;
+            Ok::<_, anyhow::Error>(manifest)
+        }
+        .await;
+
+        let (manifest, error) = match fetched {
+            Ok(manifest) => (Some(manifest), None),
+            Err(network_error) => {
+                let cached = stl_fetch::read_json::<SeasonManifest>(
+                    &shared.layout.season_manifest(),
+                );
+                match cached {
+                    Ok(manifest) if manifest.validate().is_ok() => (
+                        Some(manifest),
+                        Some(format!("Using the saved server season: {network_error:#}")),
+                    ),
+                    _ => (None, Some(format!("Cannot load server season: {network_error:#}"))),
+                }
+            }
+        };
+
+        shared.emit(Event::SeasonManifestLoaded { manifest, error });
+    });
+}
+
+pub(super) fn install_season(shared: Arc<Shared>, manifest: SeasonManifest) {
+    if let Err(error) = manifest.validate() {
+        shared.emit(Event::Error(format!("Invalid season manifest: {error:#}")));
+        return;
+    }
+
+    let id = season::instance_id(&manifest.season.id);
+    let cancel = CancellationToken::new();
+    {
+        let mut job = shared.job.lock().unwrap();
+        let game = shared.game.lock().unwrap();
+        if job.is_some() || game.is_some() {
+            drop((job, game));
+            shared.emit(Event::Error(
+                "Stop the current task or game before installing a season.".into(),
+            ));
+            return;
+        }
+        *job = Some((id.clone(), cancel.clone()));
+    }
+
+    *shared.progress.lock().unwrap() = Arc::new(Progress::default());
+    *shared.season_content_progress.lock().unwrap() = Arc::new(Progress::default());
+    shared.emit(Event::JobStarted {
+        instance: id.clone(),
+        kind: JobKind::SeasonInstall,
+    });
+
+    tokio::spawn(async move {
+        let result = install_season_files(&shared, &id, &manifest, cancel.clone()).await;
+        *shared.job.lock().unwrap() = None;
+        let result = result.map_err(|error| {
+            let message = if cancel.is_cancelled() {
+                "Cancelled.".to_owned()
+            } else {
+                format!("{error:#}")
+            };
+            shared.logger.log(&format!("season install {id}: {message}"));
+            message
+        });
+
+        if result.is_ok() {
+            shared.send_instances();
+        }
+        shared.emit(Event::JobFinished(result));
+    });
+}
+
+async fn install_season_files(
+    shared: &Arc<Shared>,
+    instance_id: &str,
+    manifest: &SeasonManifest,
+    cancel: CancellationToken,
+) -> Result<usize> {
+    let season = &manifest.season;
+    let instance_dir = shared.layout.instance(instance_id);
+    tokio::fs::create_dir_all(&instance_dir).await?;
+
+    let mut instance = if instance_dir.join("instance.json").is_file() {
+        let existing = crate::instance::load(&shared.layout, instance_id)?;
+        let belongs_to_season = existing
+            .season
+            .as_ref()
+            .is_some_and(|metadata| metadata.id == season.id);
+        if !belongs_to_season {
+            bail!("season instance id is already used by another instance");
+        }
+        existing
+    } else {
+        Instance::default()
+    };
+    instance.id = instance_id.to_owned();
+    instance.name = season.name.clone();
+    instance.version = season.minecraft.version.clone();
+    instance.loader = match season.loader.kind {
+        SeasonLoaderKind::Vanilla => Loader::Vanilla,
+        SeasonLoaderKind::Fabric => Loader::Fabric {
+            version: season.loader.version.clone().unwrap_or_default(),
+        },
+        SeasonLoaderKind::Forge => Loader::Forge {
+            version: season.loader.version.clone().unwrap_or_default(),
+        },
+        SeasonLoaderKind::NeoForge => Loader::NeoForge {
+            version: season.loader.version.clone().unwrap_or_default(),
+        },
+    };
+    instance.memory_mb = season.memory.default_mb;
+    instance.java_path = None;
+    instance.icon_path = None;
+    instance.season = Some(SeasonInstance {
+        id: season.id.clone(),
+        revision: season.revision,
+        server_address: season.server_address.clone(),
+    });
+
+    shared.emit(Event::JobLog("Preparing the season instance".into()));
+    shared.emit(Event::JobStage("Installing Minecraft and mod loader"));
+    let plan = tokio::select! {
+        _ = cancel.cancelled() => bail!("season installation cancelled"),
+        plan = shared.planner.plan(&instance, false) => plan?,
+    };
+    if let Some(required_java) = &season.java
+        && plan.java_major != required_java.major
+    {
+        bail!(
+            "season manifest requires Java {}, but Minecraft metadata requires Java {}",
+            required_java.major,
+            plan.java_major
+        );
+    }
+
+    shared.emit(Event::JobLog(format!(
+        "Prepared the Minecraft {} / {} install plan ({} managed files)",
+        season.minecraft.version,
+        season.loader.version.as_deref().unwrap_or("Vanilla"),
+        plan.files.len(),
+    )));
+
+    let downloader = Downloader {
+        client: shared.client.clone(),
+        concurrency: shared.settings.lock().unwrap().concurrency,
+    };
+    let progress = shared.progress.lock().unwrap().clone();
+    let installed_files = crate::engine::install(
+        &plan,
+        &downloader,
+        shared.index.clone(),
+        false,
+        progress,
+        cancel.clone(),
+    )
+    .await?;
+
+    shared.emit(Event::JobLog(format!(
+        "Minecraft and mod loader are ready ({} files downloaded)",
+        installed_files
+    )));
+    shared.emit(Event::JobStage("Downloading season mods and configuration"));
+    let content_progress = shared.season_content_progress.lock().unwrap().clone();
+    let log_shared = shared.clone();
+    let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |message| {
+        log_shared.emit(Event::JobLog(message));
+    });
+    season::install_content(
+        shared.client.inner().clone(),
+        &instance_dir,
+        &season.content,
+        content_progress,
+        cancel.clone(),
+        log,
+    )
+    .await?;
+
+    if let Some(icon_url) = &season.icon_url {
+        shared.emit(Event::JobStage("Downloading season icon"));
+        shared.emit(Event::JobLog("Downloading season icon".into()));
+        let icon_path = instance_dir.join("season-icon");
+        match season::download_icon(
+            shared.client.inner(),
+            icon_url,
+            &icon_path,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(()) => instance.icon_path = Some(icon_path),
+            Err(error) => {
+                shared.emit(Event::JobLog(format!(
+                    "Could not download the season icon: {error:#}"
+                )));
+                shared.emit(Event::Warning(format!(
+                    "Season installed, but its icon could not be downloaded: {error:#}"
+                )));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        bail!("season installation cancelled");
+    }
+
+    shared.emit(Event::JobStage("Finishing season setup"));
+    shared.emit(Event::JobLog("Saving season instance metadata".into()));
+    crate::instance::save(&shared.layout, instance)?;
+    shared.emit(Event::JobLog("Season installation completed".into()));
+    Ok(installed_files + season.content.len())
+}
 
 pub(super) fn load_versions(shared: Arc<Shared>) {
     tokio::spawn(async move {
@@ -95,6 +318,7 @@ async fn run(
     // Game ownership is checked before anything is prepared for a full launch.
     let player = match kind {
         JobKind::Repair => None,
+        JobKind::SeasonInstall => bail!("season installation cannot launch the game"),
         JobKind::Play => {
             shared.emit(Event::JobStage("Checking account"));
             let session = shared.auth.lock().await.session().await?;

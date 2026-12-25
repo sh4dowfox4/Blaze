@@ -33,6 +33,9 @@ impl Layout {
     pub fn settings(&self) -> PathBuf {
         self.root.join("settings.json")
     }
+    pub fn season_manifest(&self) -> PathBuf {
+        self.meta().join("season-manifest.json")
+    }
     pub fn plan(&self, id: &str) -> PathBuf {
         self.meta().join("plans").join(format!("{id}.json"))
     }

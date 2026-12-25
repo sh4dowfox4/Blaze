@@ -1,10 +1,10 @@
 //! What the interface knows, updated from core events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use stl_core::{
-    Event, Instance, InstanceFile, LoaderKind, LoaderVersion, Settings, VersionEntry,
-    VersionKind,
+    Event, Instance, InstanceFile, JobKind, LoaderKind, LoaderVersion, SeasonManifest,
+    Settings, VersionEntry, VersionKind,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -16,13 +16,6 @@ pub enum Screen {
     Editor,
     Log,
     Settings,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum SettingsTab {
-    #[default]
-    Launcher,
-    Customization,
 }
 
 #[derive(Default)]
@@ -39,6 +32,8 @@ pub enum Account {
 }
 
 pub struct Job {
+    pub instance: String,
+    pub kind: JobKind,
     pub stage: &'static str,
     pub result: Option<Result<usize, String>>,
 }
@@ -61,8 +56,10 @@ pub struct State {
     pub account: Account,
     pub sign_in_error: Option<String>,
     pub settings: Settings,
-    pub settings_tab: SettingsTab,
     pub instances: Vec<Instance>,
+    pub season_manifest: Option<SeasonManifest>,
+    pub season_loading: bool,
+    pub season_error: Option<String>,
     pub instance_files: Vec<InstanceFile>,
     pub files_instance: Option<String>,
     pub files_loading: bool,
@@ -77,6 +74,7 @@ pub struct State {
     pub selected_instance: Option<String>,
     pub editor: Editor,
     pub job: Option<Job>,
+    pub job_logs: VecDeque<String>,
     pub running: Option<String>,
     pub exit_code: Option<Option<i32>>,
     pub notice: Option<Notice>,
@@ -114,6 +112,11 @@ impl State {
                 self.files_instance = Some(instance);
                 self.instance_files = files;
                 self.files_loading = false;
+            }
+            Event::SeasonManifestLoaded { manifest, error } => {
+                self.season_manifest = manifest;
+                self.season_error = error;
+                self.season_loading = false;
             }
             Event::Instances(all) => {
                 let selection_missing = self
@@ -160,20 +163,57 @@ impl State {
                 self.account = Account::SignedOut;
                 self.sign_in_error = Some(e);
             }
-            Event::JobStarted { .. } => {
+            Event::JobStarted { instance, kind } => {
+                self.job_logs.clear();
+                if kind == JobKind::SeasonInstall {
+                    self.push_job_log("Starting season installation".into());
+                }
                 self.job = Some(Job {
+                    instance,
+                    kind,
                     stage: "Starting",
                     result: None,
                 });
                 self.notice = None;
-                self.screen = Screen::InstanceDetails;
-            }
-            Event::JobStage(stage) => {
-                if let Some(job) = &mut self.job {
-                    job.stage = stage;
+                if kind != JobKind::SeasonInstall {
+                    self.screen = Screen::InstanceDetails;
                 }
             }
+            Event::JobStage(stage) => {
+                let is_season_job = if let Some(job) = &mut self.job {
+                    job.stage = stage;
+                    job.kind == JobKind::SeasonInstall
+                } else {
+                    false
+                };
+
+                if is_season_job {
+                    self.push_job_log(stage.to_owned());
+                }
+            }
+            Event::JobLog(message) => self.push_job_log(message),
             Event::JobFinished(result) => {
+                let is_season_job = self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.kind == JobKind::SeasonInstall);
+
+                if let Err(message) = &result {
+                    self.notice = Some(Notice {
+                        text: message.clone(),
+                        error: true,
+                    });
+
+                    if is_season_job {
+                        let log_message = if message == "Cancelled." {
+                            "Season installation cancelled".to_owned()
+                        } else {
+                            format!("Season installation failed: {message}")
+                        };
+                        self.push_job_log(log_message);
+                    }
+                }
+
                 if let Some(job) = &mut self.job {
                     job.result = Some(result);
                 }
@@ -192,5 +232,14 @@ impl State {
             Event::Warning(text) => self.notice = Some(Notice { text, error: false }),
             Event::Error(text) => self.notice = error(text),
         }
+    }
+
+    fn push_job_log(&mut self, message: String) {
+        const MAX_JOB_LOG_LINES: usize = 80;
+
+        if self.job_logs.len() == MAX_JOB_LOG_LINES {
+            self.job_logs.pop_front();
+        }
+        self.job_logs.push_back(message);
     }
 }

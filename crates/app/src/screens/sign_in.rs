@@ -26,7 +26,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 if ui
                     .add(theme::primary_with_opacity(
                         label,
-                        state.settings.button_opacity,
+                        1.0,
                     ))
                     .clicked()
                 {

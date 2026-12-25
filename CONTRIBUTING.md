@@ -25,3 +25,7 @@ cargo test --workspace
   unrelated UI cleanup.
 
 Prefer small, reviewable changes over broad rewrites.
+
+The server-focused UI currently uses the stock dark theme. Do not reintroduce
+customization controls unless explicitly requested; keep visual changes scoped
+and avoid changing launch/authentication behavior as part of UI work.

@@ -37,6 +37,7 @@ struct Shared {
     log: Arc<Mutex<LogBuffer>>,
     instance_logs: Mutex<std::collections::HashMap<String, Arc<Mutex<LogBuffer>>>>,
     progress: Mutex<Arc<Progress>>,
+    season_content_progress: Mutex<Arc<Progress>>,
     /// The running download or repair, with the instance it works on.
     job: Mutex<Option<(String, CancellationToken)>>,
     game: Mutex<Option<(String, CancellationToken)>>,
@@ -99,6 +100,7 @@ impl Core {
             log: Arc::default(),
             instance_logs: Mutex::default(),
             progress: Mutex::default(),
+            season_content_progress: Mutex::default(),
             job: Mutex::default(),
             game: Mutex::default(),
             sign_in: Mutex::default(),
@@ -147,6 +149,11 @@ impl Core {
     /// Counters of the current or most recent job.
     pub fn progress(&self) -> Arc<Progress> {
         self.shared.progress.lock().unwrap().clone()
+    }
+
+    /// Download counters for the current server-season archives.
+    pub fn season_content_progress(&self) -> Arc<Progress> {
+        self.shared.season_content_progress.lock().unwrap().clone()
     }
 
     pub fn instance_folder(&self, id: &str) -> std::path::PathBuf {
@@ -198,6 +205,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                 Err(e) => shared.fail(e),
             }
         }
+        Command::LoadSeasonManifest(url) => jobs::load_season_manifest(shared.clone(), url),
+        Command::InstallSeason(manifest) => jobs::install_season(shared.clone(), manifest),
         Command::SaveInstance(instance) => match crate::instance::save(&shared.layout, instance) {
             Ok(saved) => {
                 shared.send_instances();

@@ -164,7 +164,7 @@ impl Planner {
             // Invalidate plans made before component libraries were kept in
             // the Maven tree. Old plans contain hash-store paths and can
             // recreate the BootstrapLauncher duplicate-module crash.
-            "component-libraries-maven-layout-v2",
+            "component-libraries-maven-layout-v2-java-major-v1",
         ))?);
         let cache_path = self.layout.plan(&instance.id);
         if !refresh
@@ -531,6 +531,7 @@ impl Planner {
             natives,
             classpath,
             java,
+            java_major: info.java_version.major_version,
             main_class,
             jvm_args,
             game_args,

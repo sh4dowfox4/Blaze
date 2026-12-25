@@ -6,6 +6,7 @@
 mod app;
 mod screens;
 mod state;
+mod season_config;
 mod theme;
 
 use std::path::PathBuf;

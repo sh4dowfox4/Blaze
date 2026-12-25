@@ -1,5 +1,5 @@
 use eframe::egui::{self, Align, Layout, RichText};
-use stl_core::{Command, Core, Instance, Loader};
+use stl_core::{Command, Core, Instance, JobKind, Loader, SeasonManifest};
 
 use crate::screens::editor;
 use crate::state::{Account, State};
@@ -18,6 +18,8 @@ enum Action {
     DeleteFile(String, String),
     Logs(String),
     OpenDetails(String),
+    InstallSeason(SeasonManifest),
+    CancelJob,
 }
 
 /// Draw a fixed-size instance tile without relying on optional Unicode icon glyphs.
@@ -174,7 +176,7 @@ fn card(ui: &mut egui::Ui, state: &State, instance: &Instance) -> Option<Action>
                 idle && signed_in,
                 theme::primary_with_opacity(
                     if running { "Running" } else { "Play" },
-                    state.settings.button_opacity,
+                    1.0,
                 )
                 .min_size(egui::vec2(88.0, 38.0)),
             )
@@ -220,6 +222,152 @@ fn card(ui: &mut egui::Ui, state: &State, instance: &Instance) -> Option<Action>
     action
 }
 
+
+fn season_description(manifest: &SeasonManifest) -> String {
+    let season = &manifest.season;
+    let loader = match season.loader.kind {
+        stl_core::SeasonLoaderKind::Vanilla => "Vanilla".to_owned(),
+        stl_core::SeasonLoaderKind::Fabric => format!(
+            "Fabric {}",
+            season.loader.version.as_deref().unwrap_or_default()
+        ),
+        stl_core::SeasonLoaderKind::Forge => format!(
+            "Forge {}",
+            season.loader.version.as_deref().unwrap_or_default()
+        ),
+        stl_core::SeasonLoaderKind::NeoForge => format!(
+            "NeoForge {}",
+            season.loader.version.as_deref().unwrap_or_default()
+        ),
+    };
+    format!("Minecraft {} · {loader}", season.minecraft.version)
+}
+
+fn season_card(
+    ui: &mut egui::Ui,
+    state: &State,
+    manifest: &SeasonManifest,
+) -> Option<Action> {
+    let season = &manifest.season;
+    let ru = state.settings.language == "ru";
+    let installed = state.instances.iter().find(|instance| {
+        instance
+            .season
+            .as_ref()
+            .is_some_and(|metadata| metadata.id == season.id)
+    });
+    let installing = state.job.as_ref().is_some_and(|job| {
+        job.kind == JobKind::SeasonInstall
+            && job.instance == format!("season-{}", season.id)
+            && job.result.is_none()
+    });
+    let mut action = None;
+
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new(if ru {
+            "ТЕКУЩИЙ СЕЗОН СЕРВЕРА"
+        } else {
+            "CURRENT SERVER SEASON"
+        })
+        .small()
+        .strong()
+        .color(theme::accent()),
+    );
+
+    if installing {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                if let Some(job) = &state.job {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.vertical(|ui| {
+                            ui.heading(&season.name);
+                            ui.label(RichText::new(job.stage).weak());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(if ru { "Отмена" } else { "Cancel" }).clicked() {
+                                action = Some(Action::CancelJob);
+                            }
+                        });
+                    });
+                }
+            });
+        return action;
+    }
+
+    if let Some(instance) = installed {
+        let installed_revision = instance
+            .season
+            .as_ref()
+            .map_or(0, |metadata| metadata.revision);
+        if installed_revision < season.revision {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if ru {
+                        format!("Доступно обновление · версия {}", season.revision)
+                    } else {
+                        format!("Update available · revision {}", season.revision)
+                    })
+                    .color(theme::WARNING),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !state.busy() && state.running.is_none(),
+                            theme::primary_with_opacity(
+                                if ru { "Обновить сезон" } else { "Update season" },
+                                1.0,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::InstallSeason(manifest.clone()));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        if let Some(next) = card(ui, state, instance) {
+            action = Some(next);
+        }
+        return action;
+    }
+
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(16))
+        .corner_radius(egui::CornerRadius::same(14))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading(&season.name);
+                    ui.label(RichText::new(season_description(manifest)).weak());
+                    if !season.description.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(&season.description);
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !state.busy() && state.running.is_none(),
+                            theme::primary_with_opacity(
+                                if ru { "Установить" } else { "Install season" },
+                                1.0,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::InstallSeason(manifest.clone()));
+                    }
+                });
+            });
+        });
+    action
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -231,7 +379,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             if ui
                 .add(theme::primary_with_opacity(
                     "+ New instance",
-                    state.settings.button_opacity,
+                    1.0,
                 ))
                 .clicked()
             {
@@ -246,44 +394,85 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         ui.add(egui::TextEdit::singleline(&mut state.nickname).char_limit(16).desired_width(150.0));
     });
 
-    if state.instances.is_empty() {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_height(160.0);
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                instance_tile(ui, 64.0, None);
-                ui.heading("Create your first instance");
-                ui.label("Choose a Minecraft version and loader, then install and play.");
-                if ui
-                    .add(theme::primary_with_opacity(
-                        "Create instance",
-                        state.settings.button_opacity,
-                    ))
-                    .clicked()
-                {
-                    action = Some(Action::Edit(Instance::default()));
-                }
-            });
+    if let Some(manifest) = state.season_manifest.as_ref() {
+        ui.add_space(14.0);
+        if let Some(next) = season_card(ui, state, manifest) {
+            action = Some(next);
+        }
+        if let Some(error) = &state.season_error {
+            ui.colored_label(theme::WARNING, error);
+        }
+    } else if state.season_loading {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Loading the current server season...");
         });
+    } else if let Some(error) = &state.season_error {
+        ui.add_space(8.0);
+        ui.colored_label(theme::WARNING, error);
+    }
+
+    let season_id = state
+        .season_manifest
+        .as_ref()
+        .map(|manifest| manifest.season.id.as_str());
+    let own_instances: Vec<&Instance> = state
+        .instances
+        .iter()
+        .filter(|instance| {
+            instance
+                .season
+                .as_ref()
+                .is_none_or(|metadata| Some(metadata.id.as_str()) != season_id)
+        })
+        .collect();
+
+    if own_instances.is_empty() {
+        if state.season_manifest.is_some() {
+            ui.add_space(16.0);
+            ui.heading("Your instances");
+            ui.label(RichText::new("Your personal instances will appear here.").weak());
+            if ui.button("Create instance").clicked() {
+                action = Some(Action::Edit(Instance::default()));
+            }
+        } else if state.instances.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_height(160.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    instance_tile(ui, 64.0, None);
+                    ui.heading("Create your first instance");
+                    ui.label("Choose a Minecraft version and loader, then install and play.");
+                    if ui
+                        .add(theme::primary_with_opacity(
+                            "Create instance",
+                            1.0,
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::Edit(Instance::default()));
+                    }
+                });
+            });
+        }
     } else {
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         ui.heading("Your instances");
         let cols = if ui.available_width() > 700.0 { 2 } else { 1 };
         if cols == 2 {
             ui.columns(2, |columns| {
-                for (index, instance) in state.instances.iter().enumerate() {
+                for (index, instance) in own_instances.iter().enumerate() {
                     let column = index % 2;
                     columns[column].push_id(&instance.id, |ui| {
-                        ui.vertical(|ui| {
-                            if let Some(next) = card(ui, state, instance) {
-                                action = Some(next);
-                            }
-                        });
+                        if let Some(next) = card(ui, state, instance) {
+                            action = Some(next);
+                        }
                     });
                 }
             });
         } else {
-            for instance in &state.instances {
+            for instance in own_instances {
                 ui.push_id(&instance.id, |ui| {
                     if let Some(next) = card(ui, state, instance) {
                         action = Some(next);
@@ -313,6 +502,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             state.log_instance_id = Some(id);
             state.screen = crate::state::Screen::Log;
         }
+        Some(Action::InstallSeason(manifest)) => core.send(Command::InstallSeason(manifest)),
+        Some(Action::CancelJob) => core.send(Command::CancelJob),
         Some(
             Action::OpenFolder(_)
             | Action::RefreshFiles(_)
@@ -323,7 +514,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     }
     confirm_delete(ui, state, core);
 }
-
 
 pub fn show_selected(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let selected_id = state.selected_instance.clone();
@@ -386,7 +576,7 @@ pub fn show_selected(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             let button_size = egui::vec2(104.0, 40.0);
             let play = ui.add_enabled(
                 idle && signed_in,
-                theme::primary_with_opacity("Play", state.settings.button_opacity)
+                theme::primary("Play")
                     .min_size(button_size),
             );
             if play.clicked() {
@@ -579,6 +769,12 @@ pub fn show_selected(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             state.screen = crate::state::Screen::Log;
         }
         Some(Action::OpenDetails(_)) => {},
+        Some(Action::InstallSeason(manifest)) => {
+            core.send(Command::InstallSeason(manifest));
+        }
+        Some(Action::CancelJob) => {
+            core.send(Command::CancelJob);
+        }
         None => {}
     }
     confirm_delete(ui, state, core);

@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use stl_meta::VersionEntry;
 
 use crate::config::Settings;
-use crate::instance::{Instance, LoaderKind, LoaderVersion, InstanceFile};
+use crate::instance::{Instance, InstanceFile, LoaderKind, LoaderVersion};
+use crate::season::SeasonManifest;
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -19,6 +20,8 @@ pub enum Command {
     DeleteInstanceFile { instance: String, file: String },
     SaveInstance(Instance),
     DeleteInstance(String),
+    LoadSeasonManifest(String),
+    InstallSeason(SeasonManifest),
     Play(String),
     /// Developer test: the demo under a nickname, without an account.
     #[cfg(feature = "test-launch")]
@@ -37,6 +40,7 @@ pub enum JobKind {
     #[cfg(feature = "test-launch")]
     PlayDemo,
     Repair,
+    SeasonInstall,
 }
 
 #[derive(Debug)]
@@ -45,6 +49,10 @@ pub enum Event {
     InstanceFiles { instance: String, files: Vec<InstanceFile> },
     Instances(Vec<Instance>),
     InstanceSaved(String),
+    SeasonManifestLoaded {
+        manifest: Option<SeasonManifest>,
+        error: Option<String>,
+    },
     Versions {
         versions: Vec<VersionEntry>,
         offline: bool,
@@ -70,6 +78,7 @@ pub enum Event {
         kind: JobKind,
     },
     JobStage(&'static str),
+    JobLog(String),
     /// On success: how many files had to be downloaded.
     JobFinished(Result<usize, String>),
     GameStarted {

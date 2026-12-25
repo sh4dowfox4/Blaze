@@ -12,9 +12,14 @@ mod plan;
 mod planner;
 mod player;
 mod service;
+mod season;
 
 pub use config::{Config, Settings};
 pub use instance::{Instance, InstanceFile, Loader, LoaderKind, LoaderVersion};
+pub use season::{
+    SeasonContent, SeasonContentFormat, SeasonDefinition, SeasonInstance, SeasonJava,
+    SeasonLoader, SeasonLoaderKind, SeasonManifest, SeasonMemory, SeasonMinecraft,
+};
 pub use service::{Command, Core, Event, JobKind, LogBuffer};
 pub use stl_auth::{AuthEndpoints, TokenStore};
 pub use stl_fetch::Progress;

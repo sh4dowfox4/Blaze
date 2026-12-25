@@ -1,16 +1,7 @@
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
-static ACCENT_RGBA: AtomicU32 = AtomicU32::new(u32::from_le_bytes([38, 211, 123, 255]));
-
-pub fn set_accent(color: Color32) {
-    ACCENT_RGBA.store(u32::from_le_bytes(color.to_array()), Ordering::Relaxed);
-}
-
 pub fn accent() -> Color32 {
-    let [r, g, b, a] = ACCENT_RGBA.load(Ordering::Relaxed).to_le_bytes();
-    Color32::from_rgba_unmultiplied(r, g, b, a)
+    Color32::from_rgb(38, 211, 123)
 }
 pub const ERROR: Color32 = Color32::from_rgb(238, 103, 103);
 pub const WARNING: Color32 = Color32::from_rgb(224, 174, 83);

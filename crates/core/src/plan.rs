@@ -24,6 +24,8 @@ pub(crate) struct LaunchPlan {
     pub natives_dir: PathBuf,
     pub classpath: Vec<PathBuf>,
     pub java: PathBuf,
+    #[serde(default)]
+    pub java_major: u32,
     pub main_class: String,
     /// Templates that may contain `${placeholders}`.
     pub jvm_args: Vec<String>,

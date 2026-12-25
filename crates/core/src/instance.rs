@@ -81,6 +81,9 @@ pub struct Instance {
     pub icon_path: Option<PathBuf>,
     #[serde(default)]
     pub jvm_args: String,
+    /// Present only for an instance provisioned by a server season manifest.
+    #[serde(default)]
+    pub season: Option<crate::season::SeasonInstance>,
 }
 
 impl Default for Instance {
@@ -95,6 +98,7 @@ impl Default for Instance {
             java_path: None,
             icon_path: None,
             jvm_args: String::new(),
+            season: None,
         }
     }
 }
