@@ -72,29 +72,48 @@ pub async fn runtime_files(
     if !is_plain_name(component) {
         bail!("invalid runtime name: {component:?}");
     }
+    
     type All = HashMap<String, HashMap<String, Vec<Release>>>;
+    
     let url = &endpoints.java_runtimes;
     let all: All = if refresh {
         cache.latest(url, "java/all.json").await?.0
     } else {
         cache.cached(url, "java/all.json").await?
     };
+    
     let key = platform.runtime_key();
     let release = all
         .get(key)
         .and_then(|c| c.get(component))
         .and_then(|r| r.first())
         .with_context(|| format!("no Java runtime {component} for {key}"))?;
+    
     let name = format!("java/{component}-{key}.json");
     let remote = &release.manifest;
     let manifest: Manifest = cache.pinned(&remote.url, &name, &remote.sha1).await?;
 
     let root = java_dir.join(component);
+
+    let (item_count, dir_count, link_count) =
+        manifest.files.values().fold(
+            (0usize, 0usize, 0usize),
+            |(items, dirs, links), entry| {
+                match entry.kind.as_str() {
+                    "file" => (items + 1, dirs, links),
+                    "directory" => (items, dirs + 1, links),
+                    "link" => (items, dirs, links + 1),
+                    _ => (items, dirs, links),
+                }
+            },
+        );
+    
     let mut out = RuntimeFiles {
-        items: Vec::new(),
-        dirs: Vec::new(),
-        links: Vec::new(),
+        items: Vec::with_capacity(item_count),
+        dirs: Vec::with_capacity(dir_count),
+        links: Vec::with_capacity(link_count),
     };
+    
     for (rel, entry) in manifest.files {
         let path = safe_join(&root, &rel)?;
         match entry.kind.as_str() {

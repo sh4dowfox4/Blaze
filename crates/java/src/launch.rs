@@ -8,6 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use std::borrow::Cow;
+
 use crate::logfmt::LogFormatter;
 
 pub struct LaunchSpec {
@@ -18,24 +20,28 @@ pub struct LaunchSpec {
     pub secrets: Vec<String>,
 }
 
-type Sink = Arc<dyn Fn(String) + Send + Sync>;
+type Sink = Arc<dyn for<'a> Fn(&'a str) + Send + Sync>;
 
-async fn pump(stream: impl AsyncRead + Unpin, secrets: Arc<Vec<String>>, sink: Sink) {
-    let mut reader = BufReader::new(stream);
+async fn pump(stream: impl AsyncRead + Unpin, secrets: Arc<[String]>, sink: Sink) {
+    let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut formatter = LogFormatter::default();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(8 * 1024);
+
     loop {
         buf.clear();
+        
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        
         // The game may print in a legacy code page; never stop on bad UTF-8.
-        let mut line = String::from_utf8_lossy(&buf).trim_end().to_owned();
-        for secret in secrets.iter().filter(|s| !s.is_empty()) {
-            line = line.replace(secret.as_str(), "***");
-        }
-        formatter.push(&line, &mut |l| sink(l));
+        
+        let decoded = String::from_utf8_lossy(&buf);
+        let line = decoded.trim_end();
+        let line = redact(line, &secrets);
+
+        formatter.push(line.as_ref(),  &mut |line| sink(&line));
     }
 }
 
@@ -43,7 +49,7 @@ async fn pump(stream: impl AsyncRead + Unpin, secrets: Arc<Vec<String>>, sink: S
 /// or `None` if the process was killed by a signal or by the user.
 pub async fn run(
     spec: LaunchSpec,
-    sink: impl Fn(String) + Send + Sync + 'static,
+    sink: impl for<'a> Fn(&'a str) + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<Option<i32>> {
     let mut command = Command::new(&spec.java);
@@ -59,7 +65,8 @@ pub async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot start Java at {}", spec.java.display()))?;
-    let secrets = Arc::new(spec.secrets);
+    
+    let secrets: Arc<[String]> = spec.secrets.into();
     let sink: Sink = Arc::new(sink);
     let out = child.stdout.take().context("no stdout")?;
     let err = child.stderr.take().context("no stderr")?;
@@ -80,4 +87,44 @@ pub async fn run(
     } else {
         status.code()
     })
+}
+
+fn redact<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
+    if !secrets.iter().any(|s| {
+        !s.is_empty() && line.contains(s.as_str())
+    }) {
+        return Cow::Borrowed(line);
+    }
+
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0;
+
+    loop {
+        let next = secrets
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|secret| {
+                line[cursor..]
+                    .find(secret.as_str())
+                    .map(|offset| (cursor + offset, secret.as_str()))
+            })
+            .min_by(|(a_pos, a_secret), (b_pos, b_secret)| {
+                a_pos.cmp(b_pos)
+                    .then_with(|| b_secret.len().cmp(&a_secret.len()))
+            });
+
+        match next {
+            Some((pos, secret)) => {
+                output.push_str(&line[cursor..pos]);
+                output.push_str("***");
+                cursor = pos + secret.len();
+            }
+            None => {
+                output.push_str(&line[cursor..]);
+                break;
+            }
+        }
+    }
+
+    Cow::Owned(output)
 }

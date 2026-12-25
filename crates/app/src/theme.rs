@@ -18,7 +18,7 @@ pub const BG: Color32 = Color32::from_rgb(14, 15, 18);
 pub const SIDEBAR: Color32 = Color32::from_rgb(19, 20, 24);
 pub const SURFACE: Color32 = Color32::from_rgb(29, 31, 36);
 pub const SURFACE_HI: Color32 = Color32::from_rgb(39, 42, 49);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 63, 51);
+//pub const SELECTED: Color32 = Color32::from_rgb(33, 63, 51);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

@@ -1,3 +1,4 @@
+/*
 use std::sync::atomic::Ordering;
 
 use eframe::egui;
@@ -71,3 +72,4 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         }
     }
 }
+*/ // dead code

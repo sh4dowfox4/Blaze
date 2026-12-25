@@ -18,7 +18,7 @@ struct Entry {
     sha1: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Data {
     schema: u32,
     files: HashMap<String, Entry>,
@@ -58,9 +58,11 @@ impl FileIndex {
     }
 
     pub fn save(&self) -> Result<()> {
-        let mut data = self.data.write().unwrap();
-        data.schema = SCHEMA;
-        write_json(&self.path, &*data)
+        let mut snapshot = self.data.read().unwrap().clone();
+    
+        snapshot.schema = SCHEMA;
+    
+        write_json(&self.path, &snapshot)
     }
 
     fn key(&self, path: &Path) -> String {
@@ -89,14 +91,20 @@ impl FileIndex {
             return false;
         };
         if !rehash
-            && cached.is_some_and(|e| e.size == len && e.mtime == mtime && e.sha1 == expected)
+            && cached.is_some_and(|e|
+                e.size == len &&
+                e.mtime == mtime &&
+                e.sha1 == expected
+            )
         {
             return true;
         }
+        
         let ok = crate::sha1_file(path).is_ok_and(|actual| actual == expected);
         if ok {
             self.record(path, expected);
         }
+        
         ok
     }
 

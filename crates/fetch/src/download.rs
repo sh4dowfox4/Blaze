@@ -85,6 +85,7 @@ impl Downloader {
         let bytes = missing.iter().filter_map(|i| i.size).sum();
         progress.bytes_total.store(bytes, Ordering::Relaxed);
 
+        let max_in_flight = self.concurrency.clamp(4, 64);
         let mut downloads = stream::iter(missing)
             .map(|item| {
                 let (index, progress) = (index.clone(), progress.clone());
@@ -96,7 +97,7 @@ impl Downloader {
                     anyhow::Ok(())
                 }
             })
-            .buffer_unordered(self.concurrency.clamp(4, 64));
+            .buffer_unordered(max_in_flight);
 
         loop {
             tokio::select! {
@@ -111,15 +112,26 @@ impl Downloader {
 
     async fn fetch_with_retry(&self, item: &Item, progress: &Progress) -> Result<String> {
         let mut last = anyhow!("no attempt made");
+        let part = PartGuard(part_path(&item.dest));
         for attempt in 0..=RETRIES {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
             }
             let mut received = 0;
-            match self.fetch_once(item, progress, &mut received).await {
+            match self.fetch_once(item, progress, &part.0, &mut received).await {
                 Ok(sha1) => return Ok(sha1),
                 Err(e) => {
-                    progress.bytes_done.fetch_sub(received, Ordering::Relaxed);
+                    progress.bytes_done.fetch_sub(
+                        received,
+                        Ordering::Relaxed,
+                    );
+                
+                    if !should_retry(&e) {
+                        return Err(
+                            e.context(format!("download failed: {}", item.url))
+                        );
+                    }
+                
                     last = e;
                 }
             }
@@ -132,11 +144,11 @@ impl Downloader {
         &self,
         item: &Item,
         progress: &Progress,
+        part: &Path,
         received: &mut u64,
     ) -> Result<String> {
         let parent = item.dest.parent().context("destination has no parent")?;
         tokio::fs::create_dir_all(parent).await?;
-        let part = part_path(&item.dest);
         let response = self
             .client
             .inner()
@@ -166,15 +178,52 @@ impl Downloader {
             let _ = tokio::fs::remove_file(&part).await;
             bail!("size or SHA-1 mismatch");
         }
-        tokio::fs::rename(&part, &item.dest).await?;
+        tokio::fs::rename(part, &item.dest).await?;
         Ok(sha1)
     }
 }
 
+static PART_ID: AtomicU64 = AtomicU64::new(0);
+struct PartGuard(PathBuf);
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn part_path(dest: &Path) -> PathBuf {
+    let id = PART_ID.fetch_add(1, Ordering::Relaxed);
+
     let mut name = dest.as_os_str().to_owned();
-    name.push(".part");
+
+    name.push(format!(
+        ".{}.{}.part",
+        std::process::id(),
+        id
+    ));
+
     name.into()
+}
+
+fn should_retry(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<reqwest::Error>() else {
+        return true;
+    };
+
+    match error.status() {
+        Some(status) => {
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status.is_server_error()
+        }
+
+        None => {
+            error.is_timeout()
+                || error.is_connect()
+                || error.is_body()
+        }
+    }
 }
 
 #[cfg(unix)]

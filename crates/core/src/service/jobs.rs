@@ -156,9 +156,9 @@ async fn run(
         let log = instance_log.clone();
         let global_log = game.log.clone();
         let notify = game.notify.clone();
-        let sink = move |line: String| {
-            log.lock().unwrap().push(line.clone());
-            global_log.lock().unwrap().push(line);
+        let sink = move |line: &str| {
+            log.lock().unwrap().push(line.to_string().clone());
+            global_log.lock().unwrap().push(line.to_string());
             notify();
         };
         let result = stl_java::run(spec, sink, stop).await;
