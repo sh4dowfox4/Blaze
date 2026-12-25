@@ -130,10 +130,18 @@ impl Core {
         self.events.recv_timeout(timeout).ok()
     }
 
-    pub fn log(&self) -> Arc<Mutex<LogBuffer>> { self.shared.log.clone() }
+    pub fn log(&self) -> Arc<Mutex<LogBuffer>> {
+        self.shared.log.clone()
+    }
 
     pub fn log_for(&self, instance: &str) -> Arc<Mutex<LogBuffer>> {
-        self.shared.instance_logs.lock().unwrap().entry(instance.to_owned()).or_insert_with(|| Arc::new(Mutex::new(LogBuffer::default()))).clone()
+        self.shared
+            .instance_logs
+            .lock()
+            .unwrap()
+            .entry(instance.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(LogBuffer::default())))
+            .clone()
     }
 
     /// Counters of the current or most recent job.
@@ -174,7 +182,10 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::CancelSignIn => accounts::cancel(shared),
         Command::SignOut => accounts::sign_out(shared).await,
         Command::LoadVersions => jobs::load_versions(shared.clone()),
-        Command::LoadLoaders { game_version, loader } => jobs::load_loaders(shared.clone(), game_version, loader),
+        Command::LoadLoaders {
+            game_version,
+            loader,
+        } => jobs::load_loaders(shared.clone(), game_version, loader),
         Command::SaveSettings(mut settings) => {
             settings.schema = SETTINGS_SCHEMA;
             settings.concurrency = settings.concurrency.clamp(4, 64);

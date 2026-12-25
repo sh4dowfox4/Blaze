@@ -5,9 +5,18 @@ use crate::state::State;
 use crate::theme;
 
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let buffer = state.log_instance_id.as_deref().map(|id| core.log_for(id)).unwrap_or_else(|| core.log());
+    let buffer = state
+        .log_instance_id
+        .as_deref()
+        .map(|id| core.log_for(id))
+        .unwrap_or_else(|| core.log());
     ui.horizontal_wrapped(|ui| {
-        ui.heading(state.log_instance_id.as_ref().map(|id| format!("{} - Logs", state.instance_name(id))).unwrap_or_else(|| "Game log".into()));
+        let title = state
+            .log_instance_id
+            .as_ref()
+            .map(|id| format!("{} - Logs", state.instance_name(id)))
+            .unwrap_or_else(|| "Game log".into());
+        ui.heading(title);
         match (&state.running, state.exit_code) {
             (Some(id), _) => {
                 ui.label(format!("{} is running", state.instance_name(id)));

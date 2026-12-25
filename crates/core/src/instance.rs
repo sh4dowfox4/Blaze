@@ -52,7 +52,9 @@ impl Loader {
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::Vanilla => None,
-            Self::Fabric { version } | Self::Forge { version } | Self::NeoForge { version } => Some(version),
+            Self::Fabric { version }
+            | Self::Forge { version }
+            | Self::NeoForge { version } => Some(version),
         }
     }
 }
@@ -206,39 +208,89 @@ pub struct InstanceFile {
 const CONTENT_DIRS: [&str; 4] = ["mods", "shaderpacks", "resourcepacks", "texturepacks"];
 
 pub(crate) fn files(layout: &Layout, id: &str) -> Result<Vec<InstanceFile>> {
-    if !is_plain_name(id) { bail!("invalid instance id"); }
+    if !is_plain_name(id) {
+        bail!("invalid instance id");
+    }
     let root = layout.instance(id);
     let mut out = Vec::new();
     for category in CONTENT_DIRS {
         let dir = root.join(category);
-        let Ok(entries) = fs::read_dir(&dir) else { continue; };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() { continue; }
-            let Some(filename) = path.file_name().and_then(|v| v.to_str()).map(str::to_owned) else { continue; };
+            if !path.is_file() {
+                continue;
+            }
+            let Some(filename) = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
             let enabled = !filename.ends_with(".disabled");
             let active_name = filename.strip_suffix(".disabled").unwrap_or(&filename);
-            let (name, version) = if category == "mods" { mod_metadata(&path, active_name) } else { (active_name.to_owned(), "—".to_owned()) };
-            out.push(InstanceFile { category: category.to_owned(), filename, name, version, enabled });
+            let (name, version) = if category == "mods" {
+                mod_metadata(&path, active_name)
+            } else {
+                (active_name.to_owned(), "—".to_owned())
+            };
+            out.push(InstanceFile {
+                category: category.to_owned(),
+                filename,
+                name,
+                version,
+                enabled,
+            });
         }
     }
-    out.sort_by(|a,b| a.category.cmp(&b.category).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by(|left, right| {
+        left.category.cmp(&right.category).then_with(|| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+        })
+    });
     Ok(out)
 }
 
 fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
     use std::io::Read;
-    let Ok(file) = fs::File::open(path) else { return (fallback.to_owned(), "—".into()); };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else { return (fallback.to_owned(), "—".into()); };
-    for candidate in ["fabric.mod.json", "META-INF/mods.toml", "META-INF/neoforge.mods.toml", "mcmod.info"] {
-        let Ok(mut entry) = zip.by_name(candidate) else { continue; };
+    let Ok(file) = fs::File::open(path) else {
+        return (fallback.to_owned(), "—".into());
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return (fallback.to_owned(), "—".into());
+    };
+    for candidate in [
+        "fabric.mod.json",
+        "META-INF/mods.toml",
+        "META-INF/neoforge.mods.toml",
+        "mcmod.info",
+    ] {
+        let Ok(mut entry) = zip.by_name(candidate) else {
+            continue;
+        };
         let mut text = String::new();
-        if entry.read_to_string(&mut text).is_err() { continue; }
+        if entry.read_to_string(&mut text).is_err() {
+            continue;
+        }
         if candidate.ends_with(".json") {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                let name = json.get("name").or_else(|| json.get("id")).and_then(|v| v.as_str()).unwrap_or(fallback).to_owned();
-                let version = json.get("version").and_then(|v| v.as_str()).unwrap_or("—").to_owned();
+                let name = json
+                    .get("name")
+                    .or_else(|| json.get("id"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(fallback)
+                    .to_owned();
+                let version = json
+                    .get("version")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("—")
+                    .to_owned();
                 return (name, version);
             }
         } else {
@@ -248,17 +300,32 @@ fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
             for line in text.lines() {
                 let line = line.trim();
                 if display_name.is_none() && line.starts_with("displayName") {
-                    display_name = line.split_once('=').map(|(_,v)| v.trim().trim_matches('\"').trim_matches('\'').to_owned());
+                    display_name = line
+                        .split_once('=')
+                        .map(|(_, value)| {
+                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
+                        });
                 }
                 if mod_id.is_none() && line.starts_with("modId") {
-                    mod_id = line.split_once('=').map(|(_,v)| v.trim().trim_matches('\"').trim_matches('\'').to_owned());
+                    mod_id = line
+                        .split_once('=')
+                        .map(|(_, value)| {
+                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
+                        });
                 }
                 if version.is_none() && line.starts_with("version") {
-                    version = line.split_once('=').map(|(_,v)| v.trim().trim_matches('\"').trim_matches('\'').to_owned());
+                    version = line
+                        .split_once('=')
+                        .map(|(_, value)| {
+                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
+                        });
                 }
             }
             if display_name.is_some() || mod_id.is_some() || version.is_some() {
-                return (display_name.or(mod_id).unwrap_or_else(|| fallback.to_owned()), version.unwrap_or_else(|| "—".into()));
+                return (
+                    display_name.or(mod_id).unwrap_or_else(|| fallback.to_owned()),
+                    version.unwrap_or_else(|| "—".into()),
+                );
             }
         }
     }
@@ -266,11 +333,20 @@ fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
 }
 
 fn content_file(layout: &Layout, id: &str, filename: &str) -> Result<std::path::PathBuf> {
-    if !is_plain_name(id) || filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." { bail!("invalid file path"); }
+    if !is_plain_name(id)
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename == "."
+        || filename == ".."
+    {
+        bail!("invalid file path");
+    }
     let root = layout.instance(id);
     for category in CONTENT_DIRS {
         let path = root.join(category).join(filename);
-        if path.is_file() { return Ok(path); }
+        if path.is_file() {
+            return Ok(path);
+        }
     }
     bail!("file not found")
 }
@@ -282,7 +358,9 @@ pub(crate) fn toggle_file(layout: &Layout, id: &str, filename: &str) -> Result<(
     } else {
         path.with_file_name(format!("{filename}.disabled"))
     };
-    if target.exists() { bail!("target file already exists"); }
+    if target.exists() {
+        bail!("target file already exists");
+    }
     fs::rename(path, target)?;
     Ok(())
 }

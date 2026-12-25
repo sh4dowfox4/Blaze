@@ -12,3 +12,17 @@ Build from the workspace root:
 cargo check --workspace
 cargo run --release -p stlauncher
 ```
+
+## Code style
+
+Workspace formatting is configured in `rustfmt.toml`. Use four spaces for indentation and
+keep Rust lines within 100 columns where practical. See `CONTRIBUTING.md` for the project
+code-style guidelines.
+
+Before submitting changes, run:
+
+```bash
+cargo fmt --all
+cargo check --workspace
+cargo test --workspace
+```

@@ -65,13 +65,42 @@ impl App {
 
     fn title(&self) -> &'static str {
         match self.state.screen {
-            Screen::Instances => if self.state.settings.language == "ru" { "Главная" } else { "Home" },
-            Screen::InstanceDetails => if self.state.settings.language == "ru" { "Инстанс" } else { "Instance" },
+            Screen::Instances => {
+                if self.state.settings.language == "ru" {
+                    "Главная"
+                } else {
+                    "Home"
+                }
+            }
+            Screen::InstanceDetails => {
+                if self.state.settings.language == "ru" {
+                    "Инстанс"
+                } else {
+                    "Instance"
+                }
+            }
             Screen::SignIn => "Microsoft account",
-            Screen::Editor => if self.state.settings.language == "ru" { "Создание инстанса" } else { "Create instance" },
-            Screen::Log => if self.state.settings.language == "ru" { "Лог игры" } else { "Game log" },
-            Screen::Settings => if self.state.settings.language == "ru" { "Настройки" } else { "Settings" },
-            Screen::Customization => if self.state.settings.language == "ru" { "Настройки" } else { "Settings" },
+            Screen::Editor => {
+                if self.state.settings.language == "ru" {
+                    "Создание инстанса"
+                } else {
+                    "Create instance"
+                }
+            }
+            Screen::Log => {
+                if self.state.settings.language == "ru" {
+                    "Лог игры"
+                } else {
+                    "Game log"
+                }
+            }
+            Screen::Settings => {
+                if self.state.settings.language == "ru" {
+                    "Настройки"
+                } else {
+                    "Settings"
+                }
+            }
         }
     }
 
@@ -238,8 +267,20 @@ fn sidebar_instance_icon(ui: &mut egui::Ui, instance: &stl_core::Instance, size:
                         for x in 0..width {
                             let xf = x as f32 + 0.5;
                             let yf = y as f32 + 0.5;
-                            let cx = if xf < radius { radius } else if xf > width as f32 - radius { width as f32 - radius } else { xf };
-                            let cy = if yf < radius { radius } else if yf > height as f32 - radius { height as f32 - radius } else { yf };
+                            let cx = if xf < radius {
+                                radius
+                            } else if xf > width as f32 - radius {
+                                width as f32 - radius
+                            } else {
+                                xf
+                            };
+                            let cy = if yf < radius {
+                                radius
+                            } else if yf > height as f32 - radius {
+                                height as f32 - radius
+                            } else {
+                                yf
+                            };
                             let in_corner = (xf < radius || xf > width as f32 - radius)
                                 && (yf < radius || yf > height as f32 - radius);
                             if in_corner {
@@ -307,7 +348,11 @@ fn sidebar_instance_icon(ui: &mut egui::Ui, instance: &stl_core::Instance, size:
     }
 }
 
-fn sidebar(ui: &mut egui::Ui, state: &State, skin: Option<&egui::TextureHandle>) -> Option<SidebarAction> {
+fn sidebar(
+    ui: &mut egui::Ui,
+    state: &State,
+    skin: Option<&egui::TextureHandle>,
+) -> Option<SidebarAction> {
     let mut action = None;
     let sidebar_content_width = SIDEBAR_WIDTH - 24.0;
     ui.set_min_width(sidebar_content_width);
@@ -337,11 +382,17 @@ fn sidebar(ui: &mut egui::Ui, state: &State, skin: Option<&egui::TextureHandle>)
             stroke,
         );
         ui.painter().line_segment(
-            [egui::pos2(p.right() - 7.0, p.center().y), egui::pos2(p.right() - 7.0, p.bottom() - 8.0)],
+            [
+                egui::pos2(p.right() - 7.0, p.center().y),
+                egui::pos2(p.right() - 7.0, p.bottom() - 8.0),
+            ],
             stroke,
         );
         ui.painter().line_segment(
-            [egui::pos2(p.left() + 8.0, p.bottom() - 8.0), egui::pos2(p.right() - 7.0, p.bottom() - 8.0)],
+            [
+                egui::pos2(p.left() + 8.0, p.bottom() - 8.0),
+                egui::pos2(p.right() - 7.0, p.bottom() - 8.0),
+            ],
             stroke,
         );
         ui.heading(egui::RichText::new("STLauncher").strong());
@@ -450,13 +501,23 @@ fn sidebar(ui: &mut egui::Ui, state: &State, skin: Option<&egui::TextureHandle>)
             for instance in &state.instances {
                 let selected = state.selected_instance.as_deref() == Some(instance.id.as_str());
                 let row_width = ui.available_width();
-                let fill = (if selected { theme::accent().gamma_multiply(0.24) } else { theme::SURFACE })
-                    .gamma_multiply(state.settings.button_opacity.clamp(0.15, 1.0));
+                let base_fill = if selected {
+                    theme::accent().gamma_multiply(0.24)
+                } else {
+                    theme::SURFACE
+                };
+                let fill = base_fill.gamma_multiply(
+                    state.settings.button_opacity.clamp(0.15, 1.0),
+                );
                 let row = egui::Frame::new()
                     .fill(fill)
                     .stroke(egui::Stroke::new(
                         1.0,
-                        if selected { theme::accent().gamma_multiply(0.45) } else { egui::Color32::TRANSPARENT },
+                        if selected {
+                            theme::accent().gamma_multiply(0.45)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        },
                     ))
                     .corner_radius(egui::CornerRadius::same(9))
                     .inner_margin(egui::Margin::symmetric(8, 6))
@@ -470,9 +531,13 @@ fn sidebar(ui: &mut egui::Ui, state: &State, skin: Option<&egui::TextureHandle>)
                                 text_ui.set_max_width((row_width - 76.0).max(70.0));
                                 text_ui.label(egui::RichText::new(&instance.name).strong());
                                 text_ui.label(
-                                    egui::RichText::new(format!("{} | {}", instance.version, loader_label(&instance.loader)))
-                                        .weak()
-                                        .size(12.5),
+                                    egui::RichText::new(format!(
+                                        "{} | {}",
+                                        instance.version,
+                                        loader_label(&instance.loader)
+                                    ))
+                                    .weak()
+                                    .size(12.5),
                                 );
                             });
                         });
@@ -492,12 +557,28 @@ fn sidebar(ui: &mut egui::Ui, state: &State, skin: Option<&egui::TextureHandle>)
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.add_space(8.0);
         let width = ui.available_width();
-        if ui.add_sized([width, 38.0], egui::Button::new(if state.settings.language == "ru" { "Настройки" } else { "Settings" })).clicked() {
+        let settings_label = if state.settings.language == "ru" {
+            "Настройки"
+        } else {
+            "Settings"
+        };
+        if ui
+            .add_sized([width, 38.0], egui::Button::new(settings_label))
+            .clicked()
+        {
             action = Some(SidebarAction::Screen(Screen::Settings));
         }
         ui.add_space(7.0);
         let width = ui.available_width();
-        if ui.add_sized([width, 38.0], egui::Button::new(if state.settings.language == "ru" { "Главная" } else { "Home" })).clicked() {
+        let home_label = if state.settings.language == "ru" {
+            "Главная"
+        } else {
+            "Home"
+        };
+        if ui
+            .add_sized([width, 38.0], egui::Button::new(home_label))
+            .clicked()
+        {
             action = Some(SidebarAction::Screen(Screen::Instances));
         }
     });
@@ -514,14 +595,20 @@ impl eframe::App for App {
                 _ => None,
             };
             let loaded_settings = match &event {
-                stl_core::Event::Settings(settings) => Some((settings.window_width, settings.window_height, settings.fullscreen)),
+                stl_core::Event::Settings(settings) => Some((
+                    settings.window_width,
+                    settings.window_height,
+                    settings.fullscreen,
+                )),
                 _ => None,
             };
             self.state.apply(event);
             if let Some((width, height, fullscreen)) = loaded_settings {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
                 if !fullscreen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        width, height,
+                    )));
                 }
             }
             if let Some(url) = verification_url {
@@ -538,7 +625,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let [accent_r, accent_g, accent_b, accent_a] = self.state.settings.accent_color;
-        theme::set_accent(egui::Color32::from_rgba_unmultiplied(accent_r, accent_g, accent_b, accent_a));
+        theme::set_accent(egui::Color32::from_rgba_unmultiplied(
+            accent_r, accent_g, accent_b, accent_a,
+        ));
         // UI controls can change settings during the previous immediate-mode
         // frame; synchronize now so background updates are visible at once.
         self.sync_background(&ctx);
@@ -556,10 +645,14 @@ impl eframe::App for App {
         style.visuals.selection.bg_fill = accent.gamma_multiply(0.28);
         style.visuals.selection.stroke = egui::Stroke::new(1.0, accent);
         style.visuals.widgets.active.bg_fill = accent.gamma_multiply(0.35);
-        style.visuals.widgets.inactive.bg_fill = style.visuals.widgets.inactive.bg_fill.gamma_multiply(opacity);
-        style.visuals.widgets.hovered.bg_fill = style.visuals.widgets.hovered.bg_fill.gamma_multiply(opacity);
-        style.visuals.widgets.active.bg_fill = style.visuals.widgets.active.bg_fill.gamma_multiply(opacity);
-        style.visuals.selection.bg_fill = style.visuals.selection.bg_fill.gamma_multiply(opacity);
+        style.visuals.widgets.inactive.bg_fill = style.visuals.widgets.inactive.bg_fill
+            .gamma_multiply(opacity);
+        style.visuals.widgets.hovered.bg_fill = style.visuals.widgets.hovered.bg_fill
+            .gamma_multiply(opacity);
+        style.visuals.widgets.active.bg_fill = style.visuals.widgets.active.bg_fill
+            .gamma_multiply(opacity);
+        style.visuals.selection.bg_fill = style.visuals.selection.bg_fill
+            .gamma_multiply(opacity);
         ctx.set_style_of(egui::Theme::Dark, style);
         let height = ui.available_height();
         ui.horizontal(|root| {
@@ -591,7 +684,11 @@ impl eframe::App for App {
                         self.core.send(stl_core::Command::RefreshInstanceFiles(id));
                     }
                     SidebarAction::NewInstance => {
-                        screens::editor::open(&mut self.state, &self.core, stl_core::Instance::default())
+                        screens::editor::open(
+                            &mut self.state,
+                            &self.core,
+                            stl_core::Instance::default(),
+                        )
                     }
                 }
             }
@@ -614,39 +711,66 @@ impl eframe::App for App {
                 |content| {
                     if let Some((_, texture)) = &self.background_texture {
                         let rect = content.max_rect();
-                        content.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0,0.0), egui::pos2(1.0,1.0)), egui::Color32::WHITE);
-                        content.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(72));
+                        content.painter().image(
+                            texture.id(),
+                            rect,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                        content.painter().rect_filled(
+                            rect,
+                            0.0,
+                            egui::Color32::from_black_alpha(72),
+                        );
                     }
                     egui::Frame::new()
                         .fill(egui::Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::symmetric(22, 18))
                         .show(content, |content| {
-                    content.horizontal(|header| {
-                        header.heading(self.title());
-                        header.with_layout(egui::Layout::right_to_left(egui::Align::Center), |header| {
-                            if let Some(running) = &self.state.running {
-                                header.label(
-                                    egui::RichText::new(format!("Running - {}", self.state.instance_name(running)))
-                                        .color(theme::accent()),
+                            content.horizontal(|header| {
+                                header.heading(self.title());
+                                header.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |header| {
+                                        if let Some(running) = &self.state.running {
+                                            header.label(
+                                                egui::RichText::new(format!(
+                                                    "Running - {}",
+                                                    self.state.instance_name(running)
+                                                ))
+                                                .color(theme::accent()),
+                                            );
+                                        } else if self.state.busy() {
+                                            header.label(
+                                                egui::RichText::new("Installing...")
+                                                    .color(theme::WARNING),
+                                            );
+                                        }
+                                    },
                                 );
-                            } else if self.state.busy() {
-                                header.label(egui::RichText::new("Installing...").color(theme::WARNING));
+                            });
+
+                            self.notice(content);
+                            content.separator();
+
+                            let (state, core) = (&mut self.state, &self.core);
+                            let ctx = content.ctx().clone();
+                            match state.screen {
+                                Screen::SignIn => screens::sign_in::show(content, state, core),
+                                Screen::Instances => screens::instances::show(content, state, core),
+                                Screen::InstanceDetails => {
+                                    screens::instances::show_selected(content, state, core)
+                                }
+                                Screen::Editor => screens::editor::show(content, state, core),
+                                Screen::Log => screens::log::show(content, state, core),
+                                Screen::Settings => {
+                                    screens::settings::show(content, state, core, &ctx)
+                                }
                             }
-                        });
-                    });
-                    self.notice(content);
-                    content.separator();
-                    let (state, core) = (&mut self.state, &self.core);
-                    let ctx = content.ctx().clone();
-                    match state.screen {
-                        Screen::SignIn => screens::sign_in::show(content, state, core),
-                        Screen::Instances => screens::instances::show(content, state, core),
-                        Screen::InstanceDetails => screens::instances::show_selected(content, state, core),
-                        Screen::Editor => screens::editor::show(content, state, core),
-                        Screen::Log => screens::log::show(content, state, core),
-                        Screen::Settings | Screen::Customization => screens::settings::show(content, state, core, &ctx),
-                    }
-                    });
+                        })
                 },
             );
         });

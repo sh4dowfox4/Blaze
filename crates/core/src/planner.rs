@@ -38,46 +38,100 @@ impl Planner {
     }
 
     /// Available loader builds for the selected Minecraft version.
-    pub async fn loader_versions(&self, kind: LoaderKind, game_version: &str) -> Result<Vec<LoaderVersion>> {
-        if !is_plain_name(game_version) { bail!("invalid Minecraft version"); }
+    pub async fn loader_versions(
+        &self,
+        kind: LoaderKind,
+        game_version: &str,
+    ) -> Result<Vec<LoaderVersion>> {
+        if !is_plain_name(game_version) {
+            bail!("invalid Minecraft version");
+        }
         match kind {
             LoaderKind::Fabric => {
                 let url = format!("{}/versions/loader/{game_version}", self.endpoints.fabric);
                 let name = format!("fabric/loaders-{game_version}.json");
-                let (list, _): (Vec<stl_meta::FabricLoader>, _) = self.cache.latest(&url, &name).await?;
-                Ok(list.into_iter().map(|item| LoaderVersion {
-                    version: item.loader.version,
-                    recommended: item.loader.stable,
-                    channel: Some(if item.loader.stable { "stable" } else { "preview" }.into()),
-                    sha256: None,
-                }).collect())
+                let (list, _): (Vec<stl_meta::FabricLoader>, _) =
+                    self.cache.latest(&url, &name).await?;
+                let versions = list
+                    .into_iter()
+                    .map(|item| LoaderVersion {
+                        version: item.loader.version,
+                        recommended: item.loader.stable,
+                        channel: Some(
+                            if item.loader.stable {
+                                "stable"
+                            } else {
+                                "preview"
+                            }
+                            .into(),
+                        ),
+                        sha256: None,
+                    })
+                    .collect();
+                Ok(versions)
             }
             LoaderKind::Forge | LoaderKind::NeoForge => {
-                let uid = kind.prism_uid().expect("Forge and NeoForge have Prism metadata UIDs");
-                let url = format!("{}/{uid}/index.json", self.endpoints.loader_meta.trim_end_matches('/'));
+                let uid = kind
+                    .prism_uid()
+                    .expect("Forge and NeoForge have Prism metadata UIDs");
+                let base_url = self.endpoints.loader_meta.trim_end_matches('/');
+                let url = format!("{base_url}/{uid}/index.json");
                 let name = format!("components/{uid}/index.json");
                 let (index, _): (ComponentIndex, _) = self.cache.latest(&url, &name).await?;
-                Ok(index.versions.into_iter().filter(|item| item.requires.iter().any(|r| r.uid == "net.minecraft" && r.equals.as_deref() == Some(game_version))).map(|item| LoaderVersion {
-                    version: item.version,
-                    recommended: item.recommended,
-                    channel: item.kind,
-                    sha256: Some(item.sha256),
-                }).collect())
+                let versions = index
+                    .versions
+                    .into_iter()
+                    .filter(|item| {
+                        item.requires.iter().any(|requirement| {
+                            requirement.uid == "net.minecraft"
+                                && requirement.equals.as_deref() == Some(game_version)
+                        })
+                    })
+                    .map(|item| LoaderVersion {
+                        version: item.version,
+                        recommended: item.recommended,
+                        channel: item.kind,
+                        sha256: Some(item.sha256),
+                    })
+                    .collect();
+                Ok(versions)
             }
             LoaderKind::Vanilla => Ok(Vec::new()),
         }
     }
 
-    async fn component_profile(&self, kind: LoaderKind, game_version: &str, loader_version: &str) -> Result<ComponentProfile> {
-        let uid = kind.prism_uid().context("component profile requested for a non-component loader")?;
-        if !is_plain_name(loader_version) { bail!("invalid loader version"); }
-        let index_url = format!("{}/{uid}/index.json", self.endpoints.loader_meta.trim_end_matches('/'));
+    async fn component_profile(
+        &self,
+        kind: LoaderKind,
+        game_version: &str,
+        loader_version: &str,
+    ) -> Result<ComponentProfile> {
+        let uid = kind
+            .prism_uid()
+            .context("component profile requested for a non-component loader")?;
+        if !is_plain_name(loader_version) {
+            bail!("invalid loader version");
+        }
+        let base_url = self.endpoints.loader_meta.trim_end_matches('/');
+        let index_url = format!("{base_url}/{uid}/index.json");
         let index_name = format!("components/{uid}/index.json");
         let (index, _): (ComponentIndex, _) = self.cache.latest(&index_url, &index_name).await?;
-        let entry = index.versions.into_iter().find(|item| item.version == loader_version && item.requires.iter().any(|r| r.uid == "net.minecraft" && r.equals.as_deref() == Some(game_version))).with_context(|| format!("{uid} {loader_version} is not available for Minecraft {game_version}"))?;
-        let url = format!("{}/{uid}/{loader_version}.json", self.endpoints.loader_meta.trim_end_matches('/'));
+        let entry = index
+            .versions
+            .into_iter()
+            .find(|item| {
+                item.version == loader_version
+                    && item.requires.iter().any(|requirement| {
+                        requirement.uid == "net.minecraft"
+                            && requirement.equals.as_deref() == Some(game_version)
+                    })
+            })
+            .with_context(|| {
+                format!("{uid} {loader_version} is not available for Minecraft {game_version}")
+            })?;
+        let profile_url = format!("{base_url}/{uid}/{loader_version}.json");
         let name = format!("components/{uid}/{loader_version}.json");
-        self.cache.pinned_sha256(&url, &name, &entry.sha256).await
+        self.cache.pinned_sha256(&profile_url, &name, &entry.sha256).await
     }
 
     /// Looks in the cached list first so that launching needs no network.
@@ -134,8 +188,14 @@ impl Planner {
         let Loader::Fabric { version } = &instance.loader else {
             return Ok(base);
         };
-        if !is_plain_name(version) { bail!("invalid loader version"); }
-        let url = format!("{}/versions/loader/{}/{version}/profile/json", self.endpoints.fabric, entry.id);
+        if !is_plain_name(version) {
+            bail!("invalid loader version");
+        }
+        let url = format!(
+            "{}/versions/loader/{}/{version}/profile/json",
+            self.endpoints.fabric,
+            entry.id,
+        );
         let name = format!("fabric/{}-{version}.json", entry.id);
         let profile: FabricProfile = self.cache.cached(&url, &name).await?;
         merge(base, profile)
@@ -304,8 +364,12 @@ impl Planner {
     ) -> Result<LaunchPlan> {
         let info = self.version_info(instance, entry).await?;
         let component = match &instance.loader {
-            Loader::Forge { version } => Some(self.component_profile(LoaderKind::Forge, &entry.id, version).await?),
-            Loader::NeoForge { version } => Some(self.component_profile(LoaderKind::NeoForge, &entry.id, version).await?),
+            Loader::Forge { version } => {
+                Some(self.component_profile(LoaderKind::Forge, &entry.id, version).await?)
+            }
+            Loader::NeoForge { version } => {
+                Some(self.component_profile(LoaderKind::NeoForge, &entry.id, version).await?)
+            }
             _ => None,
         };
         let (mut files, mut classpath, mut natives) = (Vec::new(), Vec::new(), Vec::new());
@@ -327,8 +391,14 @@ impl Planner {
         if let Some(profile) = &component {
             for library in &profile.maven_files {
                 let coordinate = Coordinate::parse(&library.name)?;
-                let downloads = library.downloads.as_ref().context("component maven file has no downloads")?;
-                let artifact = downloads.artifact.as_ref().context("component maven file has no artifact")?;
+                let downloads = library
+                    .downloads
+                    .as_ref()
+                    .context("component maven file has no downloads")?;
+                let artifact = downloads
+                    .artifact
+                    .as_ref()
+                    .context("component maven file has no artifact")?;
                 // ForgeWrapper installs into a Maven-layout directory. These
                 // metadata files must therefore keep their coordinate paths
                 // even when Prism provides a SHA-1 checksum.
@@ -342,13 +412,18 @@ impl Planner {
                     size: artifact.size,
                     executable: false,
                 };
-                if library.name.ends_with(":installer") || artifact.url.ends_with("-installer.jar") {
+                if library.name.ends_with(":installer")
+                    || artifact.url.ends_with("-installer.jar")
+                {
                     installer_jar = Some(item.dest.clone());
                 }
                 files.push(item);
             }
             if installer_jar.is_none() {
-                bail!("{} component profile does not include an installer artifact", instance.loader.kind().prism_uid().unwrap_or("mod loader"));
+                bail!(
+                    "{} component profile does not include an installer artifact",
+                    instance.loader.kind().prism_uid().unwrap_or("mod loader")
+                );
             }
         }
 
@@ -393,10 +468,17 @@ impl Planner {
         jvm_args.extend(crate::args::select(&info.arguments.jvm, self.platform));
         let (main_class, game_args) = if let Some(profile) = &component {
             let installer = installer_jar.as_ref().expect("validated installer path");
-            jvm_args.push(format!("-Dforgewrapper.librariesDir={}", self.layout.store().join("maven").display()));
+            jvm_args.push(format!(
+                "-Dforgewrapper.librariesDir={}",
+                self.layout.store().join("maven").display()
+            ));
             jvm_args.push(format!("-Dforgewrapper.installer={}", installer.display()));
             jvm_args.push(format!("-Dforgewrapper.minecraft={}", client.dest.display()));
-            let args = crate::args::split(profile.minecraft_arguments.as_deref().context("component profile has no Minecraft arguments")?)?;
+            let arguments = profile
+                .minecraft_arguments
+                .as_deref()
+                .context("component profile has no Minecraft arguments")?;
+            let args = crate::args::split(arguments)?;
             (profile.main_class.clone(), args)
         } else {
             (info.main_class.clone(), crate::args::select(&info.arguments.game, self.platform))

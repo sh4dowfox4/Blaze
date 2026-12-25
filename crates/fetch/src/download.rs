@@ -207,22 +207,38 @@ fn part_path(dest: &Path) -> PathBuf {
 }
 
 fn should_retry(error: &anyhow::Error) -> bool {
-    let Some(error) = error.downcast_ref::<reqwest::Error>() else {
+    let Some(request_error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    else {
+        // Local validation errors (for example a checksum mismatch) are
+        // retried as a fresh download attempt.
         return true;
     };
 
-    match error.status() {
+    // A body read can fail after the server has already returned HTTP 200.
+    // In that case `status()` may still be present, so successful response
+    // statuses must remain retryable when reading the body failed.
+    if request_error.is_timeout() || request_error.is_connect() || request_error.is_body() {
+        return true;
+    }
+
+    // These errors are caused by the request itself and will not improve
+    // when the same request is sent again.
+    if request_error.is_builder() || request_error.is_redirect() {
+        return false;
+    }
+
+    match request_error.status() {
+        Some(status) if status.is_success() => true,
         Some(status) => {
             status == reqwest::StatusCode::TOO_MANY_REQUESTS
                 || status == reqwest::StatusCode::REQUEST_TIMEOUT
                 || status.is_server_error()
         }
-
-        None => {
-            error.is_timeout()
-                || error.is_connect()
-                || error.is_body()
-        }
+        // No HTTP response generally means a transient protocol or transport
+        // failure. Let the bounded retry loop make another attempt.
+        None => true,
     }
 }
 

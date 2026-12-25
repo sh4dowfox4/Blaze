@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use stl_core::{Event, Instance, InstanceFile, JobKind, LoaderKind, LoaderVersion, Settings, VersionEntry, VersionKind};
+use stl_core::{
+    Event, Instance, InstanceFile, LoaderKind, LoaderVersion, Settings, VersionEntry,
+    VersionKind,
+};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Screen {
@@ -13,7 +16,6 @@ pub enum Screen {
     Editor,
     Log,
     Settings,
-    Customization,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -37,8 +39,6 @@ pub enum Account {
 }
 
 pub struct Job {
-    pub instance: String,
-    pub kind: JobKind,
     pub stage: &'static str,
     pub result: Option<Result<usize, String>>,
 }
@@ -110,9 +110,16 @@ impl State {
         let error = |text| Some(Notice { text, error: true });
         match event {
             Event::Settings(settings) => self.settings = settings,
-            Event::InstanceFiles { instance, files } => { self.files_instance = Some(instance); self.instance_files = files; self.files_loading = false; },
+            Event::InstanceFiles { instance, files } => {
+                self.files_instance = Some(instance);
+                self.instance_files = files;
+                self.files_loading = false;
+            }
             Event::Instances(all) => {
-                let selection_missing = self.selected_instance.as_ref().is_none_or(|id| !all.iter().any(|i| &i.id == id));
+                let selection_missing = self
+                    .selected_instance
+                    .as_ref()
+                    .is_none_or(|id| !all.iter().any(|instance| &instance.id == id));
                 if selection_missing {
                     self.selected_instance = all.first().map(|i| i.id.clone());
                     if self.screen == Screen::InstanceDetails {
@@ -153,10 +160,8 @@ impl State {
                 self.account = Account::SignedOut;
                 self.sign_in_error = Some(e);
             }
-            Event::JobStarted { instance, kind } => {
+            Event::JobStarted { .. } => {
                 self.job = Some(Job {
-                    instance,
-                    kind,
                     stage: "Starting",
                     result: None,
                 });

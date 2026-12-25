@@ -2,49 +2,65 @@ use eframe::egui;
 use stl_core::{Command, Core};
 
 use crate::state::{SettingsTab, State};
+use crate::theme;
 
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core, ctx: &egui::Context) {
-    let ru = state.settings.language == "ru";
+    let is_russian = state.settings.language == "ru";
 
-    // Settings has one page title (rendered by the app header) and two internal tabs.
+    // The page title is rendered by the app header. These are the two inner tabs.
     ui.horizontal(|ui| {
-        let available = ui.available_width();
-        let tab_width = ((available - 10.0) / 2.0).max(150.0);
-        let launcher_label = if ru { "Лаунчер" } else { "Launcher" };
-        let customization_label = if ru { "Кастомизация" } else { "Customization" };
+        let available_width = ui.available_width();
+        let tab_width = ((available_width - 10.0) / 2.0).max(150.0);
         let inactive_fill = ui.style().visuals.widgets.inactive.bg_fill;
-        if ui.add_sized(
-            [tab_width, 38.0],
-            egui::Button::new(egui::RichText::new(launcher_label).strong())
-                .fill(if state.settings_tab == SettingsTab::Launcher {
-                    crate::theme::accent().gamma_multiply(0.22)
-                } else {
-                    inactive_fill
-                }),
-        ).clicked() {
+
+        let launcher_label = if is_russian { "Лаунчер" } else { "Launcher" };
+        let launcher_fill = if state.settings_tab == SettingsTab::Launcher {
+            theme::accent().gamma_multiply(0.22)
+        } else {
+            inactive_fill
+        };
+        let launcher_button = egui::Button::new(egui::RichText::new(launcher_label).strong())
+            .fill(launcher_fill);
+
+        if ui.add_sized([tab_width, 38.0], launcher_button).clicked() {
             state.settings_tab = SettingsTab::Launcher;
         }
-        if ui.add_sized(
-            [tab_width, 38.0],
+
+        let customization_label = if is_russian {
+            "Кастомизация"
+        } else {
+            "Customization"
+        };
+        let customization_fill = if state.settings_tab == SettingsTab::Customization {
+            theme::accent().gamma_multiply(0.22)
+        } else {
+            inactive_fill
+        };
+        let customization_button =
             egui::Button::new(egui::RichText::new(customization_label).strong())
-                .fill(if state.settings_tab == SettingsTab::Customization {
-                    crate::theme::accent().gamma_multiply(0.22)
-                } else {
-                    inactive_fill
-                }),
-        ).clicked() {
+                .fill(customization_fill);
+
+        if ui
+            .add_sized([tab_width, 38.0], customization_button)
+            .clicked()
+        {
             state.settings_tab = SettingsTab::Customization;
         }
     });
+
     ui.add_space(18.0);
 
     match state.settings_tab {
-        SettingsTab::Launcher => launcher_settings(ui, state, core, ctx, ru),
+        SettingsTab::Launcher => launcher_settings(ui, state, core, ctx, is_russian),
         SettingsTab::Customization => crate::screens::customization::show(ui, state, core),
     }
 }
 
-fn section<R>(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn section<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(18))
         .outer_margin(egui::Margin::symmetric(0, 4))
@@ -56,47 +72,91 @@ fn section<R>(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egu
         .inner
 }
 
-fn launcher_settings(ui: &mut egui::Ui, state: &mut State, core: &Core, ctx: &egui::Context, ru: bool) {
-    section(ui, if ru { "Загрузки" } else { "Downloads" }, |ui| {
+fn launcher_settings(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    core: &Core,
+    ctx: &egui::Context,
+    is_russian: bool,
+) {
+    let downloads_title = if is_russian { "Загрузки" } else { "Downloads" };
+    section(ui, downloads_title, |ui| {
+        let concurrency_label = if is_russian {
+            "Параллельные загрузки"
+        } else {
+            "Parallel downloads"
+        };
+
         ui.add(
             egui::Slider::new(&mut state.settings.concurrency, 4..=64)
-                .text(if ru { "Параллельные загрузки" } else { "Parallel downloads" })
+                .text(concurrency_label)
                 .show_value(true),
         );
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(if ru {
-                "Количество одновременных загрузок файлов игры и загрузчиков."
-            } else {
-                "How many game and mod-loader files can download at the same time."
-            })
-            .weak(),
-        );
+
+        let concurrency_hint = if is_russian {
+            "Количество одновременных загрузок файлов игры и загрузчиков."
+        } else {
+            "How many game and mod-loader files can download at the same time."
+        };
+        ui.label(egui::RichText::new(concurrency_hint).weak());
     });
 
-    section(ui, if ru { "Новые инстансы" } else { "New instances" }, |ui| {
+    let instances_title = if is_russian {
+        "Новые инстансы"
+    } else {
+        "New instances"
+    };
+    section(ui, instances_title, |ui| {
+        let memory_label = if is_russian {
+            "ОЗУ по умолчанию"
+        } else {
+            "Default instance RAM"
+        };
+
         ui.add(
             egui::Slider::new(&mut state.settings.default_memory_mb, 1024..=32768)
                 .step_by(512.0)
-                .text(if ru { "ОЗУ по умолчанию" } else { "Default instance RAM" })
+                .text(memory_label)
                 .suffix(" MB"),
         );
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(if ru {
-                "Это значение будет назначаться новым инстансам. Для существующих сборок ОЗУ меняется через Edit."
-            } else {
-                "This value is assigned to new instances. Existing instances can be changed through Edit."
-            })
-            .weak(),
-        );
+
+        let memory_hint = if is_russian {
+            concat!(
+                "Это значение будет назначаться новым инстансам. ",
+                "Для существующих сборок ОЗУ меняется через Edit."
+            )
+        } else {
+            concat!(
+                "This value is assigned to new instances. ",
+                "Existing instances can be changed through Edit."
+            )
+        };
+        ui.label(egui::RichText::new(memory_hint).weak());
     });
 
-    section(ui, if ru { "Язык и отображение" } else { "Language & display" }, |ui| {
+    let display_title = if is_russian {
+        "Язык и отображение"
+    } else {
+        "Language & display"
+    };
+    section(ui, display_title, |ui| {
         ui.horizontal(|ui| {
-            ui.label(if ru { "Язык интерфейса" } else { "Interface language" });
+            let language_label = if is_russian {
+                "Язык интерфейса"
+            } else {
+                "Interface language"
+            };
+            ui.label(language_label);
+
+            let selected_language = if state.settings.language == "ru" {
+                "Русский"
+            } else {
+                "English"
+            };
             egui::ComboBox::from_id_salt("launcher-language")
-                .selected_text(if state.settings.language == "ru" { "Русский" } else { "English" })
+                .selected_text(selected_language)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.settings.language, "en".into(), "English");
                     ui.selectable_value(&mut state.settings.language, "ru".into(), "Русский");
@@ -104,7 +164,9 @@ fn launcher_settings(ui: &mut egui::Ui, state: &mut State, core: &Core, ctx: &eg
         });
 
         ui.add_space(12.0);
-        ui.label(if ru { "Размер окна" } else { "Window size" });
+        let window_size_label = if is_russian { "Размер окна" } else { "Window size" };
+        ui.label(window_size_label);
+
         ui.horizontal(|ui| {
             ui.add(
                 egui::DragValue::new(&mut state.settings.window_width)
@@ -122,27 +184,44 @@ fn launcher_settings(ui: &mut egui::Ui, state: &mut State, core: &Core, ctx: &eg
             ui.add_space(12.0);
             ui.checkbox(&mut state.settings.fullscreen, "Fullscreen");
         });
+
         ui.add_space(10.0);
-        if ui.button(if ru { "Применить размер окна" } else { "Apply display settings" }).clicked() {
+        let apply_label = if is_russian {
+            "Применить размер окна"
+        } else {
+            "Apply display settings"
+        };
+        if ui.button(apply_label).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.settings.fullscreen));
+
             if !state.settings.fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                let window_size = egui::vec2(
                     state.settings.window_width,
                     state.settings.window_height,
-                )));
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(window_size));
             }
+
             core.send(Command::SaveSettings(state.settings.clone()));
         }
     });
 
     ui.add_space(14.0);
     ui.horizontal(|ui| {
-        if ui.button(if ru { "Сохранить настройки" } else { "Save settings" }).clicked() {
+        let save_label = if is_russian {
+            "Сохранить настройки"
+        } else {
+            "Save settings"
+        };
+        if ui.button(save_label).clicked() {
             core.send(Command::SaveSettings(state.settings.clone()));
         }
-        ui.label(
-            egui::RichText::new(if ru { "Изменения сохраняются в профиль лаунчера." } else { "Changes are saved to your launcher profile." })
-                .weak(),
-        );
+
+        let save_hint = if is_russian {
+            "Изменения сохраняются в профиль лаунчера."
+        } else {
+            "Changes are saved to your launcher profile."
+        };
+        ui.label(egui::RichText::new(save_hint).weak());
     });
 }

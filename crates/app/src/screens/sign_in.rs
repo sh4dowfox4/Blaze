@@ -23,7 +23,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 } else {
                     "Sign in with Microsoft"
                 };
-                if ui.add(theme::primary_with_opacity(label, state.settings.button_opacity)).clicked() {
+                if ui
+                    .add(theme::primary_with_opacity(
+                        label,
+                        state.settings.button_opacity,
+                    ))
+                    .clicked()
+                {
                     state.sign_in_error = None;
                     state.account = Account::Requesting;
                     core.send(Command::SignIn);

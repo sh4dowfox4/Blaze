@@ -144,7 +144,13 @@ async fn run(
 
     let stop = CancellationToken::new();
     *shared.game.lock().unwrap() = Some((id.to_owned(), stop.clone()));
-    let instance_log = shared.instance_logs.lock().unwrap().entry(id.to_owned()).or_insert_with(|| Arc::new(Mutex::new(crate::service::LogBuffer::default()))).clone();
+    let instance_log = shared
+        .instance_logs
+        .lock()
+        .unwrap()
+        .entry(id.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(crate::service::LogBuffer::default())))
+        .clone();
     instance_log.lock().unwrap().lines.clear();
     shared.log.lock().unwrap().lines.clear();
     shared.emit(Event::GameStarted {

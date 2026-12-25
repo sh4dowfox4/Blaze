@@ -10,7 +10,9 @@ pub fn open(state: &mut State, core: &Core, mut draft: Instance) {
     if draft.version.is_empty() {
         draft.version = state.latest_release().unwrap_or("").into();
     }
-    if draft.id.is_empty() { draft.memory_mb = state.settings.default_memory_mb; }
+    if draft.id.is_empty() {
+        draft.memory_mb = state.settings.default_memory_mb;
+    }
     let snapshots = state
         .versions
         .iter()
@@ -109,7 +111,9 @@ fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     }
     let game_version = state.editor.draft.version.clone();
     let loader_version = match &mut state.editor.draft.loader {
-        Loader::Fabric { version } | Loader::Forge { version } | Loader::NeoForge { version } => version,
+        Loader::Fabric { version }
+        | Loader::Forge { version }
+        | Loader::NeoForge { version } => version,
         Loader::Vanilla => return,
     };
     let key = (kind, game_version.clone());
@@ -119,11 +123,16 @@ fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             core.send(Command::LoadLoaders { game_version, loader: kind });
         }
         Some(Err(e)) if e.is_empty() => {
-            ui.horizontal(|ui| { ui.spinner(); ui.label(format!("Loading {kind:?} versions...")); });
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Loading {kind:?} versions..."));
+            });
         }
         Some(Err(e)) => {
             ui.colored_label(theme::ERROR, e);
-            if ui.button("Retry").clicked() { state.loaders.remove(&key); }
+            if ui.button("Retry").clicked() {
+                state.loaders.remove(&key);
+            }
         }
         Some(Ok(list)) if list.is_empty() => {
             ui.label(format!("{kind:?} does not support this Minecraft version."));
@@ -134,7 +143,13 @@ fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 *loader_version = best.version.clone();
             }
             let selected = list.iter().find(|v| v.version == *loader_version)
-                .map(|v| if v.recommended { format!("{} - recommended", v.version) } else { v.version.clone() })
+                .map(|version| {
+                    if version.recommended {
+                        format!("{} - recommended", version.version)
+                    } else {
+                        version.version.clone()
+                    }
+                })
                 .unwrap_or_else(|| loader_version.clone());
             egui::ComboBox::from_label(format!("{kind:?} version"))
                 .selected_text(selected)
@@ -160,19 +175,26 @@ fn detected_java() -> Vec<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(if cfg!(windows) { "java.exe" } else { "java" });
-            if candidate.is_file() && !paths.contains(&candidate) { paths.push(candidate); }
+            if candidate.is_file() && !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
         }
     }
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/usr/lib/jvm") {
         for entry in entries.flatten() {
             let candidate = entry.path().join("bin/java");
-            if candidate.is_file() && !paths.contains(&candidate) { paths.push(candidate); }
+            if candidate.is_file() && !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
         }
     }
     if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let candidate = PathBuf::from(home).join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
-        if candidate.is_file() && !paths.contains(&candidate) { paths.push(candidate); }
+        let java_executable = if cfg!(windows) { "java.exe" } else { "java" };
+        let candidate = PathBuf::from(home).join("bin").join(java_executable);
+        if candidate.is_file() && !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
     }
     paths
 }
@@ -187,12 +209,25 @@ fn runtime(ui: &mut egui::Ui, draft: &mut Instance) {
     ui.label("Java runtime (automatic uses launcher detection)");
     let candidates = detected_java();
     egui::ComboBox::from_label("Detected Java installations")
-        .selected_text(draft.java_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Automatic".into()))
+        .selected_text(
+            draft
+                .java_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "Automatic".into()),
+        )
         .show_ui(ui, |ui| {
-            if ui.selectable_label(draft.java_path.is_none(), "Automatic").clicked() { draft.java_path = None; }
+            if ui.selectable_label(draft.java_path.is_none(), "Automatic").clicked() {
+                draft.java_path = None;
+            }
             for candidate in &candidates {
                 let selected = draft.java_path.as_ref() == Some(candidate);
-                if ui.selectable_label(selected, candidate.display().to_string()).clicked() { draft.java_path = Some(candidate.clone()); }
+                if ui
+                    .selectable_label(selected, candidate.display().to_string())
+                    .clicked()
+                {
+                    draft.java_path = Some(candidate.clone());
+                }
             }
         });
     ui.label("Or enter a Java executable path manually");
@@ -229,17 +264,41 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             );
             ui.label(format!("Version: {}", state.editor.draft.version));
             ui.label("Instance icon");
-            let mut icon_path = state.editor.draft.icon_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            let mut icon_path = state
+                .editor
+                .draft
+                .icon_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut icon_path).desired_width(ui.available_width()-100.0).hint_text("Optional image file"));
-                if ui.button("Browse…").clicked() { if let Some(file) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() { icon_path = file.display().to_string(); } }
+                ui.add(
+                    egui::TextEdit::singleline(&mut icon_path)
+                        .desired_width(ui.available_width() - 100.0)
+                        .hint_text("Optional image file"),
+                );
+                if ui.button("Browse…").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                    {
+                        icon_path = file.display().to_string();
+                    }
+                }
             });
-            state.editor.draft.icon_path = (!icon_path.trim().is_empty()).then(|| PathBuf::from(icon_path));
+            state.editor.draft.icon_path = (!icon_path.trim().is_empty())
+                .then(|| PathBuf::from(icon_path));
             versions(ui, state, core);
             loader(ui, state, core);
             runtime(ui, &mut state.editor.draft);
             ui.horizontal(|ui| {
-                if ui.add(theme::primary_with_opacity("Save", state.settings.button_opacity)).clicked() {
+                if ui
+                    .add(theme::primary_with_opacity(
+                        "Save",
+                        state.settings.button_opacity,
+                    ))
+                    .clicked()
+                {
                     core.send(Command::SaveInstance(state.editor.draft.clone()));
                 }
                 if ui.button("Cancel").clicked() {

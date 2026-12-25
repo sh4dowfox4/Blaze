@@ -58,7 +58,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         }
         Some(Err(error)) => {
             ui.colored_label(theme::ERROR, error);
-            if ui.add(theme::primary_with_opacity("Retry", state.settings.button_opacity)).clicked() {
+            if ui
+                .add(theme::primary_with_opacity(
+                    "Retry",
+                    state.settings.button_opacity,
+                ))
+                .clicked()
+            {
                 core.send(match job.kind {
                     JobKind::Play => Command::Play(job.instance.clone()),
                     #[cfg(feature = "test-launch")]
