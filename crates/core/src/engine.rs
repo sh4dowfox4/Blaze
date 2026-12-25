@@ -1,0 +1,120 @@
+//! Carries out a plan: makes files present, then starts the game.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use stl_fetch::{Downloader, FileIndex, Progress};
+use stl_java::LaunchSpec;
+use stl_meta::Platform;
+use tokio_util::sync::CancellationToken;
+
+use crate::instance::Instance;
+use crate::layout::Layout;
+use crate::plan::LaunchPlan;
+use crate::player::Player;
+
+/// Downloads bad or missing managed files and prepares natives. With `repair`
+/// every file is rehashed. Only `store/` and `java/` are written to.
+pub(crate) async fn install(
+    plan: &LaunchPlan,
+    downloader: &Downloader,
+    index: Arc<FileIndex>,
+    repair: bool,
+    progress: Arc<Progress>,
+    cancel: CancellationToken,
+) -> Result<usize> {
+    let files = plan.files.clone();
+    let result = downloader
+        .ensure(files, index.clone(), repair, progress, cancel)
+        .await;
+    // Keep what was verified even if the job failed or was cancelled.
+    let saved = index.save();
+    let count = result?;
+    saved?;
+
+    for dir in &plan.dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+    for link in &plan.links {
+        make_link(link)?;
+    }
+    let (natives, dir) = (plan.natives.clone(), plan.natives_dir.clone());
+    tokio::task::spawn_blocking(move || crate::natives::extract(&natives, &dir, repair)).await??;
+    Ok(count)
+}
+
+#[cfg(unix)]
+fn make_link(link: &stl_java::Link) -> Result<()> {
+    if std::fs::read_link(&link.path).is_ok_and(|t| t.as_os_str() == link.target.as_str()) {
+        return Ok(());
+    }
+    if let Some(parent) = link.path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(&link.path);
+    std::os::unix::fs::symlink(&link.target, &link.path)
+        .with_context(|| format!("cannot link {}", link.path.display()))
+}
+
+/// Windows runtimes contain no links.
+#[cfg(not(unix))]
+fn make_link(_: &stl_java::Link) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn launch_spec(
+    plan: &LaunchPlan,
+    layout: &Layout,
+    instance: &Instance,
+    player: &Player,
+    platform: Platform,
+) -> Result<LaunchSpec> {
+    let game_dir = layout.instance(&instance.id);
+    std::fs::create_dir_all(&game_dir).context("cannot create the instance directory")?;
+
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let classpath: Vec<String> = plan.classpath.iter().map(|p| path(p)).collect();
+    let values = HashMap::from([
+        ("auth_player_name", player.name.clone()),
+        ("auth_uuid", player.uuid.clone()),
+        ("auth_access_token", player.token.clone()),
+        ("auth_xuid", String::new()),
+        ("clientid", String::new()),
+        (
+            "user_type",
+            if player.demo { "legacy" } else { "msa" }.to_owned(),
+        ),
+        ("version_name", instance.version.clone()),
+        ("version_type", plan.version_type.clone()),
+        ("game_directory", path(&game_dir)),
+        ("assets_root", path(&layout.assets())),
+        ("assets_index_name", plan.asset_index.clone()),
+        ("natives_directory", path(&plan.natives_dir)),
+        ("library_directory", path(&layout.store().join("maven"))),
+        ("classpath", classpath.join(platform.classpath_separator())),
+        (
+            "classpath_separator",
+            platform.classpath_separator().to_owned(),
+        ),
+        ("launcher_name", "stlauncher".to_owned()),
+        ("launcher_version", env!("CARGO_PKG_VERSION").to_owned()),
+    ]);
+    let fill = |a: &String| crate::args::substitute(a, &values);
+    let mut args: Vec<String> = plan.jvm_args.iter().map(fill).collect();
+    args.push(plan.main_class.clone());
+    args.extend(plan.game_args.iter().map(fill));
+    let mut secrets = Vec::new();
+    if player.demo {
+        args.push("--demo".into());
+    } else {
+        secrets.push(player.token.clone());
+    }
+
+    Ok(LaunchSpec {
+        java: plan.java.clone(),
+        args,
+        cwd: game_dir,
+        secrets,
+    })
+}

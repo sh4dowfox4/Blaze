@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/core", "crates/meta", "crates/fetch", "crates/auth", "crates/java"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+stl-core = { path = "crates/core" }
+stl-meta = { path = "crates/meta" }
+stl-fetch = { path = "crates/fetch" }
+stl-auth = { path = "crates/auth" }
+stl-java = { path = "crates/java" }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time", "net"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream", "http2", "system-proxy", "blocking"] }
+sha1 = "0.10"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rayon = "1"
+directories = "6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+keyring = { version = "3", features = ["windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "links", "clipboard"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"

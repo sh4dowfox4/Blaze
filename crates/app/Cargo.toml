@@ -1,0 +1,18 @@
+[package]
+name = "stlauncher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+directories.workspace = true
+eframe.workspace = true
+stl-core.workspace = true
+reqwest.workspace = true
+image.workspace = true
+rfd = "0.15"
+
+[features]
+test-launch = ["stl-core/test-launch"]
