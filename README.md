@@ -1,10 +1,22 @@
-# STLauncher UI card layout fix
+# STLauncher — compact instances UI
 
-Changes:
-- Rebuilt the instance cards with a fixed icon column, bounded title/metadata column, and separated action row.
-- Removed the cramped inline `SELECTED` label; selected instances use an accent-colored card border instead.
-- Added visible `Play`, `Edit`, `Repair files`, `Delete`, and `Logs` actions with consistent heights and spacing.
-- Selected instance rows and the launcher logo now use the configured accent color instead of a fixed green tint.
+Recent interface and instance-management changes:
+
+- Home uses compact, two-column instance cards with only `Play` and a vertical
+  three-dot menu. Clicking an instance icon or its information area opens details.
+- Instance icons are center-cropped to a square, cached by display size, and drawn
+  with rounded corners.
+- The detail header shows the icon, name, Minecraft/loader version, accumulated
+  playtime, `Play`, and a vertical three-dot menu.
+- Instance actions (`Open Folder`, `Edit`, `Repair`, `Logs`, and `Delete`) are
+  grouped in the overflow menu instead of occupying the page header.
+- Game content can be searched and filtered by category. Individual files use
+  an enable/disable switch and a separate delete button.
+- Multiple files can be selected and enabled, disabled, or deleted together.
+- Playtime is saved to `instance.json` and remains compatible with existing
+  instances because the new metadata field has a Serde default.
+- Server-season installation, progress reporting, and season Quick Play remain
+  integrated with the regular instance workflow.
 
 Build from the workspace root:
 
@@ -131,3 +143,61 @@ example address with your server IP or hostname and port; do not include
 During season installation, the launcher shows separate progress for the
 Minecraft/loader files, season content archives, and final setup. The panel
 also shows a short installation log and provides a cancel action.
+
+## Content browser
+
+The Content screen searches the live Modrinth and CurseForge catalogs. It
+supports provider/type selection, Minecraft version and loader filters, and
+project cards with artwork, author, description, and download counts. Opening a
+project displays a dedicated detail page with the official provider page, full
+description, screenshot gallery, and a separate versions tab. Users can choose
+a specific release or ask STLauncher to select the newest release compatible
+with an instance's Minecraft version and mod loader.
+
+Search, detail, version, and image requests run outside the UI frame. Results
+from older searches are ignored, loading and retry states are shown, and
+installed JARs use the shared atomic downloader with SHA-1/size verification
+when the provider supplies those values. Resource packs, data packs, and shaders
+can be browsed; installation from the catalog is currently limited to mods.
+
+CurseForge requests are routed through `https://api.stserver.ru/v1`. The
+launcher contains no CurseForge API key. The gateway must expose the routes
+listed in [`docs/CATALOG_API.md`](docs/CATALOG_API.md), including full project
+descriptions and the streaming file-download proxy.
+
+## UI update: custom title bar and catalog alignment
+
+The native window decorations are disabled in favor of an egui title bar with
+minimize, maximize/restore, and close controls. The title bar supports dragging
+and double-click maximize/restore; thin edge and corner handles preserve window
+resizing. The account control stays immediately to the left of the window
+controls.
+
+Content catalogue cards now reserve a fixed right-hand action column so the
+Install menu stays aligned to the right edge. Instance overflow menus have a
+wider 48x40 click target while keeping their three-dot artwork centered.
+
+## Instance creation and import
+
+The instance creator opens as a modal with three workflows:
+
+- **Custom Setup** configures the Minecraft version, supported loader, Java executable,
+  JVM arguments, memory allocation, and game-window settings. The memory maximum is
+  calculated from physical RAM with 2 GiB reserved for the operating system; the
+  memory field also accepts a manually entered value.
+- **Upload a modpack** imports a Modrinth `.mrpack` archive, verifies its manifest and
+  downloaded file hashes, and applies client overrides.
+- **Import instance** scans the common Prism Launcher and Modrinth App locations.
+  Modrinth App's `app.db` is opened read-only. The importer copies game content and
+  selected settings, not another launcher's binaries or metadata.
+
+Quilt instances and Quilt-based `.mrpack` packs are currently not importable because
+Quilt is not yet part of the core `Loader` model. The Quilt option is displayed as
+unavailable rather than silently importing it as Vanilla.
+
+The Modrinth App database reader uses `rusqlite` with the bundled SQLite library.
+Use Rust 1.89 or newer. If the workspace lockfile predates this dependency, run
+`cargo check --workspace` without `--locked` once so Cargo can update `Cargo.lock`.
+
+The create dialog uses a translucent, input-blocking backdrop. A true Gaussian blur
+behind the dialog is not available through the current egui rendering path.

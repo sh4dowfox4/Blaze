@@ -1,12 +1,39 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::Command as ProcessCommand;
+use std::sync::OnceLock;
 
 use eframe::egui;
-use stl_core::{Command, Core, Instance, Loader, LoaderKind, VersionKind};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use stl_core::{
+    Command, Core, ExternalInstanceImport, Instance, Loader, LoaderKind, VersionKind,
+};
 
-use crate::state::{Editor, Screen, State};
+use crate::state::{
+    CreateFlow, CreateModalStage, Editor, ExternalInstanceCandidate, Screen, State,
+};
 use crate::theme;
 
-pub fn open(state: &mut State, core: &Core, mut draft: Instance) {
+pub fn open(state: &mut State, core: &Core, draft: Instance) {
+    open_custom(state, core, draft);
+}
+
+pub fn open_chooser(state: &mut State, core: &Core) {
+    prepare(state, core, Instance::default(), CreateModalStage::ChooseMethod);
+}
+
+pub fn open_custom(state: &mut State, core: &Core, draft: Instance) {
+    prepare(state, core, draft, CreateModalStage::CustomSetup);
+}
+
+fn prepare(state: &mut State, core: &Core, mut draft: Instance, stage: CreateModalStage) {
+    let return_screen = if state.screen == Screen::Editor {
+        Screen::Instances
+    } else {
+        state.screen
+    };
     if draft.version.is_empty() {
         draft.version = state.latest_release().unwrap_or("").into();
     }
@@ -20,14 +47,25 @@ pub fn open(state: &mut State, core: &Core, mut draft: Instance) {
     if state.versions.is_empty() && !state.versions_loading {
         load_versions(state, core);
     }
-    // A failed loader list is retried the next time the editor opens.
-    state.loaders.retain(|_, l| l.is_ok());
+    state.loaders.retain(|_, result| result.is_ok());
+    let memory_input = draft.memory_mb.to_string();
+    let width_input = draft.window_width.to_string();
+    let height_input = draft.window_height.to_string();
     state.editor = Editor {
         draft,
-        snapshots,
         filter: String::new(),
+        version_filter: String::new(),
+        memory_input,
+        width_input,
+        height_input,
+        snapshots,
+        return_screen,
+        modpack_path: None,
     };
-    state.screen = Screen::Editor;
+    state.create_flow = Some(CreateFlow {
+        stage,
+        ..CreateFlow::default()
+    });
 }
 
 fn load_versions(state: &mut State, core: &Core) {
@@ -36,84 +74,666 @@ fn load_versions(state: &mut State, core: &Core) {
     core.send(Command::LoadVersions);
 }
 
+pub fn show_create_modal(
+    ctx: &egui::Context,
+    state: &mut State,
+    core: &Core,
+    loader_icons: &std::collections::HashMap<String, egui::TextureHandle>,
+) {
+    let Some(stage) = state.create_flow.as_ref().map(|flow| flow.stage) else {
+        return;
+    };
+
+    let preferred_size = match stage {
+        CreateModalStage::ChooseMethod => egui::vec2(560.0, 390.0),
+        CreateModalStage::CustomSetup => egui::vec2(650.0, 710.0),
+        CreateModalStage::UploadModpack => egui::vec2(560.0, 360.0),
+        CreateModalStage::ImportInstances => egui::vec2(680.0, 570.0),
+    };
+    let screen_rect = ctx.content_rect();
+    let size = egui::vec2(
+        preferred_size.x.min((screen_rect.width() - 28.0).max(420.0)),
+        preferred_size.y.min((screen_rect.height() - 28.0).max(320.0)),
+    );
+    let mut close = false;
+    let mut back_to_methods = false;
+
+    // Use egui's native Modal instead of layering an Area behind a Window.
+    // ComboBox/Popup menus are then placed above the modal and remain clickable.
+    // Modal also consumes background input and handles Escape only when no popup is open.
+    // The frame contributes 18 px of inner margin on each side, so constrain
+    // the content area to the requested outer dialog size minus those margins.
+    let inner_size = egui::vec2(
+        (size.x - 36.0).max(220.0),
+        (size.y - 36.0).max(180.0),
+    );
+    let modal_response = egui::Modal::new(egui::Id::unique("create-instance-modal"))
+        .backdrop_color(egui::Color32::from_black_alpha(178))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::same(18)),
+        )
+        .show(ctx, |ui| {
+            // Keep the modal at the intended size while allowing its inner scroll area
+            // to handle smaller displays and long custom-setup forms.
+            ui.set_min_size(inner_size);
+            ui.set_max_size(inner_size);
+
+            ui.horizontal(|ui| {
+                ui.heading(match stage {
+                    CreateModalStage::ChooseMethod => "Create instance",
+                    CreateModalStage::CustomSetup => "Custom setup",
+                    CreateModalStage::UploadModpack => "Upload a modpack",
+                    CreateModalStage::ImportInstances => "Import instances",
+                });
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.small_button("×").on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    },
+                );
+            });
+            ui.separator();
+            ui.add_space(8.0);
+
+            match stage {
+                CreateModalStage::ChooseMethod => {
+                    draw_method_picker(ui, state, core);
+                }
+                CreateModalStage::CustomSetup => {
+                    draw_custom_setup(ui, state, core, loader_icons, &mut back_to_methods);
+                }
+                CreateModalStage::UploadModpack => {
+                    draw_modpack_picker(ui, state, &mut back_to_methods);
+                }
+                CreateModalStage::ImportInstances => {
+                    draw_import_picker(ui, state, core, &mut back_to_methods);
+                }
+            }
+        });
+
+    if modal_response.should_close() {
+        close = true;
+    }
+    if close {
+        state.catalog_pending_install = None;
+        state.create_flow = None;
+        return;
+    }
+    if back_to_methods {
+        if let Some(flow) = &mut state.create_flow {
+            flow.stage = CreateModalStage::ChooseMethod;
+            flow.import_search.clear();
+            flow.import_selected.clear();
+        }
+    }
+}
+
+fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
+    ui.label(
+        egui::RichText::new("Choose how you want to create your Minecraft instance.")
+            .weak()
+            .size(13.5),
+    );
+    ui.add_space(10.0);
+
+    let methods = [
+        (
+            "Custom Setup",
+            "Choose Minecraft version, loader, memory and Java settings.",
+            CreateModalStage::CustomSetup,
+        ),
+        (
+            "Upload a modpack",
+            "Create an instance from a Modrinth .mrpack archive.",
+            CreateModalStage::UploadModpack,
+        ),
+        (
+            "Import instance",
+            "Find and copy instances from Prism Launcher or Modrinth App.",
+            CreateModalStage::ImportInstances,
+        ),
+    ];
+
+    // Allocate all method cards using one measured width and one fixed height.
+    // This prevents the old content-sized frames from producing a staircase layout.
+    let card_width = ui.available_width().max(260.0);
+    let card_height = 72.0;
+    for (title, description, next_stage) in methods {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(card_width, card_height),
+            egui::Sense::hover(),
+        );
+        let pointer_inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| rect.contains(pos));
+        let fill = if pointer_inside {
+            theme::SURFACE_HI
+        } else {
+            theme::SURFACE_HI.gamma_multiply(0.55)
+        };
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(10), fill);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(10),
+            egui::Stroke::new(
+                1.0,
+                if pointer_inside { theme::accent() } else { theme::SURFACE_HI },
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        let marker = match next_stage {
+            CreateModalStage::CustomSetup => "1",
+            CreateModalStage::UploadModpack => "2",
+            CreateModalStage::ImportInstances => "3",
+            CreateModalStage::ChooseMethod => "•",
+        };
+        let inner_rect = rect.shrink2(egui::vec2(14.0, 8.0));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |row| {
+                let (marker_rect, _) = row.allocate_exact_size(
+                    egui::vec2(30.0, 30.0),
+                    egui::Sense::hover(),
+                );
+                row.painter().circle_filled(
+                    marker_rect.center(),
+                    14.0,
+                    theme::accent().gamma_multiply(0.18),
+                );
+                row.painter().text(
+                    marker_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    marker,
+                    egui::FontId::proportional(14.0),
+                    theme::accent(),
+                );
+                row.add_space(10.0);
+
+                let text_width = (inner_rect.width() - 30.0 - 10.0 - 24.0).max(100.0);
+                row.allocate_ui_with_layout(
+                    egui::vec2(text_width, 48.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |text| {
+                        text.label(egui::RichText::new(title).strong().size(15.0));
+                        text.label(egui::RichText::new(description).weak().size(12.5));
+                    },
+                );
+            },
+        );
+        // A vector arrow is painted in a fixed right-hand gutter, independent of text length.
+        let arrow_center = egui::pos2(rect.right() - 25.0, rect.center().y);
+        let arrow_color = ui.visuals().weak_text_color();
+        ui.painter().line_segment(
+            [arrow_center + egui::vec2(-4.0, -6.0), arrow_center + egui::vec2(2.0, 0.0)],
+            egui::Stroke::new(1.8, arrow_color),
+        );
+        ui.painter().line_segment(
+            [arrow_center + egui::vec2(2.0, 0.0), arrow_center + egui::vec2(-4.0, 6.0)],
+            egui::Stroke::new(1.8, arrow_color),
+        );
+
+        // Register the complete card after its labels and decorative child UI.
+        // This makes the whole rectangle clickable, including text and icon.
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("create-method-card", marker)),
+            egui::Sense::click(),
+        );
+        if response.clicked() {
+            match next_stage {
+                CreateModalStage::CustomSetup => {
+                    if let Some(flow) = &mut state.create_flow {
+                        flow.stage = CreateModalStage::CustomSetup;
+                    }
+                }
+                CreateModalStage::ImportInstances => {
+                    let (candidates, error) = discover_external_instances();
+                    if let Some(flow) = &mut state.create_flow {
+                        flow.stage = CreateModalStage::ImportInstances;
+                        flow.import_candidates = candidates;
+                        flow.import_error = error;
+                        flow.import_scanned = true;
+                        flow.import_selected.clear();
+                    }
+                }
+                CreateModalStage::UploadModpack => {
+                    if let Some(flow) = &mut state.create_flow {
+                        flow.stage = CreateModalStage::UploadModpack;
+                    }
+                }
+                CreateModalStage::ChooseMethod => {}
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    ui.add_space(2.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.button("Cancel").clicked() {
+            state.create_flow = None;
+        }
+    });
+    let _ = core;
+}
+
+fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
+    ui.label("Select a Modrinth modpack archive (.mrpack).");
+    ui.add_space(12.0);
+    let current = state
+        .create_flow
+        .as_ref()
+        .map(|flow| flow.modpack_path.clone())
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::vec2(ui.available_width() - 108.0, 38.0),
+            egui::TextEdit::singleline(&mut state.create_flow.as_mut().unwrap().modpack_path)
+                .hint_text("Path to .mrpack file"),
+        );
+        if ui.button("Browse…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Modrinth modpack", &["mrpack"])
+                .pick_file()
+        {
+            if let Some(flow) = &mut state.create_flow {
+                flow.modpack_path = path.display().to_string();
+            }
+        }
+    });
+    if !current.is_empty() {
+        ui.label(egui::RichText::new(current).weak().small());
+    }
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(
+            "The game version and mod loader will be read from the pack manifest. Mod files and client overrides will be imported.",
+        )
+        .weak()
+        .size(12.5),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        if ui.button("Back").clicked() {
+            *back = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let selected = state
+                .create_flow
+                .as_ref()
+                .is_some_and(|flow| !flow.modpack_path.trim().is_empty());
+            if ui.add_enabled(selected, theme::primary_with_opacity("Continue", 1.0)).clicked() {
+                let path = state.create_flow.as_ref().unwrap().modpack_path.trim().to_owned();
+                let path = PathBuf::from(path);
+                if !path.is_file() {
+                    state.notice = Some(crate::state::Notice {
+                        text: "Select an existing .mrpack file.".into(),
+                        error: true,
+                    });
+                    return;
+                }
+                state.editor.modpack_path = Some(path.clone());
+                if state.editor.draft.name.trim().is_empty() {
+                    state.editor.draft.name = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Imported Modpack")
+                        .to_owned();
+                }
+                if let Some(flow) = &mut state.create_flow {
+                    flow.stage = CreateModalStage::CustomSetup;
+                }
+            }
+        });
+    });
+}
+
+fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &mut bool) {
+    let default_memory_mb = state.settings.default_memory_mb;
+    let Some(flow) = state.create_flow.as_mut() else { return };
+    if let Some(error) = &flow.import_error {
+        ui.colored_label(theme::WARNING, error);
+    }
+    ui.horizontal(|ui| {
+        ui.label("Search instances");
+        ui.add(
+            egui::TextEdit::singleline(&mut flow.import_search)
+                .hint_text("Instance name or launcher")
+                .desired_width(260.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Rescan").clicked() {
+                let (candidates, error) = discover_external_instances();
+                flow.import_candidates = candidates;
+                flow.import_error = error;
+                flow.import_scanned = true;
+                flow.import_selected.clear();
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    let query = flow.import_search.trim().to_lowercase();
+    let visible: Vec<usize> = flow
+        .import_candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            query.is_empty()
+                || candidate.name.to_lowercase().contains(&query)
+                || candidate.platform.to_lowercase().contains(&query)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    egui::Frame::group(ui.style()).show(ui, |panel| {
+        panel.set_min_height(300.0);
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .auto_shrink(false)
+            .show(panel, |list| {
+                if visible.is_empty() {
+                    list.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(if flow.import_candidates.is_empty() {
+                            "No Prism Launcher or Modrinth App instances were found."
+                        } else {
+                            "No instances match your search."
+                        });
+                    });
+                }
+                for index in visible {
+                    let candidate = &flow.import_candidates[index];
+                    let path = candidate.source_path.clone();
+                    let mut selected = flow.import_selected.contains(&path);
+                    list.horizontal(|row| {
+                        if row.checkbox(&mut selected, "").changed() {
+                            if selected {
+                                flow.import_selected.insert(path.clone());
+                            } else {
+                                flow.import_selected.remove(&path);
+                            }
+                        }
+                        row.vertical(|details| {
+                            details.label(egui::RichText::new(&candidate.name).strong());
+                            details.label(
+                                egui::RichText::new(format!(
+                                    "{} · Minecraft {} · {}",
+                                    candidate.platform,
+                                    candidate.game_version,
+                                    loader_description(&candidate.loader),
+                                ))
+                                .weak()
+                                .size(12.0),
+                            );
+                            details.label(egui::RichText::new(candidate.source_path.display().to_string()).weak().small());
+                        });
+                    });
+                    list.separator();
+                }
+            });
+    });
+
+    let selected_count = flow.import_selected.len();
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui.button("Back").clicked() {
+            *back = true;
+        }
+        ui.label(egui::RichText::new(format!("Selected: {selected_count}")).weak());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_import = selected_count > 0 && !flow.importing;
+            if ui.add_enabled(can_import, theme::primary_with_opacity("Import selected", 1.0)).clicked() {
+                let imports = flow
+                    .import_candidates
+                    .iter()
+                    .filter(|candidate| flow.import_selected.contains(&candidate.source_path))
+                    .map(|candidate| ExternalInstanceImport {
+                        source_path: candidate.source_path.clone(),
+                        allowed_root: candidate.allowed_root.clone(),
+                        icon_path: candidate.icon_path.clone(),
+                        name: candidate.name.clone(),
+                        version: candidate.game_version.clone(),
+                        loader: candidate.loader.clone(),
+                        memory_mb: default_memory_mb,
+                    })
+                    .collect::<Vec<_>>();
+                flow.importing = true;
+                core.send(Command::ImportExternalInstances(imports));
+            }
+        });
+    });
+    if flow.importing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Copying selected instances…");
+        });
+    }
+}
+
+fn draw_custom_setup(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    core: &Core,
+    loader_icons: &std::collections::HashMap<String, egui::TextureHandle>,
+    back: &mut bool,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("create-instance-custom-setup")
+        .auto_shrink(false)
+        .max_height(560.0)
+        .show(ui, |body| {
+            let draft = &mut state.editor.draft;
+            body.horizontal(|row| {
+                crate::screens::instances::instance_tile(row, 78.0, Some(draft));
+                row.add_space(12.0);
+                row.vertical(|actions| {
+                    if actions.button("Upload icon").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                            .pick_file()
+                    {
+                        draft.icon_path = Some(path);
+                    }
+                    if let Some(path) = &draft.icon_path {
+                        actions.label(egui::RichText::new(path.file_name().and_then(|v| v.to_str()).unwrap_or("Custom icon")).weak().small());
+                    } else {
+                        actions.label(egui::RichText::new("Use the default instance icon").weak().small());
+                    }
+                });
+            });
+
+            body.add_space(12.0);
+            body.label(egui::RichText::new("Name").strong());
+            body.add(
+                egui::TextEdit::singleline(&mut state.editor.draft.name)
+                    .hint_text("My Minecraft instance")
+                    .desired_width(f32::INFINITY),
+            );
+
+            let modpack_import = state.editor.modpack_path.is_some();
+            if modpack_import {
+                body.add_space(10.0);
+                body.label(egui::RichText::new("Modpack settings").strong());
+                body.label(egui::RichText::new("Minecraft version and loader are defined by the selected .mrpack archive.").weak().size(12.5));
+            } else {
+                body.add_space(10.0);
+                draw_loader_picker(body, state, loader_icons, core);
+                body.add_space(12.0);
+                versions(body, state, core);
+                body.add_space(12.0);
+                loader_version(body, state, core);
+            }
+
+            body.add_space(14.0);
+            runtime(body, state);
+            body.add_space(14.0);
+            window_settings(body, state);
+        });
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("Back").clicked() {
+            if state.editor.modpack_path.is_some() {
+                state.editor.modpack_path = None;
+                if let Some(flow) = &mut state.create_flow {
+                    flow.stage = CreateModalStage::UploadModpack;
+                }
+            } else {
+                *back = true;
+            }
+        }
+        if state.busy() && state.job.as_ref().is_some_and(|job| job.kind == stl_core::JobKind::ModpackInstall) {
+            ui.spinner();
+            ui.label(state.job.as_ref().map(|job| job.stage).unwrap_or("Installing modpack"));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if state.editor.draft.id.is_empty() { "Create instance" } else { "Save changes" };
+            let enabled = !state.busy()
+                && !state.editor.draft.name.trim().is_empty()
+                && (state.editor.modpack_path.is_some() || !state.editor.draft.version.trim().is_empty());
+            if ui.add_enabled(enabled, theme::primary_with_opacity(label, 1.0)).clicked() {
+                if let Some(archive) = state.editor.modpack_path.clone() {
+                    core.send(Command::InstallMrpack {
+                        archive,
+                        instance: state.editor.draft.clone(),
+                    });
+                } else {
+                    core.send(Command::SaveInstance(state.editor.draft.clone()));
+                }
+            }
+        });
+    });
+}
+
 fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     if state.versions_loading {
         ui.spinner();
     }
     if let Some(error) = state.versions_error.clone() {
         ui.colored_label(theme::ERROR, error);
-        if ui.button("Retry").clicked() {
+        if ui.button("Retry versions").clicked() {
             load_versions(state, core);
         }
     }
     if state.versions_offline {
         ui.colored_label(theme::WARNING, "Offline: showing the saved version list.");
     }
-    let editor = &mut state.editor;
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut editor.filter)
-                .hint_text("Search")
-                .desired_width(150.0),
+
+    ui.label(egui::RichText::new("Game version").strong());
+    ui.horizontal(|row| {
+        row.add(
+            egui::TextEdit::singleline(&mut state.editor.version_filter)
+                .hint_text("Search versions")
+                .desired_width(180.0),
         );
-        ui.checkbox(&mut editor.snapshots, "Snapshots");
-    });
-    let shown: Vec<&str> = state
-        .versions
-        .iter()
-        .filter(|v| v.kind == VersionKind::Release || editor.snapshots)
-        .filter(|v| v.id.contains(editor.filter.trim()))
-        .map(|v| v.id.as_str())
-        .collect();
-    let height = ui.text_style_height(&egui::TextStyle::Button) + 8.0;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("versions")
-            .max_height(150.0)
-            .auto_shrink(false)
-            .show_rows(ui, height, shown.len(), |ui, range| {
-                for &id in &shown[range] {
-                    if ui
-                        .selectable_label(editor.draft.version == id, id)
-                        .clicked()
-                    {
-                        editor.draft.version = id.to_owned();
+        egui::ComboBox::from_id_salt("create-instance-game-version")
+            .selected_text(if state.editor.draft.version.is_empty() {
+                "Select version".to_owned()
+            } else {
+                state.editor.draft.version.clone()
+            })
+            .width((row.available_width() - 8.0).max(150.0))
+            .show_ui(row, |menu| {
+                menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
+                menu.separator();
+                let query = state.editor.version_filter.trim().to_lowercase();
+                for version in &state.versions {
+                    if version.kind != VersionKind::Release && !state.editor.snapshots {
+                        continue;
+                    }
+                    if !query.is_empty() && !version.id.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    if menu.selectable_label(state.editor.draft.version == version.id, &version.id).clicked() {
+                        state.editor.draft.version = version.id.clone();
                     }
                 }
             });
     });
 }
 
-fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let current_kind = state.editor.draft.loader.kind();
-    ui.label("Mod loader");
-    ui.horizontal_wrapped(|ui| {
-        for (kind, label) in [
+fn draw_loader_picker(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    icons: &std::collections::HashMap<String, egui::TextureHandle>,
+    _core: &Core,
+) {
+    let current = state.editor.draft.loader.kind();
+    ui.label(egui::RichText::new("Loader").strong());
+    ui.horizontal_wrapped(|row| {
+        row.spacing_mut().item_spacing.x = 8.0;
+        for (kind, name) in [
             (LoaderKind::Vanilla, "Vanilla"),
             (LoaderKind::Fabric, "Fabric"),
-            (LoaderKind::Forge, "Forge"),
             (LoaderKind::NeoForge, "NeoForge"),
+            (LoaderKind::Forge, "Forge"),
         ] {
-            if ui.selectable_label(current_kind == kind, label).clicked() && current_kind != kind {
+            draw_loader_choice(row, name, loader_brand_key(name), current == kind, icons, true, || {
                 state.editor.draft.loader = match kind {
                     LoaderKind::Vanilla => Loader::Vanilla,
                     LoaderKind::Fabric => Loader::Fabric { version: String::new() },
                     LoaderKind::Forge => Loader::Forge { version: String::new() },
                     LoaderKind::NeoForge => Loader::NeoForge { version: String::new() },
                 };
-            }
+            });
         }
+        draw_loader_choice(row, "Quilt", "quilt", false, icons, false, || {});
     });
+    if current == LoaderKind::Vanilla {
+        return;
+    }
+}
 
+fn draw_loader_choice(
+    ui: &mut egui::Ui,
+    name: &str,
+    icon_key: &str,
+    selected: bool,
+    icons: &std::collections::HashMap<String, egui::TextureHandle>,
+    enabled: bool,
+    on_click: impl FnOnce(),
+) {
+    let frame = egui::Frame::new()
+        .fill(if selected { theme::accent().gamma_multiply(0.18) } else { theme::SURFACE_HI })
+        .stroke(egui::Stroke::new(
+            1.0,
+            if selected { theme::accent() } else { theme::SURFACE_HI },
+        ))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6));
+    let response = frame.show(ui, |inner| {
+        inner.horizontal(|row| {
+            draw_loader_icon(row, icon_key, 17.0, icons);
+            row.label(egui::RichText::new(name).strong().size(13.0));
+        });
+    });
+    let hit = ui.interact(
+        response.response.rect,
+        ui.scope_id().with(("create-loader-choice", name)),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    if enabled && hit.clicked() {
+        on_click();
+    }
+    if !enabled {
+        hit.on_hover_text("Quilt loader support is not available in this launcher build yet.");
+    }
+}
+
+fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let kind = state.editor.draft.loader.kind();
     if kind == LoaderKind::Vanilla || state.editor.draft.version.is_empty() {
         return;
     }
     let game_version = state.editor.draft.version.clone();
     let loader_version = match &mut state.editor.draft.loader {
-        Loader::Fabric { version }
-        | Loader::Forge { version }
-        | Loader::NeoForge { version } => version,
+        Loader::Fabric { version } | Loader::Forge { version } | Loader::NeoForge { version } => version,
         Loader::Vanilla => return,
     };
     let key = (kind, game_version.clone());
@@ -122,15 +742,15 @@ fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             state.loaders.insert(key, Err(String::new()));
             core.send(Command::LoadLoaders { game_version, loader: kind });
         }
-        Some(Err(e)) if e.is_empty() => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Loading {kind:?} versions..."));
+        Some(Err(error)) if error.is_empty() => {
+            ui.horizontal(|row| {
+                row.spinner();
+                row.label(format!("Loading {kind:?} versions…"));
             });
         }
-        Some(Err(e)) => {
-            ui.colored_label(theme::ERROR, e);
-            if ui.button("Retry").clicked() {
+        Some(Err(error)) => {
+            ui.colored_label(theme::ERROR, error);
+            if ui.button("Retry loader versions").clicked() {
                 state.loaders.remove(&key);
             }
         }
@@ -138,39 +758,175 @@ fn loader(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             ui.label(format!("{kind:?} does not support this Minecraft version."));
         }
         Some(Ok(list)) => {
-            if !list.iter().any(|v| v.version == *loader_version) {
-                let best = list.iter().find(|v| v.recommended).unwrap_or(&list[0]);
+            if !list.iter().any(|item| item.version == *loader_version) {
+                let best = list.iter().find(|item| item.recommended).unwrap_or(&list[0]);
                 *loader_version = best.version.clone();
             }
-            let selected = list.iter().find(|v| v.version == *loader_version)
-                .map(|version| {
-                    if version.recommended {
-                        format!("{} - recommended", version.version)
+            ui.label(egui::RichText::new("Loader version").strong());
+            let selected = list
+                .iter()
+                .find(|item| item.version == *loader_version)
+                .map(|item| {
+                    if item.recommended {
+                        format!("{} · stable", item.version)
                     } else {
-                        version.version.clone()
+                        item.version.clone()
                     }
                 })
                 .unwrap_or_else(|| loader_version.clone());
-            egui::ComboBox::from_label(format!("{kind:?} version"))
+            egui::ComboBox::from_id_salt("create-instance-loader-version")
                 .selected_text(selected)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |menu| {
                     for item in list {
                         let label = if item.recommended {
-                            format!("{} - recommended", item.version)
+                            format!("{} · stable", item.version)
                         } else if let Some(channel) = &item.channel {
-                            format!("{} - {channel}", item.version)
+                            format!("{} · {channel}", item.version)
                         } else {
                             item.version.clone()
                         };
-                        ui.selectable_value(loader_version, item.version.clone(), label);
+                        menu.selectable_value(loader_version, item.version.clone(), label);
                     }
                 });
         }
     }
 }
 
+fn runtime(ui: &mut egui::Ui, state: &mut State) {
+    let max_memory = max_instance_memory_mb();
+    let previous_memory = state.editor.draft.memory_mb;
+    state.editor.draft.memory_mb = previous_memory.clamp(1024, max_memory);
+    if state.editor.memory_input.is_empty() || state.editor.draft.memory_mb != previous_memory {
+        state.editor.memory_input = state.editor.draft.memory_mb.to_string();
+    }
+    ui.label(egui::RichText::new("Allocated RAM").strong());
+    ui.horizontal(|row| {
+        let slider = egui::Slider::new(&mut state.editor.draft.memory_mb, 1024..=max_memory)
+            .step_by(1024.0)
+            .suffix(" MB")
+            .show_value(true);
+        let slider_width = (row.available_width() - 104.0).max(150.0);
+        let slider_response = row.scope(|slider_ui| {
+            // egui 0.38 paints the rail from widgets.inactive.bg_fill. The launcher
+            // theme used the same fill as the modal surface, making it invisible.
+            // Override only this slider's local style so the MB field is unaffected.
+            let visuals = &mut slider_ui.style_mut().visuals;
+            let rail = egui::Color32::from_rgb(78, 84, 94);
+            visuals.widgets.inactive.bg_fill = rail;
+            visuals.widgets.hovered.bg_fill = rail;
+            visuals.widgets.active.bg_fill = rail;
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(2.0, theme::accent());
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.5, theme::accent());
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(3.0, theme::accent());
+            slider_ui.add_sized(egui::vec2(slider_width, 36.0), slider)
+        });
+        if slider_response.inner.changed() {
+            state.editor.memory_input = state.editor.draft.memory_mb.to_string();
+        }
+        let response = row.add_sized(
+            egui::vec2(88.0, 34.0),
+            egui::TextEdit::singleline(&mut state.editor.memory_input).hint_text("MB"),
+        );
+        if response.changed() {
+            let digits: String = state.editor.memory_input.chars().filter(char::is_ascii_digit).collect();
+            state.editor.memory_input = digits;
+        }
+        if let Ok(value) = state.editor.memory_input.parse::<u32>() {
+            let clamped = value.clamp(1024, max_memory);
+            state.editor.draft.memory_mb = clamped;
+            if response.lost_focus() {
+                state.editor.memory_input = clamped.to_string();
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(format!(
+            "Maximum: {} MB ({} MB reserved for the system)",
+            max_memory,
+            2048,
+        ))
+        .weak()
+        .size(11.5),
+    );
 
-fn detected_java() -> Vec<PathBuf> {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new("Java executable").strong());
+    let candidates = detected_java();
+    ui.horizontal(|row| {
+        egui::ComboBox::from_id_salt("instance-java-path")
+            .selected_text(
+                state.editor.draft.java_path.as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "Automatic".into()),
+            )
+            .width((row.available_width() - 110.0).max(180.0))
+            .show_ui(row, |menu| {
+                if menu.selectable_label(state.editor.draft.java_path.is_none(), "Automatic").clicked() {
+                    state.editor.draft.java_path = None;
+                }
+                for candidate in &candidates {
+                    if menu.selectable_label(
+                        state.editor.draft.java_path.as_ref() == Some(candidate),
+                        candidate.display().to_string(),
+                    ).clicked() {
+                        state.editor.draft.java_path = Some(candidate.clone());
+                    }
+                }
+            });
+        if row.button("Browse…").clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_file()
+        {
+            state.editor.draft.java_path = Some(path);
+        }
+    });
+    ui.label(egui::RichText::new("JVM arguments").strong());
+    ui.add(
+        egui::TextEdit::singleline(&mut state.editor.draft.jvm_args)
+            .hint_text("-XX:+UseG1GC …")
+            .desired_width(f32::INFINITY),
+    );
+}
+
+fn window_settings(ui: &mut egui::Ui, state: &mut State) {
+    ui.label(egui::RichText::new("Game window").strong());
+    ui.horizontal(|row| {
+        row.label("Resolution");
+        let width = row.add_sized(
+            egui::vec2(90.0, 34.0),
+            egui::TextEdit::singleline(&mut state.editor.width_input).hint_text("1280"),
+        );
+        row.label("×");
+        let height = row.add_sized(
+            egui::vec2(90.0, 34.0),
+            egui::TextEdit::singleline(&mut state.editor.height_input).hint_text("720"),
+        );
+        if width.changed() {
+            let digits: String = state.editor.width_input.chars().filter(char::is_ascii_digit).collect();
+            state.editor.width_input = digits;
+        }
+        if let Ok(value) = state.editor.width_input.parse::<u32>() {
+            let clamped = value.clamp(640, 7680);
+            state.editor.draft.window_width = clamped;
+            if width.lost_focus() {
+                state.editor.width_input = clamped.to_string();
+            }
+        }
+        if height.changed() {
+            let digits: String = state.editor.height_input.chars().filter(char::is_ascii_digit).collect();
+            state.editor.height_input = digits;
+        }
+        if let Ok(value) = state.editor.height_input.parse::<u32>() {
+            let clamped = value.clamp(480, 4320);
+            state.editor.draft.window_height = clamped;
+            if height.lost_focus() {
+                state.editor.height_input = clamped.to_string();
+            }
+        }
+        row.checkbox(&mut state.editor.draft.fullscreen, "Fullscreen");
+    });
+}
+
+pub(super) fn detected_java() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -190,8 +946,8 @@ fn detected_java() -> Vec<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let java_executable = if cfg!(windows) { "java.exe" } else { "java" };
-        let candidate = PathBuf::from(home).join("bin").join(java_executable);
+        let executable = if cfg!(windows) { "java.exe" } else { "java" };
+        let candidate = PathBuf::from(home).join("bin").join(executable);
         if candidate.is_file() && !paths.contains(&candidate) {
             paths.push(candidate);
         }
@@ -199,111 +955,826 @@ fn detected_java() -> Vec<PathBuf> {
     paths
 }
 
-fn runtime(ui: &mut egui::Ui, draft: &mut Instance) {
-    ui.add(
-        egui::Slider::new(&mut draft.memory_mb, 1024..=16384)
-            .step_by(512.0)
-            .suffix(" MB")
-            .text("Memory"),
-    );
-    ui.label("Java runtime (automatic uses launcher detection)");
-    let candidates = detected_java();
-    egui::ComboBox::from_label("Detected Java installations")
-        .selected_text(
-            draft
-                .java_path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "Automatic".into()),
-        )
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(draft.java_path.is_none(), "Automatic").clicked() {
-                draft.java_path = None;
-            }
-            for candidate in &candidates {
-                let selected = draft.java_path.as_ref() == Some(candidate);
-                if ui
-                    .selectable_label(selected, candidate.display().to_string())
-                    .clicked()
-                {
-                    draft.java_path = Some(candidate.clone());
-                }
-            }
-        });
-    ui.label("Or enter a Java executable path manually");
-    let mut path = draft
-        .java_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    if ui
-        .add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
-        .changed()
-    {
-        draft.java_path = (!path.trim().is_empty()).then(|| PathBuf::from(path));
-    }
-    ui.label("JVM arguments");
-    ui.add(egui::TextEdit::singleline(&mut draft.jvm_args).desired_width(f32::INFINITY));
+pub(super) fn max_instance_memory_mb() -> u32 {
+    static TOTAL_MEMORY_MB: OnceLock<u32> = OnceLock::new();
+    let total = *TOTAL_MEMORY_MB.get_or_init(detect_total_memory_mb);
+    // Keep the maximum aligned to the same 1024 MB increments as the slider.
+    (total.saturating_sub(2048) / 1024 * 1024).max(1024)
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            let editor_width = ui.available_width().min(520.0);
-            ui.set_max_width(editor_width);
-            ui.heading(if state.editor.draft.id.is_empty() {
-                "New instance"
+fn detect_total_memory_mb() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(kb) = contents.lines().find_map(|line| {
+                line.strip_prefix("MemTotal:")
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse::<u64>().ok())
+            }) {
+                return (kb / 1024).min(u32::MAX as u64) as u32;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = ProcessCommand::new("sysctl").args(["-n", "hw.memsize"]).output() {
+            if output.status.success() {
+                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>() {
+                    return (bytes / 1024 / 1024).min(u32::MAX as u64) as u32;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory";
+        if let Ok(output) = ProcessCommand::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>() {
+                    return (bytes / 1024 / 1024).min(u32::MAX as u64) as u32;
+                }
+            }
+        }
+    }
+    8192
+}
+
+fn loader_brand_key(name: &str) -> &'static str {
+    match name {
+        "Fabric" => "fabric",
+        "Forge" => "forge",
+        "NeoForge" => "neoforge",
+        "Quilt" => "quilt",
+        _ => "",
+    }
+}
+
+fn draw_loader_icon(
+    ui: &mut egui::Ui,
+    key: &str,
+    size: f32,
+    icons: &std::collections::HashMap<String, egui::TextureHandle>,
+) {
+    if key.is_empty() || key == "vanilla" {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        ui.painter().circle_stroke(rect.center(), size * 0.34, egui::Stroke::new(1.2, theme::TEXT_MUTED));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if let Some(texture) = icons.get(&format!("loader:{}", key.to_lowercase())) {
+        egui::Image::new((texture.id(), egui::vec2(size, size)))
+            .fit_to_exact_size(egui::vec2(size, size))
+            .paint_at(ui, rect);
+    }
+}
+
+fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<String>) {
+    let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut modrinth_app_dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            roots.push((appdata.join("PrismLauncher/instances"), "Prism Launcher"));
+            let current = appdata.join("ModrinthApp");
+            roots.push((current.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(current);
+            let legacy = appdata.join("com.modrinth.theseus");
+            roots.push((legacy.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(legacy);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            roots.push((local.join("PrismLauncher/instances"), "Prism Launcher"));
+            // Some packaged Modrinth App builds keep the data directory under
+            // LocalAppData even though the documented default is Roaming.
+            for name in ["ModrinthApp", "com.modrinth.theseus"] {
+                modrinth_app_dirs.push(local.join(name));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            roots.push((home.join(".local/share/PrismLauncher/instances"), "Prism Launcher"));
+            roots.push((home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"), "Prism Launcher"));
+            roots.push((home.join(".local/share/MultiMC/instances"), "Prism Launcher"));
+            let data_dir = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            let current = data_dir.join("ModrinthApp");
+            roots.push((current.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(current);
+            let legacy = data_dir.join("com.modrinth.theseus");
+            roots.push((legacy.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(legacy);
+
+            // Flatpak installations store app data in the sandbox-specific
+            // directory while retaining the same ModrinthApp/app.db layout.
+            for flatpak_id in ["com.modrinth.ModrinthApp", "com.modrinth.ModrinthApp.Beta"] {
+                let sandbox = home.join(".var/app").join(flatpak_id).join("data");
+                for name in ["ModrinthApp", "com.modrinth.theseus"] {
+                    let app_dir = sandbox.join(name);
+                    roots.push((app_dir.join("profiles"), "Modrinth App"));
+                    modrinth_app_dirs.push(app_dir);
+                }
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+            roots.push((xdg.join("PrismLauncher/instances"), "Prism Launcher"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            roots.push((home.join("Library/Application Support/PrismLauncher/instances"), "Prism Launcher"));
+            let current = home.join("Library/Application Support/ModrinthApp");
+            roots.push((current.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(current);
+            let legacy = home.join("Library/Application Support/com.modrinth.theseus");
+            roots.push((legacy.join("profiles"), "Modrinth App"));
+            modrinth_app_dirs.push(legacy);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Prism and legacy Modrinth profiles store metadata beside the game folder.
+    for (root, platform) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if !folder.is_dir() { continue; }
+            let parsed = if folder.join("mmc-pack.json").is_file() {
+                parse_prism_instance(&folder)
+            } else if folder.join("profile.json").is_file() {
+                parse_modrinth_profile(&folder)
             } else {
-                "Edit instance"
-            });
-            ui.label("Name");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.editor.draft.name)
-                    .desired_width(f32::INFINITY),
+                continue;
+            };
+            let Some((name, version, loader)) = parsed else { continue };
+            let game_dir = detect_external_game_dir(&folder);
+            let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue };
+            // Modrinth keeps profile art in the application-wide app.db cache,
+            // not necessarily inside profiles/<id>. Use the app-data directory
+            // as the allowed root for Modrinth profiles so the validated icon
+            // can be copied from caches/icons; Prism remains scoped as before.
+            let profile_root = if platform == "Prism Launcher" {
+                folder.parent().and_then(Path::parent).unwrap_or(&folder)
+            } else if platform == "Modrinth App" {
+                folder.parent().unwrap_or(&folder)
+            } else {
+                &folder
+            };
+            let Ok(allowed_root) = profile_root.canonicalize() else { continue };
+            if !seen.insert(canonical_game_dir.clone()) { continue; }
+            let database_icon = if platform == "Modrinth App" {
+                lookup_modrinth_icon_for_profile(profile_root, &folder, &name)
+            } else {
+                None
+            };
+            let icon_path = find_external_instance_icon(
+                &folder,
+                &game_dir,
+                &allowed_root,
+                database_icon.as_deref(),
             );
-            ui.label(format!("Version: {}", state.editor.draft.version));
-            ui.label("Instance icon");
-            let mut icon_path = state
-                .editor
-                .draft
-                .icon_path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut icon_path)
-                        .desired_width(ui.available_width() - 100.0)
-                        .hint_text("Optional image file"),
+            candidates.push(ExternalInstanceCandidate {
+                source_path: canonical_game_dir,
+                allowed_root,
+                icon_path,
+                name,
+                game_version: version,
+                loader,
+                platform: platform.to_owned(),
+            });
+        }
+    }
+
+    // Current Modrinth App builds keep profile metadata in app.db, not profile.json.
+    // Open the database read-only; never change the user's launcher database.
+    for app_dir in modrinth_app_dirs {
+        for (profile_path, name, game_version, loader, database_icon) in parse_modrinth_database(&app_dir) {
+            let instance_root = if profile_path.is_absolute() {
+                profile_path
+            } else {
+                let direct = app_dir.join(&profile_path);
+                if direct.is_dir() {
+                    direct
+                } else {
+                    app_dir.join("profiles").join(profile_path)
+                }
+            };
+            if !instance_root.is_dir() { continue; }
+            let game_dir = detect_external_game_dir(&instance_root);
+            let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue; };
+            let Ok(allowed_root) = app_dir.canonicalize() else { continue; };
+            if !seen.insert(canonical_game_dir.clone()) { continue; }
+            let icon_path = find_external_instance_icon(
+                &instance_root,
+                &game_dir,
+                &allowed_root,
+                database_icon.as_deref(),
+            );
+            candidates.push(ExternalInstanceCandidate {
+                source_path: canonical_game_dir,
+                allowed_root,
+                icon_path,
+                name,
+                game_version,
+                loader,
+                platform: "Modrinth App".to_owned(),
+            });
+        }
+    }
+
+    if let Some(custom_dir) = std::env::var_os("MODRINTH_APP_DIR").map(PathBuf::from) {
+        if custom_dir.is_dir() {
+            for (profile_path, name, game_version, loader, database_icon) in parse_modrinth_database(&custom_dir) {
+                let instance_root = if profile_path.is_absolute() {
+                    profile_path
+                } else {
+                    let direct = custom_dir.join(&profile_path);
+                    if direct.is_dir() { direct } else { custom_dir.join("profiles").join(profile_path) }
+                };
+                if !instance_root.is_dir() { continue; }
+                let game_dir = detect_external_game_dir(&instance_root);
+                let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue; };
+                let Ok(allowed_root) = custom_dir.canonicalize() else { continue; };
+                if !seen.insert(canonical_game_dir.clone()) { continue; }
+                let icon_path = find_external_instance_icon(
+                    &instance_root,
+                    &game_dir,
+                    &allowed_root,
+                    database_icon.as_deref(),
                 );
-                if ui.button("Browse…").clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                        .pick_file()
-                    {
-                        icon_path = file.display().to_string();
+                candidates.push(ExternalInstanceCandidate {
+                    source_path: canonical_game_dir,
+                    allowed_root,
+                    icon_path,
+                    name,
+                    game_version,
+                    loader,
+                    platform: "Modrinth App".to_owned(),
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let error = if candidates.is_empty() {
+        Some("No compatible instances found. Make sure Prism Launcher or Modrinth App is installed and the profiles are fully installed.".into())
+    } else {
+        None
+    };
+    (candidates, error)
+}
+
+fn parse_modrinth_database(app_dir: &Path) -> Vec<(PathBuf, String, String, Loader, Option<PathBuf>)> {
+    let database = app_dir.join("app.db");
+    if !database.is_file() {
+        return Vec::new();
+    }
+    let connection = match Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(connection) => connection,
+        Err(_) => return Vec::new(),
+    };
+    let _ = connection.busy_timeout(std::time::Duration::from_secs(2));
+
+    let instance_columns = match sqlite_table_columns(&connection, "instances") {
+        Some(columns) => columns,
+        None => return Vec::new(),
+    };
+    let content_columns = match sqlite_table_columns(&connection, "instance_content_sets") {
+        Some(columns) => columns,
+        None => return Vec::new(),
+    };
+    let required_instance = ["id", "path", "name", "applied_content_set_id"];
+    let required_content = ["id", "instance_id", "game_version", "loader", "loader_version"];
+    if !required_instance.iter().all(|column| instance_columns.contains(*column))
+        || !required_content.iter().all(|column| content_columns.contains(*column))
+    {
+        return Vec::new();
+    }
+
+    let mut statement = match connection.prepare(
+        "SELECT i.path, i.name, cs.game_version, cs.loader, cs.loader_version \
+         FROM instances AS i \
+         LEFT JOIN instance_content_sets AS cs \
+           ON cs.id = i.applied_content_set_id AND cs.instance_id = i.id \
+         ORDER BY i.name COLLATE NOCASE",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+
+    let raw_profiles = rows.flatten().collect::<Vec<_>>();
+    let mut profiles = Vec::new();
+    for (path, name, game, loader_name, loader_version) in raw_profiles {
+        let Some(game_version) = game.filter(|value| !value.trim().is_empty()) else { continue };
+        let Some(loader) = parse_modrinth_loader(
+            loader_name.as_deref().unwrap_or("vanilla"),
+            loader_version.unwrap_or_default(),
+        ) else {
+            continue;
+        };
+        // Recent Modrinth App builds store the profile artwork in app.db as
+        // profiles.icon_path, usually under caches/icons. Read it without
+        // modifying the database and validate the resulting path later.
+        let database_icon = lookup_modrinth_database_icon(&connection, &path, &name)
+            .map(PathBuf::from);
+        profiles.push((PathBuf::from(path), name, game_version, loader, database_icon));
+    }
+    profiles
+}
+
+fn lookup_modrinth_icon_for_profile(
+    app_dir: &Path,
+    profile_dir: &Path,
+    profile_name: &str,
+) -> Option<PathBuf> {
+    let database = app_dir.join("app.db");
+    let connection = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = connection.busy_timeout(std::time::Duration::from_secs(2));
+    let relative_path = profile_dir
+        .strip_prefix(app_dir)
+        .unwrap_or(profile_dir)
+        .to_string_lossy();
+    lookup_modrinth_database_icon(&connection, &relative_path, profile_name).map(PathBuf::from)
+}
+
+fn lookup_modrinth_database_icon(
+    connection: &Connection,
+    profile_path: &str,
+    profile_name: &str,
+) -> Option<String> {
+    // Modrinth App stores custom profile artwork in profiles.icon_path. Across
+    // releases, profiles may be linked directly by name/path or indirectly by
+    // instance_id, so inspect the known schema variants without modifying DB.
+    let instance_id = lookup_modrinth_instance_id(connection, profile_path, profile_name);
+
+    for table in ["profiles", "instances"] {
+        let Some(columns) = sqlite_table_columns(connection, table) else {
+            continue;
+        };
+        let icon_column = if columns.contains("icon_path") {
+            "icon_path"
+        } else if columns.contains("icon") {
+            "icon"
+        } else {
+            continue;
+        };
+
+        let mut selectors = Vec::new();
+        if columns.contains("path") {
+            selectors.push(("path", profile_path.to_owned()));
+        }
+        if columns.contains("name") {
+            selectors.push(("name", profile_name.to_owned()));
+        }
+        if table == "profiles" {
+            if let Some(id) = instance_id.as_deref() {
+                for column in ["instance_id", "instanceId", "profile_id", "profileId"] {
+                    if columns.contains(column) {
+                        selectors.push((column, id.to_owned()));
                     }
                 }
-            });
-            state.editor.draft.icon_path = (!icon_path.trim().is_empty())
-                .then(|| PathBuf::from(icon_path));
-            versions(ui, state, core);
-            loader(ui, state, core);
-            runtime(ui, &mut state.editor.draft);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(theme::primary_with_opacity(
-                        "Save",
-                        1.0,
-                    ))
-                    .clicked()
-                {
-                    core.send(Command::SaveInstance(state.editor.draft.clone()));
+            }
+        }
+
+        for (column, value) in selectors {
+            let query = format!(
+                "SELECT {icon_column} FROM {table} WHERE {column} = ?1 AND {icon_column} IS NOT NULL AND TRIM({icon_column}) <> '' LIMIT 1"
+            );
+            if let Ok(icon) = connection.query_row(&query, [&value], |row| row.get::<_, String>(0)) {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_modrinth_instance_id(
+    connection: &Connection,
+    profile_path: &str,
+    profile_name: &str,
+) -> Option<String> {
+    let columns = sqlite_table_columns(connection, "instances")?;
+    if !columns.contains("id") {
+        return None;
+    }
+    let mut selectors = Vec::new();
+    if columns.contains("path") {
+        selectors.push(("path", profile_path));
+    }
+    if columns.contains("name") {
+        selectors.push(("name", profile_name));
+    }
+    for (column, value) in selectors {
+        let query = format!("SELECT CAST(id AS TEXT) FROM instances WHERE {column} = ?1 LIMIT 1");
+        if let Ok(id) = connection.query_row(&query, [value], |row| row.get::<_, String>(0)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn sqlite_table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>> {
+    // `table` is always one of the two hard-coded identifiers above.
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})")).ok()?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1)).ok()?;
+    Some(rows.flatten().collect())
+}
+
+fn parse_modrinth_loader(name: &str, version: String) -> Option<Loader> {
+    let normalized = name.to_ascii_lowercase().replace('-', "").replace('_', "");
+    if normalized.contains("quilt") {
+        return None;
+    }
+    if normalized.contains("fabric") {
+        Some(Loader::Fabric { version })
+    } else if normalized.contains("neoforge") {
+        Some(Loader::NeoForge { version })
+    } else if normalized.contains("forge") {
+        Some(Loader::Forge { version })
+    } else if normalized.is_empty() || normalized.contains("vanilla") || normalized == "none" {
+        Some(Loader::Vanilla)
+    } else {
+        None
+    }
+}
+
+fn detect_external_game_dir(root: &Path) -> PathBuf {
+    for name in ["minecraft", ".minecraft", "game", "content"] {
+        let candidate = root.join(name);
+        if candidate.is_dir()
+            && (["mods", "config", "resourcepacks", "shaderpacks", "datapacks", "saves", "options.txt"])
+                .iter()
+                .any(|child| candidate.join(child).exists())
+        {
+            return candidate;
+        }
+    }
+    root.to_path_buf()
+}
+
+fn find_external_instance_icon(
+    root: &Path,
+    game_dir: &Path,
+    allowed_root: &Path,
+    database_icon: Option<&Path>,
+) -> Option<PathBuf> {
+    // Modrinth App's database points at cached artwork (app.db profiles.icon_path).
+    // The icon can be outside the profile folder but must remain inside the
+    // canonical Modrinth application directory.
+    if let Some(icon) = database_icon {
+        let icon_value = icon.to_string_lossy().trim().to_owned();
+        let raw_path = if icon_value.starts_with("file://") {
+            reqwest::Url::parse(&icon_value).ok().and_then(|url| url.to_file_path().ok())
+        } else {
+            Some(PathBuf::from(&icon_value))
+        };
+        if let Some(raw_path) = raw_path {
+            let mut candidates = Vec::new();
+            if raw_path.is_absolute() {
+                candidates.push(raw_path.clone());
+            } else {
+                candidates.push(allowed_root.join(&raw_path));
+                candidates.push(allowed_root.join("caches").join("icons").join(&raw_path));
+            }
+            // A profile may have been migrated from another Modrinth App data
+            // directory. Keep the cache lookup constrained to this app root,
+            // but retry by basename even when the database stored an absolute
+            // path into the previous directory.
+            if let Some(file_name) = raw_path.file_name() {
+                candidates.push(allowed_root.join("caches").join("icons").join(file_name));
+                candidates.push(allowed_root.join("cache").join("icons").join(file_name));
+            }
+            for candidate in candidates {
+                let Ok(canonical) = candidate.canonicalize() else { continue };
+                // App cache icons must resolve inside the selected Modrinth
+                // data directory. This also rejects stale absolute paths from
+                // another profile location unless the same file is present
+                // under this app directory's caches/icons folder.
+                let inside_app_root = canonical.starts_with(allowed_root);
+                if !inside_app_root || !canonical.is_file() {
+                    continue;
                 }
-                if ui.button("Cancel").clicked() {
-                    state.screen = Screen::Instances;
+                let Ok(metadata) = std::fs::metadata(&canonical) else { continue };
+                if metadata.len() == 0 || metadata.len() > 16 * 1024 * 1024 {
+                    continue;
                 }
-            });
+                // Modrinth App versions have used both extension-bearing and
+                // extensionless cache names. Trust the file signature instead
+                // of requiring a particular suffix.
+                let Ok(bytes) = std::fs::read(&canonical) else { continue };
+                if image::guess_format(&bytes).is_ok_and(|format| {
+                    matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif)
+                }) {
+                    return Some(canonical);
+                }
+            }
+        }
+    }
+
+    // Prefer launcher-provided artwork inside the profile itself. Only local
+    // image files are imported; remote profile URLs are deliberately ignored.
+    for base in [root, game_dir] {
+        for file in [
+            "icon.png", "icon.jpg", "icon.jpeg", "icon.webp",
+            "instance.png", "instance.jpg", "pack.png",
+        ] {
+            let candidate = base.join(file);
+            if candidate.is_file()
+                && std::fs::metadata(&candidate).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+            {
+                return candidate.canonicalize().ok();
+            }
+        }
+        for file in ["icon.png", "icon.jpg", "icon.webp"] {
+            let candidate = base.join(".minecraft").join(file);
+            if candidate.is_file()
+                && std::fs::metadata(&candidate).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+            {
+                return candidate.canonicalize().ok();
+            }
+        }
+    }
+
+    // Some Modrinth App profiles store a relative local artwork path in
+    // profile.json. Remote URLs and data URIs are ignored intentionally.
+    if let Ok(bytes) = std::fs::read(root.join("profile.json"))
+        && let Ok(profile) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(icon_value) = profile.get("icon").and_then(Value::as_str)
+            .or_else(|| profile.get("metadata").and_then(|metadata| metadata.get("icon")).and_then(Value::as_str))
+            .or_else(|| profile.get("metadata").and_then(|metadata| metadata.get("icon_path")).and_then(Value::as_str))
+        && icon_value.len() <= 1024
+        && !icon_value.starts_with("http://")
+        && !icon_value.starts_with("https://")
+        && !icon_value.starts_with("data:")
+    {
+        let raw = if icon_value.starts_with("file://") {
+            reqwest::Url::parse(icon_value).ok().and_then(|url| url.to_file_path().ok())
+        } else {
+            Some(PathBuf::from(icon_value))
+        };
+        if let Some(raw) = raw {
+            let mut candidates = Vec::new();
+            if raw.is_absolute() {
+                candidates.push(raw.clone());
+            } else {
+                candidates.push(root.join(&raw));
+                candidates.push(allowed_root.join(&raw));
+            }
+            if let Some(file_name) = raw.file_name() {
+                candidates.push(allowed_root.join("caches").join("icons").join(file_name));
+            }
+            for candidate in candidates {
+                let Ok(canonical) = candidate.canonicalize() else { continue };
+                let inside_root = canonical.starts_with(allowed_root);
+                if !inside_root || !canonical.is_file() {
+                    continue;
+                }
+                if !std::fs::metadata(&canonical).is_ok_and(|meta| meta.len() > 0 && meta.len() <= 16 * 1024 * 1024) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&canonical) else { continue };
+                if image::guess_format(&bytes).is_ok_and(|format| {
+                    matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif)
+                }) {
+                    return Some(canonical);
+                }
+            }
+        }
+    }
+
+    // Prism Launcher stores custom instance icons in its shared `icons`
+    // directory and records the icon key in instance.cfg.
+    if let Ok(config) = std::fs::read_to_string(root.join("instance.cfg")) {
+        let icon_key = config.lines().find_map(|line| {
+            line.strip_prefix("iconKey=")
+                .or_else(|| line.strip_prefix("IconKey="))
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 96
+                    && value.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_".contains(ch)))
         });
+        if let Some(icon_key) = icon_key {
+            for extension in ["png", "jpg", "jpeg", "webp"] {
+                let candidate = allowed_root.join("icons").join(format!("{icon_key}.{extension}"));
+                if candidate.is_file()
+                    && std::fs::metadata(&candidate).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+                {
+                    return candidate.canonicalize().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_prism_instance(root: &Path) -> Option<(String, String, Loader)> {
+    let pack: Value = serde_json::from_slice(&std::fs::read(root.join("mmc-pack.json")).ok()?).ok()?;
+    let components = pack.get("components")?.as_array()?;
+    let mut game = String::new();
+    let mut loader = Loader::Vanilla;
+    for component in components {
+        // Prism pack components can contain optional entries without a UID.
+        // Ignore those instead of rejecting an otherwise valid instance.
+        let Some(uid) = component.get("uid").and_then(Value::as_str) else {
+            continue;
+        };
+        let version = component.get("version").and_then(Value::as_str).unwrap_or("");
+        match uid {
+            "net.minecraft" => game = version.to_owned(),
+            "net.fabricmc.fabric-loader" => loader = Loader::Fabric { version: version.to_owned() },
+            "net.minecraftforge" => loader = Loader::Forge { version: version.to_owned() },
+            "net.neoforged" => loader = Loader::NeoForge { version: version.to_owned() },
+            "org.quiltmc.quilt-loader" => return None,
+            _ => {}
+        }
+    }
+    if game.is_empty() { return None; }
+    let mut name = root.file_name()?.to_string_lossy().to_string();
+    if let Ok(config) = std::fs::read_to_string(root.join("instance.cfg")) {
+        for line in config.lines() {
+            if let Some(value) = line.strip_prefix("name=").or_else(|| line.strip_prefix("Name=")) {
+                if !value.trim().is_empty() { name = value.trim().to_owned(); }
+            }
+        }
+    }
+    Some((name, game, loader))
+}
+
+fn parse_modrinth_profile(root: &Path) -> Option<(String, String, Loader)> {
+    let profile: Value = serde_json::from_slice(&std::fs::read(root.join("profile.json")).ok()?).ok()?;
+    let name = profile.get("name").and_then(Value::as_str)
+        .or_else(|| profile.get("title").and_then(Value::as_str))
+        .unwrap_or_else(|| root.file_name().and_then(|v| v.to_str()).unwrap_or("Modrinth instance"))
+        .to_owned();
+    let game = ["gameVersion", "game_version", "minecraftVersion", "minecraft_version"]
+        .iter()
+        .find_map(|key| profile.get(*key).and_then(Value::as_str))
+        .or_else(|| profile.get("game").and_then(|value| value.get("version")).and_then(Value::as_str))?
+        .to_owned();
+    let loader_value = profile.get("loader").cloned().unwrap_or(Value::Null);
+    let loader_name = loader_value.as_str()
+        .or_else(|| loader_value.get("type").and_then(Value::as_str))
+        .or_else(|| loader_value.get("name").and_then(Value::as_str))
+        .unwrap_or("vanilla")
+        .to_lowercase();
+    let loader_version = loader_value.get("version").and_then(Value::as_str)
+        .or_else(|| profile.get("loaderVersion").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    if loader_name.contains("quilt") {
+        return None;
+    }
+    let loader = if loader_name.contains("fabric") {
+        Loader::Fabric { version: loader_version }
+    } else if loader_name.contains("neoforge") {
+        Loader::NeoForge { version: loader_version }
+    } else if loader_name.contains("forge") {
+        Loader::Forge { version: loader_version }
+    } else {
+        Loader::Vanilla
+    };
+    Some((name, game, loader))
+}
+
+fn loader_description(loader: &Loader) -> String {
+    match loader {
+        Loader::Vanilla => "Vanilla".into(),
+        Loader::Fabric { version } => format!("Fabric {version}"),
+        Loader::Forge { version } => format!("Forge {version}"),
+        Loader::NeoForge { version } => format!("NeoForge {version}"),
+    }
+}
+
+/// Legacy full-page fallback retained for old navigation states.
+pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.heading("Create instance");
+        ui.label("The instance editor is now displayed as a modal dialog.");
+        if ui.button("Open creator").clicked() {
+            open_chooser(state, core);
+        }
+    });
+}
+
+
+#[cfg(test)]
+mod modrinth_import_tests {
+    use super::lookup_modrinth_database_icon;
+    use rusqlite::Connection;
+
+    #[test]
+    fn looks_up_modrinth_profile_icon_by_name_and_path() {
+        let connection = Connection::open_in_memory().expect("in-memory SQLite");
+        connection.execute_batch(
+            "CREATE TABLE profiles (name TEXT NOT NULL, path TEXT, icon_path TEXT);
+             INSERT INTO profiles (name, path, icon_path) VALUES
+             ('Fabulously Optimized', 'profiles/profile-1', '/app/caches/icons/test-icon');",
+        )
+        .expect("create profile schema");
+
+        assert_eq!(
+            lookup_modrinth_database_icon(
+                &connection,
+                "profiles/profile-1",
+                "Fabulously Optimized",
+            ).as_deref(),
+            Some("/app/caches/icons/test-icon"),
+        );
+    }
+
+    #[test]
+    fn looks_up_modrinth_profile_icon_through_instance_id() {
+        let connection = Connection::open_in_memory().expect("in-memory SQLite");
+        connection.execute_batch(
+            "CREATE TABLE instances (id TEXT PRIMARY KEY, path TEXT, name TEXT);
+             CREATE TABLE profiles (instance_id TEXT, icon_path TEXT);
+             INSERT INTO instances (id, path, name) VALUES ('instance-1', 'profiles/profile-1', 'Fabulously Optimized');
+             INSERT INTO profiles (instance_id, icon_path) VALUES ('instance-1', '/app/caches/icons/test-icon');",
+        ).expect("create schema");
+
+        assert_eq!(
+            lookup_modrinth_database_icon(
+                &connection,
+                "profiles/profile-1",
+                "Fabulously Optimized",
+            ).as_deref(),
+            Some("/app/caches/icons/test-icon"),
+        );
+    }
+
+
+    #[test]
+    fn legacy_modrinth_profile_import_finds_icon_in_app_cache() {
+        use super::{find_external_instance_icon, lookup_modrinth_icon_for_profile};
+        use std::fs;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "stlauncher-modrinth-icon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos(),
+        ));
+        let app_dir = temp_root.join("ModrinthApp");
+        let profile_dir = app_dir.join("profiles/profile-1");
+        let icon_dir = app_dir.join("caches/icons");
+        fs::create_dir_all(&profile_dir).expect("profile dir");
+        fs::create_dir_all(&icon_dir).expect("icon cache dir");
+        let icon_file = icon_dir.join("profile-icon");
+        fs::write(&icon_file, b"\x89PNG\r\n\x1a\n").expect("write icon signature");
+
+        let database = Connection::open(app_dir.join("app.db")).expect("open app db");
+        database.execute_batch(
+            "CREATE TABLE profiles (name TEXT, path TEXT, icon_path TEXT);
+             INSERT INTO profiles (name, path, icon_path) VALUES
+             ('Fabulously Optimized', 'profiles/profile-1', 'caches/icons/profile-icon');",
+        ).expect("create profiles table");
+        drop(database);
+
+        let icon_from_db = lookup_modrinth_icon_for_profile(
+            &app_dir,
+            &profile_dir,
+            "Fabulously Optimized",
+        ).expect("database icon path");
+        let allowed_root = app_dir.canonicalize().expect("canonical app root");
+        let imported_icon = find_external_instance_icon(
+            &profile_dir,
+            &profile_dir,
+            &allowed_root,
+            Some(&icon_from_db),
+        ).expect("cached Modrinth icon");
+        assert_eq!(imported_icon, icon_file.canonicalize().expect("canonical icon"));
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
 }

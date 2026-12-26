@@ -1,10 +1,16 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use stl_meta::VersionEntry;
 
 use crate::config::Settings;
-use crate::instance::{Instance, InstanceFile, LoaderKind, LoaderVersion};
+use crate::instance::{ExternalInstanceImport, Instance, InstanceFile, LoaderKind, LoaderVersion};
 use crate::season::SeasonManifest;
+use crate::catalog::{
+    CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogInstallRequest,
+    CatalogProject, CatalogProjectDetails, CatalogSearchRequest, CatalogVersion,
+    CatalogVersionsRequest,
+};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -12,13 +18,38 @@ pub enum Command {
     CancelSignIn,
     SignOut,
     LoadVersions,
+    SearchCatalog { request_id: u64, request: CatalogSearchRequest },
+    LoadCatalogDetails(CatalogDetailsRequest),
+    LoadCatalogVersions(CatalogVersionsRequest),
+    InstallCatalogAuto {
+        request_id: u64,
+        instance: String,
+        request: CatalogAutoInstallRequest,
+    },
+    InstallCatalogVersion {
+        request_id: u64,
+        instance: String,
+        request: CatalogInstallRequest,
+    },
     /// Available versions for a mod loader and Minecraft version.
     LoadLoaders { game_version: String, loader: LoaderKind },
     SaveSettings(Settings),
     RefreshInstanceFiles(String),
     ToggleInstanceFile { instance: String, file: String },
     DeleteInstanceFile { instance: String, file: String },
+    SetInstanceFilesEnabled {
+        instance: String,
+        files: Vec<InstanceFile>,
+        enabled: bool,
+    },
+    DeleteInstanceFiles {
+        instance: String,
+        files: Vec<InstanceFile>,
+    },
+    AddPlaytime { instance: String, seconds: u64 },
     SaveInstance(Instance),
+    ImportExternalInstances(Vec<ExternalInstanceImport>),
+    InstallMrpack { archive: PathBuf, instance: Instance },
     DeleteInstance(String),
     LoadSeasonManifest(String),
     InstallSeason(SeasonManifest),
@@ -41,6 +72,7 @@ pub enum JobKind {
     PlayDemo,
     Repair,
     SeasonInstall,
+    ModpackInstall,
 }
 
 #[derive(Debug)]
@@ -49,6 +81,7 @@ pub enum Event {
     InstanceFiles { instance: String, files: Vec<InstanceFile> },
     Instances(Vec<Instance>),
     InstanceSaved(String),
+    InstancesImported(Result<Vec<String>, String>),
     SeasonManifestLoaded {
         manifest: Option<SeasonManifest>,
         error: Option<String>,
@@ -58,6 +91,23 @@ pub enum Event {
         offline: bool,
     },
     VersionsFailed(String),
+    CatalogSearchResults {
+        request_id: u64,
+        results: Vec<CatalogProject>,
+        total_hits: Option<usize>,
+    },
+    CatalogSearchFailed { request_id: u64, error: String },
+    CatalogDetailsLoaded { request_key: String, details: CatalogProjectDetails },
+    CatalogDetailsFailed { request_key: String, error: String },
+    CatalogVersionsLoaded { request_key: String, versions: Vec<CatalogVersion> },
+    CatalogVersionsFailed { request_key: String, error: String },
+    CatalogInstallStarted { request_id: u64, instance: String, project_title: String },
+    CatalogInstallFinished {
+        request_id: u64,
+        instance: String,
+        project_title: String,
+        result: Result<(), String>,
+    },
     Loaders {
         game_version: String,
         loader: LoaderKind,

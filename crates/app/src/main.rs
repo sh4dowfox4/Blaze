@@ -29,7 +29,9 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("stlauncher")
             .with_inner_size([1220.0, 780.0])
-            .with_min_inner_size([900.0, 620.0]),
+            .with_min_inner_size([900.0, 620.0])
+            .with_decorations(false)
+            .with_resizable(true),
         ..Default::default()
     };
     eframe::run_native(

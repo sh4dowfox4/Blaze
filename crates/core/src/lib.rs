@@ -2,6 +2,7 @@
 //! crate only through [`Core`]: commands in, events out.
 
 mod args;
+mod catalog;
 mod config;
 mod engine;
 mod instance;
@@ -15,7 +16,12 @@ mod service;
 mod season;
 
 pub use config::{Config, Settings};
-pub use instance::{Instance, InstanceFile, Loader, LoaderKind, LoaderVersion};
+pub use catalog::{
+    CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogGalleryImage, CatalogInstallRequest,
+    CatalogProject, CatalogProjectDetails, CatalogProvider, CatalogSearchRequest, CatalogSearchResult,
+    CatalogVersion, CatalogVersionsRequest,
+};
+pub use instance::{ExternalInstanceImport, Instance, InstanceFile, Loader, LoaderKind, LoaderVersion};
 pub use season::{
     SeasonContent, SeasonContentFormat, SeasonDefinition, SeasonInstance, SeasonJava,
     SeasonLoader, SeasonLoaderKind, SeasonManifest, SeasonMemory, SeasonMinecraft,

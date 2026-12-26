@@ -2,13 +2,18 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use stl_fetch::{Downloader, Progress};
+use serde::Deserialize;
+use stl_fetch::{Downloader, Item, Progress, is_sha1};
 use tokio_util::sync::CancellationToken;
 
 use super::{Event, JobKind, Shared};
-use crate::instance::{Instance, Loader, LoaderKind};
+use crate::instance::{ExternalInstanceImport, Instance, Loader, LoaderKind};
 use crate::player::Player;
 use crate::season::{self, SeasonInstance, SeasonLoaderKind, SeasonManifest};
 
@@ -319,6 +324,9 @@ async fn run(
     let player = match kind {
         JobKind::Repair => None,
         JobKind::SeasonInstall => bail!("season installation cannot launch the game"),
+        // Modpacks use the dedicated `install_mrpack` pipeline. They must not
+        // enter the normal instance repair/launch path.
+        JobKind::ModpackInstall => bail!("modpack installation must use the modpack installer"),
         JobKind::Play => {
             shared.emit(Event::JobStage("Checking account"));
             let session = shared.auth.lock().await.session().await?;
@@ -405,4 +413,293 @@ async fn run(
         }
     });
     Ok(count)
+}
+
+
+pub(super) fn import_external_instances(
+    shared: Arc<Shared>,
+    imports: Vec<ExternalInstanceImport>,
+) {
+    if imports.is_empty() {
+        shared.emit(Event::InstancesImported(Ok(Vec::new())));
+        return;
+    }
+    tokio::spawn(async move {
+        let layout = shared.layout.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut ids = Vec::with_capacity(imports.len());
+            for import in imports {
+                ids.push(crate::instance::import_external(&layout, import)?);
+            }
+            Ok::<_, anyhow::Error>(ids)
+        })
+        .await
+        .map_err(|error| format!("Import task failed: {error}"))
+        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+
+        if result.is_ok() {
+            shared.send_instances();
+        }
+        shared.emit(Event::InstancesImported(result));
+    });
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackManifest {
+    format_version: u32,
+    game: String,
+    name: Option<String>,
+    version_id: Option<String>,
+    files: Vec<MrpackFile>,
+    dependencies: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackFile {
+    path: String,
+    hashes: HashMap<String, String>,
+    #[serde(default)]
+    downloads: Vec<String>,
+    file_size: Option<u64>,
+    env: Option<MrpackEnvironment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MrpackEnvironment {
+    client: Option<String>,
+}
+
+fn read_mrpack_manifest(archive_path: &Path) -> Result<MrpackManifest> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("Cannot open modpack: {}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid .mrpack ZIP archive")?;
+    let mut entry = archive
+        .by_name("modrinth.index.json")
+        .context("This archive does not contain modrinth.index.json")?;
+    if entry.size() > 8 * 1024 * 1024 {
+        bail!("Modpack manifest is unexpectedly large.");
+    }
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes)?;
+    let manifest: MrpackManifest = serde_json::from_slice(&bytes)
+        .context("Cannot parse modrinth.index.json")?;
+    if manifest.format_version != 1 || manifest.game != "minecraft" {
+        bail!("Unsupported modpack format or game. Expected Modrinth format v1 for Minecraft.");
+    }
+    if manifest.files.len() > 10_000 {
+        bail!("Modpack contains too many files.");
+    }
+    Ok(manifest)
+}
+
+fn safe_mrpack_relative_path(raw: &str) -> Result<PathBuf> {
+    if raw.trim().is_empty() || raw.contains('\\') || raw.contains(':') {
+        bail!("Modpack contains an unsafe file path.");
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        bail!("Modpack contains an absolute file path.");
+    }
+    for component in path.components() {
+        if !matches!(component, Component::Normal(_)) {
+            bail!("Modpack contains a path traversal entry.");
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn allowed_mrpack_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).context("Modpack contains an invalid download URL")?;
+    if url.scheme() != "https" {
+        bail!("Modpack downloads must use HTTPS.");
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let allowed = [
+        "cdn.modrinth.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "gitlab.com",
+        "edge.forgecdn.net",
+        "media.forgecdn.net",
+    ];
+    if !allowed.iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+        bail!("Modpack download host is not allowed: {host}");
+    }
+    Ok(())
+}
+
+fn mrpack_instance(manifest: &MrpackManifest, mut instance: Instance) -> Result<Instance> {
+    let game_version = manifest
+        .dependencies
+        .get("minecraft")
+        .context("Modpack manifest does not specify a Minecraft version")?;
+    instance.name = if instance.name.trim().is_empty() {
+        manifest.name.clone().or_else(|| manifest.version_id.clone()).unwrap_or_else(|| "Imported Modpack".into())
+    } else {
+        instance.name.trim().to_owned()
+    };
+    instance.version = game_version.clone();
+    instance.loader = if let Some(version) = manifest.dependencies.get("fabric-loader") {
+        Loader::Fabric { version: version.clone() }
+    } else if let Some(version) = manifest.dependencies.get("forge") {
+        Loader::Forge { version: version.clone() }
+    } else if let Some(version) = manifest.dependencies.get("neoforge") {
+        Loader::NeoForge { version: version.clone() }
+    } else if manifest.dependencies.contains_key("quilt-loader") {
+        bail!("This modpack requires Quilt. Quilt instances are not supported by this STLauncher build yet.");
+    } else {
+        Loader::Vanilla
+    };
+    Ok(instance)
+}
+
+fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    for file in &manifest.files {
+        if file.env.as_ref().and_then(|env| env.client.as_deref()) == Some("unsupported") {
+            continue;
+        }
+        let relative = safe_mrpack_relative_path(&file.path)?;
+        let sha1 = file.hashes.get("sha1").context("Modpack file is missing its SHA-1 hash")?;
+        if !is_sha1(sha1) {
+            bail!("Modpack contains an invalid SHA-1 hash for {}", file.path);
+        }
+        let url = file.downloads.iter().find(|url| allowed_mrpack_url(url).is_ok())
+            .context("Modpack file has no supported HTTPS download URL")?
+            .clone();
+        allowed_mrpack_url(&url)?;
+        if file.file_size.is_some_and(|size| size > 1024 * 1024 * 1024) {
+            bail!("Modpack file is larger than 1 GiB: {}", file.path);
+        }
+        items.push(Item {
+            url,
+            dest: instance_dir.join(relative),
+            sha1: Some(sha1.clone()),
+            size: file.file_size,
+            executable: false,
+        });
+    }
+    Ok(items)
+}
+
+fn extract_mrpack_overrides(archive_path: &Path, instance_dir: &Path) -> Result<usize> {
+    let file = File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid modpack ZIP archive")?;
+    let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
+    const MAX_OVERRIDE_BYTES: u64 = 1024 * 1024 * 1024;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let entry_name = entry.name().to_owned();
+        let relative_name = entry_name
+            .strip_prefix("overrides/")
+            .or_else(|| entry_name.strip_prefix("client-overrides/"));
+        let Some(relative_name) = relative_name else { continue };
+        if entry.is_dir() || entry_name.ends_with('/') {
+            continue;
+        }
+        let relative = safe_mrpack_relative_path(relative_name)?;
+        if entry.size() > MAX_OVERRIDE_BYTES.saturating_sub(total_bytes) {
+            bail!("Modpack override files exceed the 1 GiB safety limit.");
+        }
+        let destination = instance_dir.join(relative);
+        if !destination.starts_with(instance_dir) {
+            bail!("Modpack override path escaped the instance directory.");
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut output = File::create(&destination)?;
+        total_bytes = total_bytes.saturating_add(std::io::copy(&mut entry, &mut output)?);
+        output.flush()?;
+        extracted += 1;
+    }
+    Ok(extracted)
+}
+
+pub(super) fn install_mrpack(shared: Arc<Shared>, archive: PathBuf, instance: Instance) {
+    let cancel = CancellationToken::new();
+    let display_name = if instance.name.trim().is_empty() { "modpack".to_owned() } else { instance.name.clone() };
+    {
+        let mut job = shared.job.lock().unwrap();
+        let game = shared.game.lock().unwrap();
+        if job.is_some() || game.is_some() {
+            drop((job, game));
+            shared.emit(Event::Error("Stop the current task or game before importing a modpack.".into()));
+            return;
+        }
+        *job = Some((display_name.clone(), cancel.clone()));
+    }
+    *shared.progress.lock().unwrap() = Arc::new(Progress::default());
+    shared.emit(Event::JobStarted { instance: display_name.clone(), kind: JobKind::ModpackInstall });
+
+    tokio::spawn(async move {
+        let result = install_mrpack_files(&shared, &archive, instance, cancel.clone()).await;
+        *shared.job.lock().unwrap() = None;
+        match result {
+            Ok((instance_id, count)) => {
+                shared.send_instances();
+                shared.emit(Event::InstanceSaved(instance_id));
+                shared.emit(Event::JobFinished(Ok(count)));
+            }
+            Err(error) => {
+                let message = if cancel.is_cancelled() { "Cancelled.".to_owned() } else { format!("{error:#}") };
+                shared.logger.log(&format!("mrpack import: {message}"));
+                shared.emit(Event::JobFinished(Err(message)));
+            }
+        }
+    });
+}
+
+async fn install_mrpack_files(
+    shared: &Arc<Shared>,
+    archive: &Path,
+    draft: Instance,
+    cancel: CancellationToken,
+) -> Result<(String, usize)> {
+    if cancel.is_cancelled() { bail!("cancelled"); }
+    let archive_for_read = archive.to_path_buf();
+    let manifest = tokio::task::spawn_blocking(move || read_mrpack_manifest(&archive_for_read))
+        .await??;
+    let instance = mrpack_instance(&manifest, draft)?;
+    let saved = crate::instance::save(&shared.layout, instance)?;
+    let instance_id = saved.id.clone();
+    let instance_dir = shared.layout.instance(&instance_id);
+
+    let result = async {
+        shared.emit(Event::JobStage("Downloading modpack files"));
+        shared.emit(Event::JobLog(format!("Preparing {}", saved.name)));
+        let items = mrpack_download_items(&manifest, &instance_dir)?;
+        let downloader = Downloader {
+            client: shared.client.clone(),
+            concurrency: shared.settings.lock().unwrap().concurrency,
+        };
+        let progress = shared.progress.lock().unwrap().clone();
+        let downloaded = downloader.ensure(
+            items,
+            shared.index.clone(),
+            false,
+            progress,
+            cancel.clone(),
+        ).await?;
+        if cancel.is_cancelled() { bail!("cancelled"); }
+        shared.emit(Event::JobStage("Applying modpack overrides"));
+        let archive_for_extract = archive.to_path_buf();
+        let instance_dir_for_extract = instance_dir.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_mrpack_overrides(&archive_for_extract, &instance_dir_for_extract)
+        }).await??;
+        shared.emit(Event::JobLog(format!("Downloaded {downloaded} files and applied {extracted} override files")));
+        Ok::<usize, anyhow::Error>(downloaded + extracted)
+    }.await;
+
+    match result {
+        Ok(count) => Ok((instance_id, count)),
+        Err(error) => {
+            let _ = crate::instance::delete(&shared.layout, &instance_id);
+            Err(error)
+        }
+    }
 }

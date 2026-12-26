@@ -466,7 +466,7 @@ impl Planner {
 
         let mut jvm_args = vec![format!("-Xmx{}M", instance.memory_mb)];
         jvm_args.extend(crate::args::select(&info.arguments.jvm, self.platform));
-        let (main_class, game_args) = if let Some(profile) = &component {
+        let (main_class, mut game_args) = if let Some(profile) = &component {
             let installer = installer_jar.as_ref().expect("validated installer path");
             jvm_args.push(format!(
                 "-Dforgewrapper.librariesDir={}",
@@ -483,6 +483,9 @@ impl Planner {
         } else {
             (info.main_class.clone(), crate::args::select(&info.arguments.game, self.platform))
         };
+        replace_game_argument(&mut game_args, "--width", Some(instance.window_width.to_string()));
+        replace_game_argument(&mut game_args, "--height", Some(instance.window_height.to_string()));
+        replace_game_argument(&mut game_args, "--fullscreen", instance.fullscreen.then(String::new));
         if let Some(log) = &info.logging.client {
             if !is_sha1(&log.file.sha1) {
                 bail!("invalid log configuration hash");
@@ -538,5 +541,29 @@ impl Planner {
             version_type: info.kind,
             asset_index: info.asset_index.id,
         })
+    }
+}
+
+
+/// Replace a launch argument and its optional value while preserving all other
+/// game arguments. Minecraft uses these client arguments for per-instance
+/// window sizing and fullscreen mode.
+fn replace_game_argument(args: &mut Vec<String>, flag: &str, value: Option<String>) {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == flag {
+            args.remove(index);
+            if index < args.len() && !args[index].starts_with("--") {
+                args.remove(index);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    if let Some(value) = value {
+        args.push(flag.to_owned());
+        if !value.is_empty() {
+            args.push(value);
+        }
     }
 }

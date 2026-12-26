@@ -1,10 +1,13 @@
 //! What the interface knows, updated from core events.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
+use std::path::PathBuf;
 
 use stl_core::{
-    Event, Instance, InstanceFile, JobKind, LoaderKind, LoaderVersion, SeasonManifest,
-    Settings, VersionEntry, VersionKind,
+    Event, Instance, InstanceFile, JobKind, Loader, LoaderKind, LoaderVersion, SeasonManifest,
+    Settings, VersionEntry, VersionKind, CatalogAutoInstallRequest, CatalogProject,
+    CatalogProjectDetails, CatalogVersion,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -12,6 +15,7 @@ pub enum Screen {
     #[default]
     Instances,
     InstanceDetails,
+    Content,
     SignIn,
     Editor,
     Log,
@@ -42,7 +46,45 @@ pub struct Job {
 pub struct Editor {
     pub draft: Instance,
     pub filter: String,
+    pub version_filter: String,
+    pub memory_input: String,
+    pub width_input: String,
+    pub height_input: String,
     pub snapshots: bool,
+    pub return_screen: Screen,
+    pub modpack_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CreateModalStage {
+    #[default]
+    ChooseMethod,
+    CustomSetup,
+    UploadModpack,
+    ImportInstances,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternalInstanceCandidate {
+    pub source_path: PathBuf,
+    pub allowed_root: PathBuf,
+    pub name: String,
+    pub game_version: String,
+    pub loader: Loader,
+    pub platform: String,
+    pub icon_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct CreateFlow {
+    pub stage: CreateModalStage,
+    pub modpack_path: String,
+    pub import_search: String,
+    pub import_candidates: Vec<ExternalInstanceCandidate>,
+    pub import_selected: HashSet<PathBuf>,
+    pub import_error: Option<String>,
+    pub import_scanned: bool,
+    pub importing: bool,
 }
 
 pub struct Notice {
@@ -65,6 +107,43 @@ pub struct State {
     pub files_loading: bool,
     pub content_tab: String,
     pub content_search: String,
+    pub catalog_provider: String,
+    pub catalog_kind: String,
+    pub catalog_search: String,
+    pub catalog_filter_key: String,
+    pub catalog_game_version: String,
+    pub catalog_loader: String,
+    pub catalog_environment: String,
+    pub catalog_results: Vec<CatalogProject>,
+    pub catalog_total_hits: Option<usize>,
+    pub catalog_page: usize,
+    pub catalog_page_size: usize,
+    pub catalog_sort: String,
+    pub catalog_selected_project: Option<CatalogProject>,
+    pub catalog_detail_key: Option<String>,
+    pub catalog_detail: Option<CatalogProjectDetails>,
+    pub catalog_detail_loading: bool,
+    pub catalog_detail_error: Option<String>,
+    pub catalog_detail_tab: String,
+    pub catalog_loading: bool,
+    pub catalog_error: Option<String>,
+    pub catalog_search_key: String,
+    pub catalog_search_due: Option<Instant>,
+    pub catalog_request_id: u64,
+    pub catalog_active_request_id: u64,
+    pub catalog_versions_for: Option<String>,
+    pub catalog_versions: Vec<CatalogVersion>,
+    pub catalog_versions_loading: bool,
+    pub catalog_versions_error: Option<String>,
+    pub catalog_versions_game_filter: String,
+    pub catalog_versions_loader_filter: String,
+    pub catalog_versions_sort: String,
+    pub catalog_versions_page: usize,
+    pub catalog_pending_install: Option<CatalogAutoInstallRequest>,
+    pub catalog_installing: HashSet<String>,
+    pub catalog_install_requests: HashMap<u64, String>,
+    pub catalog_next_install_request_id: u64,
+    pub selected_content_files: HashSet<(String, String)>,
     pub versions: Vec<VersionEntry>,
     pub versions_error: Option<String>,
     pub versions_offline: bool,
@@ -73,12 +152,16 @@ pub struct State {
     pub loaders: HashMap<(LoaderKind, String), Result<Vec<LoaderVersion>, String>>,
     pub selected_instance: Option<String>,
     pub editor: Editor,
+    pub create_flow: Option<CreateFlow>,
+    pub settings_open: bool,
+    pub settings_snapshot: Option<Settings>,
     pub job: Option<Job>,
     pub job_logs: VecDeque<String>,
     pub running: Option<String>,
     pub exit_code: Option<Option<i32>>,
     pub notice: Option<Notice>,
     pub confirm_delete: Option<String>,
+    pub confirm_delete_files: Option<(String, Vec<InstanceFile>)>,
     pub log_instance_id: Option<String>,
     #[cfg(feature = "test-launch")]
     pub nickname: String,
@@ -109,6 +192,9 @@ impl State {
         match event {
             Event::Settings(settings) => self.settings = settings,
             Event::InstanceFiles { instance, files } => {
+                if self.files_instance.as_deref() != Some(instance.as_str()) {
+                    self.selected_content_files.clear();
+                }
                 self.files_instance = Some(instance);
                 self.instance_files = files;
                 self.files_loading = false;
@@ -133,7 +219,29 @@ impl State {
             }
             Event::InstanceSaved(id) => {
                 self.selected_instance = Some(id);
-                self.screen = Screen::Instances;
+                self.screen = self.editor.return_screen;
+                self.create_flow = None;
+            }
+            Event::InstancesImported(result) => {
+                match result {
+                    Ok(ids) => {
+                        self.selected_instance = ids.last().cloned().or_else(|| self.selected_instance.clone());
+                        self.screen = self.editor.return_screen;
+                        self.create_flow = None;
+                        self.notice = Some(Notice {
+                            text: if self.settings.language == "ru" {
+                                format!("Импортировано инстанций: {}.", ids.len())
+                            } else {
+                                format!("Imported {} instance(s).", ids.len())
+                            },
+                            error: false,
+                        });
+                    }
+                    Err(message) => {
+                        if let Some(flow) = &mut self.create_flow { flow.importing = false; }
+                        self.notice = Some(Notice { text: message, error: true });
+                    }
+                }
             }
             Event::Versions { versions, offline } => {
                 self.versions = versions;
@@ -146,6 +254,68 @@ impl State {
             Event::VersionsFailed(e) => {
                 self.versions_error = Some(e);
                 self.versions_loading = false;
+            }
+            Event::CatalogSearchResults { request_id, results, total_hits } => {
+                if request_id == self.catalog_active_request_id {
+                    self.catalog_results = results;
+                    self.catalog_total_hits = total_hits;
+                    self.catalog_loading = false;
+                    self.catalog_error = None;
+                }
+            }
+            Event::CatalogSearchFailed { request_id, error } => {
+                if request_id == self.catalog_active_request_id {
+                    self.catalog_loading = false;
+                    self.catalog_error = Some(error);
+                }
+            }
+            Event::CatalogDetailsLoaded { request_key, details } => {
+                if self.catalog_detail_key.as_deref() == Some(request_key.as_str()) {
+                    self.catalog_detail = Some(details);
+                    self.catalog_detail_loading = false;
+                    self.catalog_detail_error = None;
+                }
+            }
+            Event::CatalogDetailsFailed { request_key, error } => {
+                if self.catalog_detail_key.as_deref() == Some(request_key.as_str()) {
+                    self.catalog_detail_loading = false;
+                    self.catalog_detail_error = Some(error);
+                }
+            }
+            Event::CatalogVersionsLoaded { request_key, versions } => {
+                if self.catalog_versions_for.as_deref() == Some(request_key.as_str()) {
+                    self.catalog_versions = versions;
+                    self.catalog_versions_loading = false;
+                    self.catalog_versions_error = None;
+                }
+            }
+            Event::CatalogVersionsFailed { request_key, error } => {
+                if self.catalog_versions_for.as_deref() == Some(request_key.as_str()) {
+                    self.catalog_versions_loading = false;
+                    self.catalog_versions_error = Some(error);
+                }
+            }
+            Event::CatalogInstallStarted { request_id, project_title, .. } => {
+                self.catalog_installing.insert(project_title.clone());
+                self.catalog_install_requests.insert(request_id, project_title);
+            }
+            Event::CatalogInstallFinished { request_id, instance, project_title, result } => {
+                let title = self.catalog_install_requests.remove(&request_id).unwrap_or(project_title);
+                self.catalog_installing.remove(&title);
+                let russian = self.settings.language == "ru";
+                let (text, is_error) = match result {
+                    Ok(()) if russian => (
+                        format!("{} установлен в {}.", title, self.instance_name(&instance)),
+                        false,
+                    ),
+                    Ok(()) => (
+                        format!("{} installed in {}.", title, self.instance_name(&instance)),
+                        false,
+                    ),
+                    Err(error) if russian => (format!("Не удалось установить {}: {}", title, error), true),
+                    Err(error) => (format!("Could not install {}: {}", title, error), true),
+                };
+                self.notice = Some(Notice { text, error: is_error });
             }
             Event::Loaders { game_version, loader, loaders } => {
                 self.loaders.insert((loader, game_version), loaders);
@@ -175,7 +345,7 @@ impl State {
                     result: None,
                 });
                 self.notice = None;
-                if kind != JobKind::SeasonInstall {
+                if !matches!(kind, JobKind::SeasonInstall | JobKind::ModpackInstall) {
                     self.screen = Screen::InstanceDetails;
                 }
             }
@@ -230,7 +400,10 @@ impl State {
                 self.exit_code = Some(code);
             }
             Event::Warning(text) => self.notice = Some(Notice { text, error: false }),
-            Event::Error(text) => self.notice = error(text),
+            Event::Error(text) => {
+                self.files_loading = false;
+                self.notice = error(text);
+            }
         }
     }
 

@@ -14,17 +14,16 @@ pub struct Settings {
     pub default_memory_mb: u32,
     #[serde(default)]
     pub language: String,
-    #[serde(default = "default_window_width")]
-    pub window_width: f32,
-    #[serde(default = "default_window_height")]
-    pub window_height: f32,
+    /// RGB accent color chosen in launcher settings.
+    #[serde(default = "default_accent_color")]
+    pub accent_color: [u8; 3],
+    /// Directory containing all launcher instances. Empty means `<data_dir>/instances`.
     #[serde(default)]
-    pub fullscreen: bool,
+    pub instances_directory: String,
 }
 
 fn default_memory_mb() -> u32 { 4096 }
-fn default_window_width() -> f32 { 1220.0 }
-fn default_window_height() -> f32 { 780.0 }
+fn default_accent_color() -> [u8; 3] { [38, 211, 123] }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -33,9 +32,8 @@ impl Default for Settings {
             concurrency: 32,
             default_memory_mb: 4096,
             language: "en".into(),
-            window_width: 1220.0,
-            window_height: 780.0,
-            fullscreen: false,
+            accent_color: default_accent_color(),
+            instances_directory: String::new(),
         }
     }
 }

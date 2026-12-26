@@ -1,10 +1,27 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
+const DEFAULT_ACCENT: u32 = (38 << 16) | (211 << 8) | 123;
+static ACCENT_RGB: AtomicU32 = AtomicU32::new(DEFAULT_ACCENT);
+
+pub fn set_accent_rgb(rgb: [u8; 3]) {
+    let packed = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32;
+    ACCENT_RGB.store(packed, Ordering::Relaxed);
+}
+
+pub fn accent_rgb() -> [u8; 3] {
+    let packed = ACCENT_RGB.load(Ordering::Relaxed);
+    [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]
+}
+
 pub fn accent() -> Color32 {
-    Color32::from_rgb(38, 211, 123)
+    let [r, g, b] = accent_rgb();
+    Color32::from_rgb(r, g, b)
 }
 pub const ERROR: Color32 = Color32::from_rgb(238, 103, 103);
 pub const WARNING: Color32 = Color32::from_rgb(224, 174, 83);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(145, 145, 145);
 pub const BG: Color32 = Color32::from_rgb(14, 15, 18);
 pub const SIDEBAR: Color32 = Color32::from_rgb(19, 20, 24);
 pub const SURFACE: Color32 = Color32::from_rgb(29, 31, 36);
