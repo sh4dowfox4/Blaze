@@ -19,7 +19,6 @@ pub enum Screen {
     SignIn,
     Editor,
     Log,
-    Settings,
 }
 
 #[derive(Default)]
@@ -45,8 +44,9 @@ pub struct Job {
 #[derive(Default)]
 pub struct Editor {
     pub draft: Instance,
-    pub filter: String,
+    pub version_input: String,
     pub version_filter: String,
+    pub version_picker_open: bool,
     pub memory_input: String,
     pub width_input: String,
     pub height_input: String,
@@ -90,11 +90,34 @@ pub struct CreateFlow {
 pub struct Notice {
     pub text: String,
     pub error: bool,
+    pub created_at: Instant,
+}
+
+impl Notice {
+    pub fn info(text: String) -> Self {
+        Self {
+            text,
+            error: false,
+            created_at: Instant::now(),
+        }
+    }
+
+    pub fn error(text: String) -> Self {
+        Self {
+            text,
+            error: true,
+            created_at: Instant::now(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct State {
     pub screen: Screen,
+    /// The launch screen remains visible until local bootstrap and initial data loads finish.
+    pub startup_ready: bool,
+    pub startup_stage: String,
+    pub instances_loaded: bool,
     pub account: Account,
     pub sign_in_error: Option<String>,
     pub settings: Settings,
@@ -120,6 +143,9 @@ pub struct State {
     pub catalog_page_size: usize,
     pub catalog_sort: String,
     pub catalog_selected_project: Option<CatalogProject>,
+    /// Screen to return to after opening a catalog project from an installed file.
+    pub catalog_return_screen: Option<Screen>,
+    pub catalog_local_icon_path: Option<PathBuf>,
     pub catalog_detail_key: Option<String>,
     pub catalog_detail: Option<CatalogProjectDetails>,
     pub catalog_detail_loading: bool,
@@ -160,6 +186,8 @@ pub struct State {
     pub running: Option<String>,
     pub exit_code: Option<Option<i32>>,
     pub notice: Option<Notice>,
+    pub home_search_open: bool,
+    pub home_search: String,
     pub confirm_delete: Option<String>,
     pub confirm_delete_files: Option<(String, Vec<InstanceFile>)>,
     pub log_instance_id: Option<String>,
@@ -188,8 +216,10 @@ impl State {
     }
 
     pub fn apply(&mut self, event: Event) {
-        let error = |text| Some(Notice { text, error: true });
+        let error = |text| Some(Notice::error(text));
         match event {
+            Event::StartupProgress(stage) => self.startup_stage = stage,
+            Event::StartupReady => self.startup_ready = true,
             Event::Settings(settings) => self.settings = settings,
             Event::InstanceFiles { instance, files } => {
                 if self.files_instance.as_deref() != Some(instance.as_str()) {
@@ -199,12 +229,84 @@ impl State {
                 self.instance_files = files;
                 self.files_loading = false;
             }
+            Event::InstanceFileHashUpdated { instance, category, filename, sha1 } => {
+                if self.files_instance.as_deref() == Some(instance.as_str()) {
+                    if let Some(file) = self.instance_files.iter_mut().find(|file| {
+                        file.category == category && file.filename == filename
+                    }) {
+                        file.mod_sha1 = Some(sha1);
+                    }
+                }
+            }
+            Event::InstanceFileMetadataUpdated {
+                instance,
+                category,
+                filename,
+                sha1,
+                name,
+                version,
+                author,
+                icon_path,
+                project_url,
+                provider,
+                project_id,
+            } => {
+                if self.files_instance.as_deref() == Some(instance.as_str()) {
+                    let updated = if let Some(file) = self.instance_files.iter_mut().find(|file| {
+                        file.category == category
+                            && file.filename == filename
+                            && file.mod_sha1.as_deref() == Some(sha1.as_str())
+                    }) {
+                        file.name = name;
+                        if let Some(version) = version {
+                            file.version = version;
+                        }
+                        file.author = author;
+                        file.icon_path = icon_path;
+                        file.project_url = project_url;
+                        file.provider = provider;
+                        file.project_id = project_id;
+                        true
+                    } else {
+                        false
+                    };
+                    if updated {
+                        self.instance_files.sort_by(|left, right| {
+                            left.category.cmp(&right.category).then_with(|| {
+                                left.name.to_lowercase().cmp(&right.name.to_lowercase())
+                            })
+                        });
+                    }
+                }
+            }
+            Event::InstanceFileIconUpdated { instance, category, filename, sha1, icon_path } => {
+                if self.files_instance.as_deref() == Some(instance.as_str()) {
+                    let project_id = if let Some(file) = self.instance_files.iter_mut().find(|file| {
+                        file.category == category
+                            && file.filename == filename
+                            && file.mod_sha1.as_deref() == Some(sha1.as_str())
+                    }) {
+                        file.icon_path = Some(icon_path.clone());
+                        file.project_id.clone()
+                    } else {
+                        None
+                    };
+                    if project_id.is_some()
+                        && self.catalog_selected_project.as_ref().is_some_and(|project| {
+                            Some(project.project_id.as_str()) == project_id.as_deref()
+                        })
+                    {
+                        self.catalog_local_icon_path = Some(icon_path);
+                    }
+                }
+            }
             Event::SeasonManifestLoaded { manifest, error } => {
                 self.season_manifest = manifest;
                 self.season_error = error;
                 self.season_loading = false;
             }
             Event::Instances(all) => {
+                self.instances_loaded = true;
                 let selection_missing = self
                     .selected_instance
                     .as_ref()
@@ -228,18 +330,15 @@ impl State {
                         self.selected_instance = ids.last().cloned().or_else(|| self.selected_instance.clone());
                         self.screen = self.editor.return_screen;
                         self.create_flow = None;
-                        self.notice = Some(Notice {
-                            text: if self.settings.language == "ru" {
-                                format!("Импортировано инстанций: {}.", ids.len())
-                            } else {
-                                format!("Imported {} instance(s).", ids.len())
-                            },
-                            error: false,
-                        });
+                        self.notice = Some(Notice::info(if self.settings.language == "ru" {
+                            format!("Импортировано инстанций: {}.", ids.len())
+                        } else {
+                            format!("Imported {} instance(s).", ids.len())
+                        }));
                     }
                     Err(message) => {
                         if let Some(flow) = &mut self.create_flow { flow.importing = false; }
-                        self.notice = Some(Notice { text: message, error: true });
+                        self.notice = Some(Notice::error(message));
                     }
                 }
             }
@@ -248,7 +347,11 @@ impl State {
                 self.versions_offline = offline;
                 self.versions_loading = false;
                 if self.editor.draft.version.is_empty() {
-                    self.editor.draft.version = self.latest_release().unwrap_or("").into();
+                    let latest = self.latest_release().unwrap_or("").to_owned();
+                    self.editor.draft.version = latest.clone();
+                    if self.editor.version_input.trim().is_empty() {
+                        self.editor.version_input = latest;
+                    }
                 }
             }
             Event::VersionsFailed(e) => {
@@ -315,7 +418,11 @@ impl State {
                     Err(error) if russian => (format!("Не удалось установить {}: {}", title, error), true),
                     Err(error) => (format!("Could not install {}: {}", title, error), true),
                 };
-                self.notice = Some(Notice { text, error: is_error });
+                self.notice = Some(if is_error {
+                    Notice::error(text)
+                } else {
+                    Notice::info(text)
+                });
             }
             Event::Loaders { game_version, loader, loaders } => {
                 self.loaders.insert((loader, game_version), loaders);
@@ -369,10 +476,7 @@ impl State {
                     .is_some_and(|job| job.kind == JobKind::SeasonInstall);
 
                 if let Err(message) = &result {
-                    self.notice = Some(Notice {
-                        text: message.clone(),
-                        error: true,
-                    });
+                    self.notice = Some(Notice::error(message.clone()));
 
                     if is_season_job {
                         let log_message = if message == "Cancelled." {
@@ -399,7 +503,7 @@ impl State {
                 self.running = None;
                 self.exit_code = Some(code);
             }
-            Event::Warning(text) => self.notice = Some(Notice { text, error: false }),
+            Event::Warning(text) => self.notice = Some(Notice::info(text)),
             Event::Error(text) => {
                 self.files_loading = false;
                 self.notice = error(text);

@@ -61,6 +61,7 @@ pub enum Command {
         nickname: String,
     },
     Repair(String),
+    InstallDefaultJava,
     CancelJob,
     StopGame,
 }
@@ -77,8 +78,38 @@ pub enum JobKind {
 
 #[derive(Debug)]
 pub enum Event {
+    /// Startup preparation updates shown on the launch screen.
+    StartupProgress(String),
+    /// Local bootstrap and the initial account-restore grace period have completed.
+    StartupReady,
     Settings(Settings),
     InstanceFiles { instance: String, files: Vec<InstanceFile> },
+    InstanceFileHashUpdated {
+        instance: String,
+        category: String,
+        filename: String,
+        sha1: String,
+    },
+    InstanceFileMetadataUpdated {
+        instance: String,
+        category: String,
+        filename: String,
+        sha1: String,
+        name: String,
+        version: Option<String>,
+        author: Option<String>,
+        icon_path: Option<PathBuf>,
+        project_url: Option<String>,
+        provider: Option<String>,
+        project_id: Option<String>,
+    },
+    InstanceFileIconUpdated {
+        instance: String,
+        category: String,
+        filename: String,
+        sha1: String,
+        icon_path: PathBuf,
+    },
     Instances(Vec<Instance>),
     InstanceSaved(String),
     InstancesImported(Result<Vec<String>, String>),

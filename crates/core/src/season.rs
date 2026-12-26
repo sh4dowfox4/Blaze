@@ -325,7 +325,7 @@ fn validate_content_destination(value: &str) -> Result<()> {
         .context("content destination is empty")?;
 
     let first = first.to_ascii_lowercase();
-    if first.starts_with(".stlauncher-") || first == "instance.json" || first == "season-icon" {
+    if first.starts_with(".blaze-") || first == "instance.json" || first == "season-icon" {
         bail!("reserved season content destination: {value}");
     }
 
@@ -402,7 +402,7 @@ pub(crate) async fn install_content(
     progress.bytes_total.store(0, Ordering::Relaxed);
     progress.bytes_done.store(0, Ordering::Relaxed);
 
-    let staging_dir = instance_dir.join(".stlauncher-season-staging");
+    let staging_dir = instance_dir.join(".blaze-season-staging");
     if staging_dir.exists() {
         tokio::fs::remove_dir_all(&staging_dir).await?;
     }
@@ -657,7 +657,7 @@ fn normalized_relative_path(path: &Path) -> Result<String> {
 }
 
 fn apply_staged_files(instance_dir: &Path, staged_files: &[StagedFile]) -> Result<()> {
-    let marker_path = instance_dir.join(".stlauncher-season-managed.json");
+    let marker_path = instance_dir.join(".blaze-season-managed.json");
     let previous = if marker_path.exists() {
         read_json::<ManagedFiles>(&marker_path)?.files
     } else {
@@ -738,9 +738,33 @@ mod tests {
 
     #[test]
     fn example_manifest_is_valid() {
-        let manifest: SeasonManifest =
-            serde_json::from_str(include_str!("../../../season-neoforge-1.21.1.json"))
-                .expect("example season JSON should parse");
+        let manifest: SeasonManifest = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "season": {
+                    "id": "season-neoforge-1-21-1",
+                    "revision": 1,
+                    "name": "Example Season",
+                    "description": "NeoForge 1.21.1 server season",
+                    "server_address": "play.example.com:25565",
+                    "minecraft": { "version": "1.21.1" },
+                    "loader": { "type": "neoforge", "version": "21.1.268" },
+                    "java": { "major": 21 },
+                    "memory": { "default_mb": 4096 },
+                    "content": [
+                        {
+                            "id": "mods",
+                            "url": "https://example.com/mods.zip",
+                            "format": "zip",
+                            "destination": "mods",
+                            "sha256": null,
+                            "strip_prefix": null
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("example season JSON should parse");
         manifest.validate().expect("example manifest should be valid");
     }
 
@@ -773,7 +797,7 @@ mod tests {
             assert!(validate_relative_path(path).is_err(), "{path}");
         }
 
-        for path in [".stlauncher-season-staging", "instance.json", "season-icon"] {
+        for path in [".blaze-season-staging", "instance.json", "season-icon"] {
             assert!(validate_content_destination(path).is_err(), "{path}");
         }
         assert!(paths_overlap("mods", "mods/extra"));

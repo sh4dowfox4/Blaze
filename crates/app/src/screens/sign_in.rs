@@ -7,7 +7,7 @@ use crate::theme;
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.2).min(100.0));
-        ui.heading("stlauncher");
+        ui.heading("Blaze");
         match &state.account {
             Account::Checking => {
                 ui.spinner();

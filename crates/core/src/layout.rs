@@ -90,7 +90,7 @@ impl Layout {
         for entry in &entries {
             let destination = target.join(entry.file_name());
             if destination.exists() {
-                // When selecting a directory that already contains STLauncher
+                // When selecting a directory that already contains Blaze
                 // instances, keep the destination copy rather than overwrite it.
                 if destination.is_dir() && destination.join("instance.json").is_file() {
                     continue;

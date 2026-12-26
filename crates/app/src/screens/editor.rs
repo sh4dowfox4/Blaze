@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::process::Command as ProcessCommand;
 use std::sync::OnceLock;
 
@@ -48,13 +48,15 @@ fn prepare(state: &mut State, core: &Core, mut draft: Instance, stage: CreateMod
         load_versions(state, core);
     }
     state.loaders.retain(|_, result| result.is_ok());
+    let version_input = draft.version.clone();
     let memory_input = draft.memory_mb.to_string();
     let width_input = draft.window_width.to_string();
     let height_input = draft.window_height.to_string();
     state.editor = Editor {
         draft,
-        filter: String::new(),
+        version_input,
         version_filter: String::new(),
+        version_picker_open: false,
         memory_input,
         width_input,
         height_input,
@@ -132,7 +134,7 @@ pub fn show_create_modal(
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        if ui.small_button("×").on_hover_text("Close").clicked() {
+                        if theme::modal_close_button(ui, "Close") {
                             close = true;
                         }
                     },
@@ -157,8 +159,16 @@ pub fn show_create_modal(
             }
         });
 
+    // The selector is rendered inline in the modal. An outside click first
+    // dismisses the suggestions; a subsequent outside click closes the modal.
     if modal_response.should_close() {
-        close = true;
+        if state.editor.version_picker_open {
+            state.editor.version_picker_open = false;
+            state.editor.version_filter.clear();
+            state.editor.version_input = state.editor.draft.version.clone();
+        } else {
+            close = true;
+        }
     }
     if close {
         state.catalog_pending_install = None;
@@ -372,10 +382,9 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
                 let path = state.create_flow.as_ref().unwrap().modpack_path.trim().to_owned();
                 let path = PathBuf::from(path);
                 if !path.is_file() {
-                    state.notice = Some(crate::state::Notice {
-                        text: "Select an existing .mrpack file.".into(),
-                        error: true,
-                    });
+                    state.notice = Some(crate::state::Notice::error(
+                        "Select an existing .mrpack file.".into(),
+                    ));
                     return;
                 }
                 state.editor.modpack_path = Some(path.clone());
@@ -408,7 +417,7 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                 .desired_width(260.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Rescan").clicked() {
+            if ui.add_sized(egui::vec2(78.0, 32.0), egui::Button::new("Rescan")).clicked() {
                 let (candidates, error) = discover_external_instances();
                 flow.import_candidates = candidates;
                 flow.import_error = error;
@@ -448,33 +457,89 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                     });
                 }
                 for index in visible {
-                    let candidate = &flow.import_candidates[index];
+                    let candidate = flow.import_candidates[index].clone();
                     let path = candidate.source_path.clone();
-                    let mut selected = flow.import_selected.contains(&path);
-                    list.horizontal(|row| {
-                        if row.checkbox(&mut selected, "").changed() {
-                            if selected {
-                                flow.import_selected.insert(path.clone());
-                            } else {
-                                flow.import_selected.remove(&path);
-                            }
-                        }
-                        row.vertical(|details| {
-                            details.label(egui::RichText::new(&candidate.name).strong());
-                            details.label(
-                                egui::RichText::new(format!(
-                                    "{} · Minecraft {} · {}",
-                                    candidate.platform,
-                                    candidate.game_version,
-                                    loader_description(&candidate.loader),
-                                ))
-                                .weak()
-                                .size(12.0),
+                    let selected = flow.import_selected.contains(&path);
+                    let row_width = list.available_width();
+                    let row_height = 88.0;
+                    let (rect, _) = list.allocate_exact_size(
+                        egui::vec2(row_width, row_height),
+                        egui::Sense::hover(),
+                    );
+                    let hovered = list.ctx().pointer_latest_pos().is_some_and(|pos| rect.contains(pos));
+                    list.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(8),
+                        if selected {
+                            theme::accent().gamma_multiply(0.13)
+                        } else if hovered {
+                            theme::SURFACE_HI
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        },
+                    );
+                    let inner = rect.shrink2(egui::vec2(10.0, 7.0));
+                    list.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |row| {
+                            let check_rect = row.allocate_exact_size(
+                                egui::vec2(20.0, 20.0),
+                                egui::Sense::hover(),
+                            ).0;
+                            row.painter().rect_filled(
+                                check_rect,
+                                egui::CornerRadius::same(5),
+                                if selected { theme::accent() } else { theme::SURFACE_HI },
                             );
-                            details.label(egui::RichText::new(candidate.source_path.display().to_string()).weak().small());
-                        });
-                    });
-                    list.separator();
+                            row.painter().rect_stroke(
+                                check_rect,
+                                egui::CornerRadius::same(5),
+                                egui::Stroke::new(1.0, if selected { theme::accent() } else { theme::TEXT_MUTED }),
+                                egui::StrokeKind::Inside,
+                            );
+                            if selected {
+                                let a = check_rect.left_center() + egui::vec2(5.0, 0.0);
+                                let b = check_rect.center() + egui::vec2(-1.0, 4.0);
+                                let c = check_rect.right_center() + egui::vec2(-4.0, -5.0);
+                                row.painter().line_segment([a, b], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                                row.painter().line_segment([b, c], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                            }
+                            row.add_space(8.0);
+                            draw_external_import_icon(row, candidate.icon_path.as_deref(), 48.0);
+                            row.add_space(10.0);
+                            row.vertical(|details| {
+                                details.label(egui::RichText::new(&candidate.name).strong());
+                                details.label(
+                                    egui::RichText::new(format!(
+                                        "{} · Minecraft {} · {}",
+                                        candidate.platform,
+                                        candidate.game_version,
+                                        loader_description(&candidate.loader),
+                                    ))
+                                    .weak()
+                                    .size(12.0),
+                                );
+                                details.add(egui::Label::new(egui::RichText::new(candidate.source_path.display().to_string()).weak().small()).wrap());
+                            });
+                        },
+                    );
+                    // Register the whole row after its contents so clicks on the
+                    // icon, labels, or empty row space toggle the selection.
+                    let response = list.interact(
+                        rect,
+                        list.scope_id().with(("external-instance-row", &path)),
+                        egui::Sense::click(),
+                    );
+                    if response.clicked() {
+                        if selected {
+                            flow.import_selected.remove(&path);
+                        } else {
+                            flow.import_selected.insert(path.clone());
+                        }
+                    }
+                    list.add_space(4.0);
                 }
             });
     });
@@ -516,6 +581,96 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
     }
 }
 
+fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let texture = path.and_then(|path| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        size.to_bits().hash(&mut hasher);
+        let id = egui::Id::unique(("external-import-icon", hasher.finish()));
+        if let Some(texture) = ui.ctx().data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
+            return Some(texture);
+        }
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() > 12 * 1024 * 1024 {
+            return None;
+        }
+        let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        if decoded.width() == 0
+            || decoded.height() == 0
+            || u64::from(decoded.width()) * u64::from(decoded.height()) > 8_000_000
+        {
+            return None;
+        }
+        let side = decoded.width().min(decoded.height());
+        if side == 0 { return None; }
+        let x = (decoded.width() - side) / 2;
+        let y = (decoded.height() - side) / 2;
+        let square = image::imageops::crop_imm(&decoded, x, y, side, side).to_image();
+        let mut resized = image::imageops::resize(
+            &square,
+            size.round().max(1.0) as u32,
+            size.round().max(1.0) as u32,
+            image::imageops::FilterType::Lanczos3,
+        );
+        // Apply a rounded-square alpha mask to the actual image pixels. A rounded
+        // border alone leaves the image corners square, so clip them before upload.
+        let width = resized.width();
+        let height = resized.height();
+        let radius = (width.min(height) as f32 * 0.22).max(1.0);
+        for y in 0..height {
+            for x in 0..width {
+                let nearest_x = if (x as f32) < radius { radius } else if (x as f32) > width as f32 - radius { width as f32 - radius } else { x as f32 };
+                let nearest_y = if (y as f32) < radius { radius } else if (y as f32) > height as f32 - radius { height as f32 - radius } else { y as f32 };
+                let dx = x as f32 - nearest_x;
+                let dy = y as f32 - nearest_y;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage < 1.0 {
+                    let pixel = resized.get_pixel_mut(x, y);
+                    pixel.0[3] = (pixel.0[3] as f32 * coverage).round() as u8;
+                }
+            }
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [resized.width() as usize, resized.height() as usize],
+            resized.as_raw(),
+        );
+        let texture = ui.ctx().load_texture(
+            format!("external-import-icon:{}", path.display()),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
+        Some(texture)
+    });
+
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(12),
+            egui::Stroke::new(1.0, theme::SURFACE_HI),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(12), theme::SURFACE_HI);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "MC",
+            egui::FontId::proportional(13.0),
+            theme::accent(),
+        );
+    }
+}
+
 fn draw_custom_setup(
     ui: &mut egui::Ui,
     state: &mut State,
@@ -530,31 +685,40 @@ fn draw_custom_setup(
         .show(ui, |body| {
             let draft = &mut state.editor.draft;
             body.horizontal(|row| {
-                crate::screens::instances::instance_tile(row, 78.0, Some(draft));
-                row.add_space(12.0);
-                row.vertical(|actions| {
-                    if actions.button("Upload icon").clicked()
+                // Keep the upload action directly under the preview and exactly
+                // the same width as the icon. The instance name stays to its right.
+                let icon_size = 84.0;
+                row.vertical(|icon_column| {
+                    crate::screens::instances::instance_tile(icon_column, icon_size, Some(draft));
+                    let upload = icon_column.add_sized(
+                        [icon_size, 28.0],
+                        egui::Button::new(egui::RichText::new("Upload Icon").size(11.5)),
+                    );
+                    if upload.clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
                             .pick_file()
                     {
                         draft.icon_path = Some(path);
                     }
-                    if let Some(path) = &draft.icon_path {
-                        actions.label(egui::RichText::new(path.file_name().and_then(|v| v.to_str()).unwrap_or("Custom icon")).weak().small());
-                    } else {
-                        actions.label(egui::RichText::new("Use the default instance icon").weak().small());
-                    }
+                    upload.on_hover_text(
+                        draft.icon_path.as_ref()
+                            .and_then(|path| path.file_name())
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Choose an instance icon"),
+                    );
+                });
+
+                row.add_space(14.0);
+                row.vertical(|name_column| {
+                    name_column.label(egui::RichText::new("Name").strong());
+                    name_column.add_sized(
+                        egui::vec2(220.0, 30.0),
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .hint_text("My Minecraft instance"),
+                    );
                 });
             });
-
-            body.add_space(12.0);
-            body.label(egui::RichText::new("Name").strong());
-            body.add(
-                egui::TextEdit::singleline(&mut state.editor.draft.name)
-                    .hint_text("My Minecraft instance")
-                    .desired_width(f32::INFINITY),
-            );
 
             let modpack_import = state.editor.modpack_path.is_some();
             if modpack_import {
@@ -626,36 +790,158 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     }
 
     ui.label(egui::RichText::new("Game version").strong());
-    ui.horizontal(|row| {
-        row.add(
-            egui::TextEdit::singleline(&mut state.editor.version_filter)
-                .hint_text("Search versions")
-                .desired_width(180.0),
-        );
-        egui::ComboBox::from_id_salt("create-instance-game-version")
-            .selected_text(if state.editor.draft.version.is_empty() {
-                "Select version".to_owned()
-            } else {
-                state.editor.draft.version.clone()
-            })
-            .width((row.available_width() - 8.0).max(150.0))
-            .show_ui(row, |menu| {
-                menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
-                menu.separator();
-                let query = state.editor.version_filter.trim().to_lowercase();
-                for version in &state.versions {
-                    if version.kind != VersionKind::Release && !state.editor.snapshots {
-                        continue;
-                    }
-                    if !query.is_empty() && !version.id.to_lowercase().contains(&query) {
-                        continue;
-                    }
-                    if menu.selectable_label(state.editor.draft.version == version.id, &version.id).clicked() {
-                        state.editor.draft.version = version.id.clone();
-                    }
+
+    // Keep the same compact width as the previous selector. The text input and
+    // the suggestions panel share this exact width, so the dropdown never jumps
+    // to the width of the whole modal.
+    let picker_width = 250.0_f32.min(ui.available_width());
+    let mut input_changed = false;
+    let mut input_gained_focus = false;
+    let mut toggle_requested = false;
+    let field_stroke = if state.editor.version_picker_open {
+        theme::accent()
+    } else {
+        theme::TEXT_MUTED
+    };
+
+    egui::Frame::new()
+        .fill(theme::SURFACE_HI.gamma_multiply(0.55))
+        .stroke(egui::Stroke::new(1.0, field_stroke))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(8, 1))
+        .show(ui, |field| {
+            let content_width = (picker_width - 18.0).max(80.0);
+            field.set_min_width(content_width);
+            field.set_max_width(content_width);
+            field.set_min_height(36.0);
+            field.horizontal(|row| {
+                row.spacing_mut().item_spacing.x = 0.0;
+                let arrow_width = 24.0;
+                let text_width = (row.available_width() - arrow_width).max(50.0);
+                let response = row.add_sized(
+                    egui::vec2(text_width, 36.0),
+                    egui::TextEdit::singleline(&mut state.editor.version_input)
+                        .frame(egui::Frame::NONE)
+                        // Explicit inner alignment keeps both the selected version and
+                        // the placeholder centered vertically inside the 36px field.
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(egui::vec2(0.0, 0.0))
+                        .desired_width(text_width)
+                        .hint_text("Choose a Minecraft version…"),
+                );
+                input_changed = response.changed();
+                input_gained_focus = response.gained_focus();
+
+                // Paint the chevron instead of relying on a font glyph. Some systems
+                // do not have this character and render it as a black square.
+                let (arrow_rect, arrow_response) = row.allocate_exact_size(
+                    egui::vec2(arrow_width, 36.0),
+                    egui::Sense::click(),
+                );
+                let center = arrow_rect.center();
+                let stroke = egui::Stroke::new(1.6, theme::TEXT_MUTED);
+                let direction = if state.editor.version_picker_open { -1.0 } else { 1.0 };
+                row.painter().line_segment(
+                    [egui::pos2(center.x - 4.0, center.y - direction * 1.5),
+                     egui::pos2(center.x, center.y + direction * 2.5)],
+                    stroke,
+                );
+                row.painter().line_segment(
+                    [egui::pos2(center.x, center.y + direction * 2.5),
+                     egui::pos2(center.x + 4.0, center.y - direction * 1.5)],
+                    stroke,
+                );
+                if arrow_response.clicked() {
+                    toggle_requested = true;
                 }
             });
-    });
+        });
+
+    // Focusing the field opens the full list. Once the user starts typing, the
+    // same field becomes the filter and narrows the list below it.
+    if input_gained_focus && !state.editor.version_picker_open {
+        state.editor.version_filter.clear();
+        state.editor.version_picker_open = true;
+    }
+    if input_changed {
+        state.editor.version_filter = state.editor.version_input.trim().to_owned();
+        state.editor.version_picker_open = true;
+    }
+    if toggle_requested {
+        if state.editor.version_picker_open {
+            state.editor.version_picker_open = false;
+            state.editor.version_filter.clear();
+            state.editor.version_input = state.editor.draft.version.clone();
+        } else {
+            state.editor.version_filter.clear();
+            state.editor.version_picker_open = true;
+        }
+    }
+
+    if state.editor.version_picker_open {
+        egui::Frame::new()
+            .fill(theme::SURFACE_HI.gamma_multiply(0.55))
+            .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(5))
+            .show(ui, |menu| {
+                let menu_width = (picker_width - 10.0).max(80.0);
+                menu.set_min_width(menu_width);
+                menu.set_max_width(menu_width);
+
+                let query = state.editor.version_filter.trim().to_lowercase();
+                let versions: Vec<(String, VersionKind)> = state
+                    .versions
+                    .iter()
+                    .filter(|version| {
+                        (version.kind == VersionKind::Release || state.editor.snapshots)
+                            && (query.is_empty() || version.id.to_lowercase().contains(&query))
+                    })
+                    .map(|version| (version.id.clone(), version.kind))
+                    .collect();
+
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(menu, |list| {
+                        if versions.is_empty() {
+                            list.label(egui::RichText::new("No matching versions").weak());
+                        }
+                        for (version_id, kind) in versions {
+                            let is_selected = state.editor.draft.version == version_id;
+                            let label = if kind == VersionKind::Release {
+                                version_id.clone()
+                            } else {
+                                format!("{version_id}  ·  snapshot")
+                            };
+                            if list.selectable_label(is_selected, label).clicked() {
+                                state.editor.draft.version = version_id.clone();
+                                state.editor.version_input = version_id;
+                                state.editor.version_filter.clear();
+                                state.editor.version_picker_open = false;
+                            }
+                        }
+                    });
+
+                menu.separator();
+                menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
+            });
+    }
+
+    // Enter accepts a manually typed version; Escape collapses the suggestions.
+    if state.editor.version_picker_open
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape)
+        })
+    {
+        if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            state.editor.draft.version = state.editor.version_input.trim().to_owned();
+        } else {
+            state.editor.version_input = state.editor.draft.version.clone();
+        }
+        state.editor.version_picker_open = false;
+        state.editor.version_filter.clear();
+    }
 }
 
 fn draw_loader_picker(
@@ -674,7 +960,7 @@ fn draw_loader_picker(
             (LoaderKind::NeoForge, "NeoForge"),
             (LoaderKind::Forge, "Forge"),
         ] {
-            draw_loader_choice(row, name, loader_brand_key(name), current == kind, icons, true, || {
+            draw_loader_choice(row, name, loader_brand_key(name), current == kind, icons, || {
                 state.editor.draft.loader = match kind {
                     LoaderKind::Vanilla => Loader::Vanilla,
                     LoaderKind::Fabric => Loader::Fabric { version: String::new() },
@@ -683,7 +969,6 @@ fn draw_loader_picker(
                 };
             });
         }
-        draw_loader_choice(row, "Quilt", "quilt", false, icons, false, || {});
     });
     if current == LoaderKind::Vanilla {
         return;
@@ -696,7 +981,6 @@ fn draw_loader_choice(
     icon_key: &str,
     selected: bool,
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
-    enabled: bool,
     on_click: impl FnOnce(),
 ) {
     let frame = egui::Frame::new()
@@ -716,13 +1000,10 @@ fn draw_loader_choice(
     let hit = ui.interact(
         response.response.rect,
         ui.scope_id().with(("create-loader-choice", name)),
-        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+        egui::Sense::click(),
     );
-    if enabled && hit.clicked() {
+    if hit.clicked() {
         on_click();
-    }
-    if !enabled {
-        hit.on_hover_text("Quilt loader support is not available in this launcher build yet.");
     }
 }
 
@@ -792,6 +1073,99 @@ fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     }
 }
 
+fn draw_instance_memory_slider(ui: &mut egui::Ui, value_mb: &mut u32, max_memory_mb: u32) -> bool {
+    const MIN_MB: u32 = 1024;
+    let previous_value = *value_mb;
+    const STEP_MB: u32 = 1024;
+    let maximum = max_memory_mb.max(MIN_MB);
+    let steps = maximum.saturating_sub(MIN_MB) / STEP_MB;
+    let aligned_maximum = MIN_MB + steps * STEP_MB;
+    *value_mb = (*value_mb).clamp(MIN_MB, aligned_maximum);
+
+    // Allocate the entire available content width instead of relying on the
+    // default intrinsic width of egui::Slider (which can leave empty space).
+    let width = ui.available_width().max(1.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, 54.0),
+        egui::Sense::click_and_drag(),
+    );
+
+    let track_left = rect.left() + 12.0;
+    let track_right = (rect.right() - 12.0).max(track_left + 1.0);
+    let track_width = track_right - track_left;
+    let center_y = rect.top() + 17.0;
+
+    if (response.clicked() || response.dragged()) && steps > 0 {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let ratio = ((pointer.x - track_left) / track_width).clamp(0.0, 1.0);
+            let selected_step = (ratio * steps as f32).round() as u32;
+            *value_mb = MIN_MB + selected_step * STEP_MB;
+        }
+    }
+
+    let ratio = if steps == 0 {
+        0.0
+    } else {
+        (*value_mb - MIN_MB) as f32 / (aligned_maximum - MIN_MB) as f32
+    };
+    let knob_x = track_left + ratio * track_width;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_left, center_y - 5.0),
+        egui::pos2(track_right, center_y + 5.0),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        track_rect,
+        egui::CornerRadius::same(6),
+        egui::Color32::from_rgb(76, 84, 96),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(track_left, center_y - 5.0),
+            egui::pos2(knob_x.max(track_left + 1.0), center_y + 5.0),
+        ),
+        egui::CornerRadius::same(6),
+        theme::accent(),
+    );
+
+    if steps > 0 && steps <= 24 {
+        for step in 0..=steps {
+            let x = track_left + track_width * step as f32 / steps as f32;
+            painter.line_segment(
+                [egui::pos2(x, center_y - 8.0), egui::pos2(x, center_y + 8.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(105)),
+            );
+        }
+    }
+
+    let knob = egui::pos2(knob_x, center_y);
+    painter.circle_filled(knob, 12.0, egui::Color32::from_rgb(18, 20, 24));
+    painter.circle_filled(knob, 10.0, egui::Color32::from_rgb(248, 250, 252));
+    painter.circle_stroke(knob, 10.0, egui::Stroke::new(2.5, theme::accent()));
+    painter.circle_filled(knob, 4.0, theme::accent());
+
+    painter.text(
+        egui::pos2(track_left, rect.bottom() - 1.0),
+        egui::Align2::LEFT_BOTTOM,
+        "1 GB",
+        egui::FontId::proportional(11.0),
+        theme::TEXT_MUTED,
+    );
+    painter.text(
+        egui::pos2(track_right, rect.bottom() - 1.0),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("{} GB", aligned_maximum / 1024),
+        egui::FontId::proportional(11.0),
+        theme::TEXT_MUTED,
+    );
+
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    response.on_hover_text(format!("{} MB", *value_mb));
+    *value_mb != previous_value
+}
+
 fn runtime(ui: &mut egui::Ui, state: &mut State) {
     let max_memory = max_instance_memory_mb();
     let previous_memory = state.editor.draft.memory_mb;
@@ -800,45 +1174,61 @@ fn runtime(ui: &mut egui::Ui, state: &mut State) {
         state.editor.memory_input = state.editor.draft.memory_mb.to_string();
     }
     ui.label(egui::RichText::new("Allocated RAM").strong());
+    // Put the slider and exact MB input on one horizontal line. The slider is
+    // slightly narrower to reserve a stable column for manual memory entry.
     ui.horizontal(|row| {
-        let slider = egui::Slider::new(&mut state.editor.draft.memory_mb, 1024..=max_memory)
-            .step_by(1024.0)
-            .suffix(" MB")
-            .show_value(true);
-        let slider_width = (row.available_width() - 104.0).max(150.0);
-        let slider_response = row.scope(|slider_ui| {
-            // egui 0.38 paints the rail from widgets.inactive.bg_fill. The launcher
-            // theme used the same fill as the modal surface, making it invisible.
-            // Override only this slider's local style so the MB field is unaffected.
-            let visuals = &mut slider_ui.style_mut().visuals;
-            let rail = egui::Color32::from_rgb(78, 84, 94);
-            visuals.widgets.inactive.bg_fill = rail;
-            visuals.widgets.hovered.bg_fill = rail;
-            visuals.widgets.active.bg_fill = rail;
-            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(2.0, theme::accent());
-            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.5, theme::accent());
-            visuals.widgets.active.fg_stroke = egui::Stroke::new(3.0, theme::accent());
-            slider_ui.add_sized(egui::vec2(slider_width, 36.0), slider)
-        });
-        if slider_response.inner.changed() {
-            state.editor.memory_input = state.editor.draft.memory_mb.to_string();
-        }
-        let response = row.add_sized(
-            egui::vec2(88.0, 34.0),
-            egui::TextEdit::singleline(&mut state.editor.memory_input).hint_text("MB"),
+        row.spacing_mut().item_spacing.x = 12.0;
+        let input_group_width = 124.0;
+        let slider_width = (row.available_width() - input_group_width - 12.0).max(140.0);
+
+        row.allocate_ui_with_layout(
+            egui::vec2(slider_width, 54.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |slider| {
+                if draw_instance_memory_slider(
+                    slider,
+                    &mut state.editor.draft.memory_mb,
+                    max_memory,
+                ) {
+                    state.editor.memory_input = state.editor.draft.memory_mb.to_string();
+                }
+            },
         );
-        if response.changed() {
-            let digits: String = state.editor.memory_input.chars().filter(char::is_ascii_digit).collect();
-            state.editor.memory_input = digits;
-        }
-        if let Ok(value) = state.editor.memory_input.parse::<u32>() {
-            let clamped = value.clamp(1024, max_memory);
-            state.editor.draft.memory_mb = clamped;
-            if response.lost_focus() {
-                state.editor.memory_input = clamped.to_string();
-            }
-        }
+
+        row.allocate_ui_with_layout(
+            egui::vec2(input_group_width, 54.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |field| {
+                // Align the input's vertical center with the slider track itself;
+                // the slider's GB end labels sit lower in its 54 px control area.
+                field.add_space(2.0);
+                field.horizontal(|line| {
+                    line.spacing_mut().item_spacing.x = 6.0;
+                    let response = line.add_sized(
+                        egui::vec2(92.0, 30.0),
+                        egui::TextEdit::singleline(&mut state.editor.memory_input).hint_text("MB"),
+                    );
+                    line.label(egui::RichText::new("MB").weak().small());
+
+                    if response.changed() {
+                        let digits: String = state.editor.memory_input
+                            .chars()
+                            .filter(char::is_ascii_digit)
+                            .collect();
+                        state.editor.memory_input = digits;
+                    }
+                    if let Ok(value) = state.editor.memory_input.parse::<u32>() {
+                        let clamped = value.clamp(1024, max_memory);
+                        state.editor.draft.memory_mb = clamped;
+                        if response.lost_focus() {
+                            state.editor.memory_input = clamped.to_string();
+                        }
+                    }
+                });
+            },
+        );
     });
+
     ui.label(
         egui::RichText::new(format!(
             "Maximum: {} MB ({} MB reserved for the system)",
@@ -864,7 +1254,7 @@ fn runtime(ui: &mut egui::Ui, state: &mut State) {
                 if menu.selectable_label(state.editor.draft.java_path.is_none(), "Automatic").clicked() {
                     state.editor.draft.java_path = None;
                 }
-                for candidate in &candidates {
+                for candidate in candidates {
                     if menu.selectable_label(
                         state.editor.draft.java_path.as_ref() == Some(candidate),
                         candidate.display().to_string(),
@@ -926,33 +1316,70 @@ fn window_settings(ui: &mut egui::Ui, state: &mut State) {
     });
 }
 
-pub(super) fn detected_java() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(if cfg!(windows) { "java.exe" } else { "java" });
-            if candidate.is_file() && !paths.contains(&candidate) {
-                paths.push(candidate);
+pub(super) fn detected_java() -> &'static [PathBuf] {
+    static DETECTED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DETECTED.get_or_init(|| {
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |candidate: PathBuf| {
+            if candidate.is_file() {
+                let identity = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+                if seen.insert(identity) {
+                    paths.push(candidate);
+                }
+            }
+        };
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                push_unique(dir.join(if cfg!(windows) { "java.exe" } else { "java" }));
             }
         }
-    }
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/usr/lib/jvm") {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("bin/java");
-            if candidate.is_file() && !paths.contains(&candidate) {
-                paths.push(candidate);
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir("/usr/lib/jvm") {
+            for entry in entries.flatten() {
+                push_unique(entry.path().join("bin/java"));
             }
         }
-    }
-    if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let executable = if cfg!(windows) { "java.exe" } else { "java" };
-        let candidate = PathBuf::from(home).join("bin").join(executable);
-        if candidate.is_file() && !paths.contains(&candidate) {
-            paths.push(candidate);
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(entries) = std::fs::read_dir("/Library/Java/JavaVirtualMachines") {
+                for entry in entries.flatten() {
+                    push_unique(entry.path().join("Contents/Home/bin/java"));
+                }
+            }
+            for brew_root in ["/opt/homebrew/opt", "/usr/local/opt"] {
+                if let Ok(entries) = std::fs::read_dir(brew_root) {
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("openjdk")
+                        {
+                            push_unique(entry.path().join("bin/java"));
+                        }
+                    }
+                }
+            }
         }
-    }
-    paths
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(program_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+                for vendor in ["Java", "Eclipse Adoptium", "Microsoft"] {
+                    let root = program_files.join(vendor);
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for entry in entries.flatten() {
+                            push_unique(entry.path().join("bin/java.exe"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("JAVA_HOME") {
+            let executable = if cfg!(windows) { "java.exe" } else { "java" };
+            push_unique(PathBuf::from(home).join("bin").join(executable));
+        }
+        paths
+    })
 }
 
 pub(super) fn max_instance_memory_mb() -> u32 {
@@ -987,16 +1414,38 @@ fn detect_total_memory_mb() -> u32 {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory";
-        if let Ok(output) = ProcessCommand::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .output()
-        {
-            if output.status.success() {
-                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>() {
-                    return (bytes / 1024 / 1024).min(u32::MAX as u64) as u32;
-                }
-            }
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            return (status.ull_total_phys / 1024 / 1024).min(u32::MAX as u64) as u32;
         }
     }
     8192
@@ -1007,7 +1456,6 @@ fn loader_brand_key(name: &str) -> &'static str {
         "Fabric" => "fabric",
         "Forge" => "forge",
         "NeoForge" => "neoforge",
-        "Quilt" => "quilt",
         _ => "",
     }
 }
@@ -1738,7 +2186,7 @@ mod modrinth_import_tests {
         use std::fs;
 
         let temp_root = std::env::temp_dir().join(format!(
-            "stlauncher-modrinth-icon-test-{}-{}",
+            "blaze-modrinth-icon-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

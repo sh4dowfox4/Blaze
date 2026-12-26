@@ -1,6 +1,6 @@
 # Code style
 
-STLauncher uses the standard Rust formatting conventions with a 100-character line width.
+Blaze uses the standard Rust formatting conventions with a 100-character line width.
 The workspace formatting settings are stored in `rustfmt.toml`.
 
 Before submitting code changes, run these commands from the workspace root:

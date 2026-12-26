@@ -1,203 +1,188 @@
-# STLauncher — compact instances UI
+# Blaze
 
-Recent interface and instance-management changes:
+**A blazing-fast, cross-platform Minecraft launcher written in Rust.**
 
-- Home uses compact, two-column instance cards with only `Play` and a vertical
-  three-dot menu. Clicking an instance icon or its information area opens details.
-- Instance icons are center-cropped to a square, cached by display size, and drawn
-  with rounded corners.
-- The detail header shows the icon, name, Minecraft/loader version, accumulated
-  playtime, `Play`, and a vertical three-dot menu.
-- Instance actions (`Open Folder`, `Edit`, `Repair`, `Logs`, and `Delete`) are
-  grouped in the overflow menu instead of occupying the page header.
-- Game content can be searched and filtered by category. Individual files use
-  an enable/disable switch and a separate delete button.
-- Multiple files can be selected and enabled, disabled, or deleted together.
-- Playtime is saved to `instance.json` and remains compatible with existing
-  instances because the new metadata field has a Serde default.
-- Server-season installation, progress reporting, and season Quick Play remain
-  integrated with the regular instance workflow.
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
 
-Build from the workspace root:
+Blaze is a lightweight desktop launcher for Minecraft built with `eframe`/`egui` (OpenGL) and an async Rust backend powered by `tokio`, `reqwest` (`rustls`), and bundled `SQLite`. It manages isolated instances, modpacks, Java runtimes, Microsoft authentication, and server seasons in a single self-contained binary with no OpenSSL or SQLite runtime dependencies.
+
+---
+
+## Features
+
+- **Multi-instance management** — Create and manage isolated instances for **Vanilla**, **Fabric**, **Forge**, and **NeoForge** with automatic LaunchPlan caching, playtime tracking, quick switching between **List** and **Tiles** views, and instant search.
+- **Integrated Modrinth & CurseForge catalog** — Browse mods, resource packs, shaders, datapacks, and modpacks with provider, Minecraft version, loader, and environment filters. Project pages render formatted descriptions, screenshots, and compatible version lists with one-click install.
+- **Modpack & launcher import** — Import Modrinth `.mrpack` archives (with hash verification, symlink rejection, path-traversal checks, and bounded decompression) or migrate existing instances from **Prism Launcher** and **Modrinth App** (read-only `app.db` inspection).
+- **Automatic Java / JRE management** — Discovers installed system JDKs across Linux, Windows, and macOS (including Apple Silicon / Rosetta fallback) and can download Mojang-managed runtimes (including a configurable default Java 21 runtime) on demand.
+- **Server seasons & Quick Play** — Pin a server-season instance driven by a public HTTPS JSON manifest with automatic updates, SHA-256 verification, managed file tracking, and `--quickPlayMultiplayer` auto-connect.
+- **Modern Blaze UI** — Custom frameless title bar with window controls, Blaze amber-orange default theme, customizable accent presets, optional smooth animations toggle for low-end devices, auto-dismissing notifications, and **English / Russian** localization.
+- **Secure Microsoft authentication** — Stores tokens in the OS keyring (`secret-service` on Linux, Windows Credential Manager on Windows, Keychain on macOS).
+- **Game content management** — Search, filter, bulk enable/disable, or remove installed mods, resource packs, and shaders per instance.
+
+> Set `BLAZE_DATA` to override the default application data directory.
+
+---
+
+## Architecture
+
+The workspace is organized into 6 crates:
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `blaze` | `crates/app` | Desktop GUI (`eframe`/`egui`), theme, screens, catalog viewer, image loader, window icon |
+| `stl-core` | `crates/core` | Core service loop, instances, `LaunchPlan` planner, background jobs, `.mrpack`/launcher importer, season manifests |
+| `stl-meta` | `crates/meta` | Mojang, Fabric, Forge, and NeoForge version metadata & OS/architecture rule evaluation |
+| `stl-fetch` | `crates/fetch` | Concurrent atomic downloader, SHA-1/SHA-256 verification, persistent `FileIndex` |
+| `stl-auth` | `crates/auth` | Microsoft OAuth device-code flow, Xbox/Minecraft token exchange, OS keyring storage |
+| `stl-java` | `crates/java` | Cross-platform JDK/JRE discovery and Mojang Java runtime installation |
+
+---
+
+## Building from Source
+
+### Requirements
+
+- **Rust 1.89+** (`edition = 2024`)
+- **Linux build dependencies** (for Wayland/X11, OpenGL, and native GTK file dialogs via `rfd`):
+  - Debian / Ubuntu:
+    ```bash
+    sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libgtk-3-dev libdbus-1-dev
+    ```
+  - Fedora:
+    ```bash
+    sudo dnf install gcc pkg-config wayland-devel libxkbcommon-devel libX11-devel mesa-libGL-devel gtk3-devel dbus-devel
+    ```
+  - Arch Linux:
+    ```bash
+    sudo pacman -S base-devel pkgconf wayland libxkbcommon libx11 mesa gtk3 dbus
+    ```
+
+### Build & Run
 
 ```bash
-cargo check --workspace
-cargo run --release -p stlauncher
+cargo build --release -p blaze
+cargo run --release -p blaze
 ```
 
-## Code style
+The release binary uses `lto = "thin"`, `codegen-units = 1`, and `strip = true`, and is written to `target/release/blaze` (or `blaze.exe` on Windows).
 
-Workspace formatting is configured in `rustfmt.toml`. Use four spaces for indentation and
-keep Rust lines within 100 columns where practical. See `CONTRIBUTING.md` for the project
-code-style guidelines.
-
-Before submitting changes, run:
+### Checks & Tests
 
 ```bash
 cargo fmt --all
-cargo check --workspace
+cargo check --workspace --all-targets
 cargo test --workspace
 ```
 
-## Server season manifest
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and `rustfmt.toml` for workspace code-style rules.
 
-The Home screen can show one pinned server-season instance. The season is loaded
-from a public HTTPS JSON manifest and installed through the same Minecraft and
-NeoForge/Fabric/Forge planning pipeline as a regular instance.
+---
 
-### Configure the manifest URL
+## Packaging
 
-Set the public, direct HTTPS URL of your `season.json` in
-`crates/app/src/season_config.rs`:
+Because `reqwest` uses `rustls` and `rusqlite` bundles SQLite, release binaries do **not** require external OpenSSL or SQLite DLLs/shared libraries. Release builds on Windows also enable `#![windows_subsystem = "windows"]` so no console window appears.
+
+### Windows (`.exe`)
+
+**Option A — Native build on Windows (recommended):**
+
+```powershell
+# With Rust + MSVC Build Tools installed
+cargo build --release -p blaze
+# Output: target\release\blaze.exe
+```
+
+**Option B — Cross-compile from Linux with `cargo-xwin`:**
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+cargo xwin build --release -p blaze --target x86_64-pc-windows-msvc
+# Output: target/x86_64-pc-windows-msvc/release/blaze.exe
+```
+
+**Option C — Cross-compile from Linux with MinGW (`x86_64-pc-windows-gnu`):**
+
+```bash
+sudo apt install mingw-w64
+rustup target add x86_64-pc-windows-gnu
+cargo build --release -p blaze --target x86_64-pc-windows-gnu
+# Output: target/x86_64-pc-windows-gnu/release/blaze.exe
+```
+
+### Linux (`.AppImage`)
+
+1. Build the release binary:
+   ```bash
+   cargo build --release -p blaze
+   ```
+
+2. Prepare the `AppDir` structure:
+   ```bash
+   mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+   cp target/release/blaze AppDir/usr/bin/blaze
+   chmod +x AppDir/usr/bin/blaze
+   # Place a 256x256 PNG icon at:
+   # AppDir/usr/share/icons/hicolor/256x256/apps/blaze.png
+   cp assets/blaze.png AppDir/blaze.png
+   cp assets/blaze.png AppDir/usr/share/icons/hicolor/256x256/apps/blaze.png
+   ```
+
+3. Create `AppDir/blaze.desktop` and `AppDir/AppRun`:
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Blaze
+   Comment=Blazing-fast Minecraft launcher written in Rust
+   Exec=blaze
+   Icon=blaze
+   Categories=Game;
+   Terminal=false
+   ```
+
+   ```bash
+   cat <<'EOF' > AppDir/AppRun
+   #!/bin/sh
+   HERE="$(dirname "$(readlink -f "$0")")"
+   exec "$HERE/usr/bin/blaze" "$@"
+   EOF
+   chmod +x AppDir/AppRun
+   cp AppDir/blaze.desktop AppDir/usr/share/applications/blaze.desktop
+   ```
+
+4. Package with [`appimagetool`](https://github.com/AppImage/appimagetool):
+   ```bash
+   ARCH=x86_64 appimagetool AppDir Blaze-0.1.0-x86_64.AppImage
+   ```
+
+---
+
+## Server Seasons & Catalog API
+
+### Server Season Manifest
+
+The Home screen can display a pinned server-season instance loaded from a public HTTPS JSON manifest. Configure the manifest URL in `crates/app/src/season_config.rs`:
 
 ```rust
 pub const SEASON_MANIFEST_URL: &str = "https://your-cloud.example/season.json";
 ```
 
-This is the URL of the JSON manifest, **not** the mods ZIP. Put archive URLs
-inside `season.content[].url` in the JSON. Leave the constant empty to disable
-the server-season card. The launcher fetches
-the manifest on startup and keeps the last valid copy under `meta/season-manifest.json`
-for offline startup.
+Leave the constant empty to disable the pinned season card. The last valid manifest is cached under `meta/season-manifest.json` for offline startup.
 
-An example for Minecraft 1.21.1 and NeoForge 21.1.268 is included as
-`season-neoforge-1.21.1.json`. It is prefilled with the mods archive URL
-provided for the server:
+Key manifest fields:
+- `season.id` / `season.revision` — Keep `id` stable and increment `revision` to trigger updates for existing players.
+- `season.content[]` — Direct-download HTTPS ZIP archives (`url`, `destination`, optional `strip_prefix`, optional `sha256`). Archives are bounded to 2 GiB compressed / 8 GiB expanded and validated against path traversal and symlinks.
+- `season.server_address` — Optional `host:port` passed via `--quickPlayMultiplayer` when launching the season instance.
+- `java.major` — Checked against Minecraft's declared Java requirement.
 
-```text
-https://drive.stserver.ru/d/0714df74041d46f892faa3d24efa7a6aacc87b37095341cc8c78b2d6582515f5
-```
+### Content Catalog Gateway
 
-The launcher needs this URL to return the ZIP file itself (or redirect to it),
-not an HTML share page. Verify it from a client machine with `curl -fL` and
-`unzip -t` before publishing the manifest.
+Modrinth is queried directly. CurseForge requests are routed through `https://api.stserver.ru/v1` so no API key is bundled in the launcher binary. See [`docs/CATALOG_API.md`](docs/CATALOG_API.md) for the gateway contract, routes, and proxy requirements.
 
-### Content archives
+---
 
-Each entry in `season.content` is a ZIP archive. Its files are extracted below
-the instance directory at `destination`. For example, the mods archive should
-normally contain JAR files at its root:
+## License
 
-```text
-mods.zip
-├── example-mod-a.jar
-└── example-mod-b.jar
-```
-
-If the archive has a top-level `mods/` folder, set `strip_prefix` to `mods`.
-Use a separate content entry for `config`, `defaultconfigs`, `kubejs`,
-`resourcepacks`, `shaderpacks`, or other required directories.
-
-`sha256` is optional in the schema (the example uses `null` until the archive
-has been downloaded and hashed), but recommended for every archive. Generate
-the value for the exact downloaded file with:
-
-```bash
-curl -fL "https://drive.stserver.ru/d/0714df74041d46f892faa3d24efa7a6aacc87b37095341cc8c78b2d6582515f5" -o mods.zip
-file mods.zip
-unzip -t mods.zip
-sha256sum mods.zip
-```
-
-If `file` reports HTML or `unzip -t` fails, replace the `url` in the JSON with
-the direct-download URL from your cloud service. Paste the resulting 64-digit
-SHA-256 value into `season.content[0].sha256`.
-
-Paste the 64-character hash into the JSON. A `null` value skips checksum
-verification. Content archives are limited to 2 GB each and 8 GB expanded per
-archive. ZIP paths are checked before extraction; path traversal and symbolic
-links are rejected.
-
-### Updating a season
-
-Keep `season.id` stable for the same season and increase `season.revision` when
-changing its files or game setup. The launcher then offers an update. Use a new
-`season.id` for a new season; the previous season remains an ordinary instance.
-
-The launcher tracks files installed by previous season revisions. On update it
-replaces those managed files and removes managed files that are no longer in the
-manifest, while leaving unrelated files such as `saves/` untouched. Files from
-server-managed archives are authoritative: local edits to those same managed
-files will be overwritten by an update.
-
-The manifest and every content URL must be publicly downloadable over HTTPS,
-without a login page or browser-only cookies. The `java.major` field is checked
-against the Java major version declared by Minecraft's version metadata; the
-launcher continues to select and install the runtime through its existing
-runtime manager.
-
-## Server seasons
-
-The optional season manifest may define `season.server_address`, for example:
-
-```json
-"server_address": "play.example.com:25565"
-```
-
-When a season instance is launched, STLauncher passes Minecraft's
-`--quickPlayMultiplayer` argument so the client attempts to join that server
-immediately. Ordinary instances do not receive this argument. Replace the
-example address with your server IP or hostname and port; do not include
-`https://` or a Minecraft server-list URL.
-
-During season installation, the launcher shows separate progress for the
-Minecraft/loader files, season content archives, and final setup. The panel
-also shows a short installation log and provides a cancel action.
-
-## Content browser
-
-The Content screen searches the live Modrinth and CurseForge catalogs. It
-supports provider/type selection, Minecraft version and loader filters, and
-project cards with artwork, author, description, and download counts. Opening a
-project displays a dedicated detail page with the official provider page, full
-description, screenshot gallery, and a separate versions tab. Users can choose
-a specific release or ask STLauncher to select the newest release compatible
-with an instance's Minecraft version and mod loader.
-
-Search, detail, version, and image requests run outside the UI frame. Results
-from older searches are ignored, loading and retry states are shown, and
-installed JARs use the shared atomic downloader with SHA-1/size verification
-when the provider supplies those values. Resource packs, data packs, and shaders
-can be browsed; installation from the catalog is currently limited to mods.
-
-CurseForge requests are routed through `https://api.stserver.ru/v1`. The
-launcher contains no CurseForge API key. The gateway must expose the routes
-listed in [`docs/CATALOG_API.md`](docs/CATALOG_API.md), including full project
-descriptions and the streaming file-download proxy.
-
-## UI update: custom title bar and catalog alignment
-
-The native window decorations are disabled in favor of an egui title bar with
-minimize, maximize/restore, and close controls. The title bar supports dragging
-and double-click maximize/restore; thin edge and corner handles preserve window
-resizing. The account control stays immediately to the left of the window
-controls.
-
-Content catalogue cards now reserve a fixed right-hand action column so the
-Install menu stays aligned to the right edge. Instance overflow menus have a
-wider 48x40 click target while keeping their three-dot artwork centered.
-
-## Instance creation and import
-
-The instance creator opens as a modal with three workflows:
-
-- **Custom Setup** configures the Minecraft version, supported loader, Java executable,
-  JVM arguments, memory allocation, and game-window settings. The memory maximum is
-  calculated from physical RAM with 2 GiB reserved for the operating system; the
-  memory field also accepts a manually entered value.
-- **Upload a modpack** imports a Modrinth `.mrpack` archive, verifies its manifest and
-  downloaded file hashes, and applies client overrides.
-- **Import instance** scans the common Prism Launcher and Modrinth App locations.
-  Modrinth App's `app.db` is opened read-only. The importer copies game content and
-  selected settings, not another launcher's binaries or metadata.
-
-Quilt instances and Quilt-based `.mrpack` packs are currently not importable because
-Quilt is not yet part of the core `Loader` model. The Quilt option is displayed as
-unavailable rather than silently importing it as Vanilla.
-
-The Modrinth App database reader uses `rusqlite` with the bundled SQLite library.
-Use Rust 1.89 or newer. If the workspace lockfile predates this dependency, run
-`cargo check --workspace` without `--locked` once so Cargo can update `Cargo.lock`.
-
-The create dialog uses a translucent, input-blocking backdrop. A true Gaussian blur
-behind the dialog is not available through the current egui rendering path.
+Licensed under the [MIT License](https://opensource.org/licenses/MIT).

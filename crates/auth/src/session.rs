@@ -169,8 +169,13 @@ impl Auth {
             .form(&form)
             .send()
             .await?;
-        if response.status().is_client_error() {
-            self.sign_out().await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+        ) {
+            let _ = self.sign_out().await;
             bail!("Your sign-in has expired. Please sign in again.");
         }
         let response = response

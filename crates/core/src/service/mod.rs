@@ -6,8 +6,11 @@ mod jobs;
 mod messages;
 
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 
 use anyhow::Result;
+use futures_util::StreamExt;
 use stl_auth::Auth;
 use stl_fetch::{FileIndex, HttpClient, Progress};
 use stl_meta::MetaCache;
@@ -38,13 +41,41 @@ struct Shared {
     instance_logs: Mutex<std::collections::HashMap<String, Arc<Mutex<LogBuffer>>>>,
     progress: Mutex<Arc<Progress>>,
     season_content_progress: Mutex<Arc<Progress>>,
+    download_tasks: Mutex<HashMap<u64, DownloadTaskInfo>>,
+    next_download_task_id: AtomicU64,
     /// The running download or repair, with the instance it works on.
     job: Mutex<Option<(String, CancellationToken)>>,
     game: Mutex<Option<(String, CancellationToken)>>,
     sign_in: Mutex<Option<CancellationToken>>,
+    files_refresh: Mutex<Option<CancellationToken>>,
+}
+
+#[derive(Clone)]
+pub struct DownloadTaskInfo {
+    pub id: u64,
+    pub title: String,
+    pub progress: Arc<Progress>,
 }
 
 impl Shared {
+    pub(super) fn begin_download_task(&self, title: String, progress: Arc<Progress>) -> u64 {
+        let id = self.next_download_task_id.fetch_add(1, Ordering::Relaxed).max(1);
+        self.logger.log(&format!("download task started: {title}"));
+        self.download_tasks.lock().unwrap().insert(
+            id,
+            DownloadTaskInfo { id, title, progress },
+        );
+        (self.notify)();
+        id
+    }
+
+    pub(super) fn finish_download_task(&self, id: u64) {
+        if let Some(task) = self.download_tasks.lock().unwrap().remove(&id) {
+            self.logger.log(&format!("download task ended: {}", task.title));
+        }
+        (self.notify)();
+    }
+
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
         (self.notify)();
@@ -101,9 +132,12 @@ impl Core {
             instance_logs: Mutex::default(),
             progress: Mutex::default(),
             season_content_progress: Mutex::default(),
+            download_tasks: Mutex::default(),
+            next_download_task_id: AtomicU64::new(1),
             job: Mutex::default(),
             game: Mutex::default(),
             sign_in: Mutex::default(),
+            files_refresh: Mutex::default(),
             layout,
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -156,6 +190,13 @@ impl Core {
         self.shared.season_content_progress.lock().unwrap().clone()
     }
 
+    /// Active background downloads and their live counters, for the global progress panel.
+    pub fn download_tasks(&self) -> Vec<DownloadTaskInfo> {
+        let mut tasks = self.shared.download_tasks.lock().unwrap().values().cloned().collect::<Vec<_>>();
+        tasks.sort_by_key(|task| task.id);
+        tasks
+    }
+
     pub fn instance_folder(&self, id: &str) -> std::path::PathBuf {
         self.shared.layout.instance(id)
     }
@@ -167,10 +208,33 @@ impl Core {
     pub fn java_directory(&self) -> std::path::PathBuf {
         self.shared.layout.java()
     }
+
+    /// Lists Blaze-managed Java runtimes already downloaded into `<data_dir>/java/`.
+    pub fn installed_java_runtimes(&self) -> Vec<(String, std::path::PathBuf)> {
+        let java_dir = self.shared.layout.java();
+        let Ok(entries) = std::fs::read_dir(&java_dir) else {
+            return Vec::new();
+        };
+        let platform = self.shared.planner.platform;
+        let mut runtimes = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let component = entry.file_name().to_string_lossy().into_owned();
+            let exe = stl_java::java_executable(&java_dir, &component, platform);
+            if exe.is_file() {
+                runtimes.push((component, exe));
+            }
+        }
+        runtimes.sort_by(|a, b| a.0.cmp(&b.0));
+        runtimes
+    }
 }
 
 /// Loads local state off the interface thread, then handles commands.
 async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>) {
+    shared.emit(Event::StartupProgress("local_data".into()));
     shared.index.load();
     if let Ok(mut saved) = stl_fetch::read_json::<Settings>(&shared.layout.settings())
         && saved.schema == SETTINGS_SCHEMA
@@ -189,7 +253,19 @@ async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Comman
     let settings = shared.settings.lock().unwrap().clone();
     shared.emit(Event::Settings(settings));
     shared.send_instances();
-    tokio::spawn(accounts::restore(shared.clone()));
+
+    // Restore the saved Microsoft session before showing Home. If the auth
+    // service is slow or unreachable, keep the restore task detached and let
+    // the launcher continue after a short startup grace period.
+    shared.emit(Event::StartupProgress("account".into()));
+    let mut account_restore = tokio::spawn(accounts::restore(shared.clone()));
+    match tokio::time::timeout(std::time::Duration::from_secs(8), &mut account_restore).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => shared.logger.log(&format!("account restore task failed during startup: {error}")),
+        Err(_) => shared.logger.log("account restore is still running; continuing startup"),
+    }
+    shared.emit(Event::StartupProgress("finishing".into()));
+    shared.emit(Event::StartupReady);
 
     while let Some(command) = commands.recv().await {
         handle(&shared, command).await;
@@ -200,11 +276,177 @@ async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Comman
     }
 }
 
-fn refresh_instance_files(shared: &Shared, instance: String) {
-    match crate::instance::files(&shared.layout, &instance) {
-        Ok(files) => shared.emit(Event::InstanceFiles { instance, files }),
-        Err(error) => shared.fail(error),
+fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
+    let cancel = CancellationToken::new();
+    if let Some(previous) = shared.files_refresh.lock().unwrap().replace(cancel.clone()) {
+        previous.cancel();
     }
+
+    let worker = shared.clone();
+    tokio::spawn(async move {
+        let layout = worker.layout.clone();
+        let scan_instance = instance.clone();
+        let files = match tokio::task::spawn_blocking(move || {
+            crate::instance::files(&layout, &scan_instance)
+        })
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                if !cancel.is_cancelled() {
+                    worker.fail(error);
+                }
+                return;
+            }
+            Err(error) => {
+                if !cancel.is_cancelled() {
+                    worker.fail(anyhow::anyhow!("instance file scan failed: {error}"));
+                }
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        // Show the local JAR metadata immediately. Provider lookups happen in the
+        // background and update individual rows as soon as a match is resolved.
+        worker.emit(Event::InstanceFiles {
+            instance: instance.clone(),
+            files: files.clone(),
+        });
+
+        let pending = files
+            .into_iter()
+            .filter(|file| {
+                let active_name = file.filename.strip_suffix(".disabled").unwrap_or(&file.filename);
+                match file.category.as_str() {
+                    "mods" => active_name.to_ascii_lowercase().ends_with(".jar"),
+                    "shaderpacks" => active_name.to_ascii_lowercase().ends_with(".zip"),
+                    _ => false,
+                }
+            })
+            .collect::<Vec<_>>();
+        if pending.is_empty() || cancel.is_cancelled() {
+            return;
+        }
+
+        let instance_root = worker.layout.instance(&instance);
+        // Metadata is surfaced as soon as providers respond. Icon downloads
+        // run separately with their own small concurrency limit so a slow CDN
+        // cannot hold up author/version labels for the rest of the mods.
+        let icon_slots = Arc::new(tokio::sync::Semaphore::new(4));
+        futures_util::stream::iter(pending)
+            .for_each_concurrent(6, |file| {
+                let worker = worker.clone();
+                let instance = instance.clone();
+                let icon_slots = icon_slots.clone();
+                let cancel = cancel.clone();
+                let jar_path = instance_root.join(&file.category).join(&file.filename);
+                async move {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let hash_path = jar_path.clone();
+                    let sha1 = match tokio::task::spawn_blocking(move || stl_fetch::sha1_file(&hash_path)).await {
+                        Ok(Ok(sha1)) => sha1,
+                        Ok(Err(error)) => {
+                            worker.logger.log(&format!("could not hash mod {}: {error}", file.filename));
+                            return;
+                        }
+                        Err(error) => {
+                            worker.logger.log(&format!("mod hash worker failed for {}: {error}", file.filename));
+                            return;
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    worker.emit(Event::InstanceFileHashUpdated {
+                        instance: instance.clone(),
+                        category: file.category.clone(),
+                        filename: file.filename.clone(),
+                        sha1: sha1.clone(),
+                    });
+                    let mut lookup_file = file.clone();
+                    lookup_file.mod_sha1 = Some(sha1.clone());
+                    match crate::mod_lookup::resolve_installed_project(
+                        &worker.client,
+                        &worker.layout,
+                        &lookup_file,
+                        &jar_path,
+                    ).await {
+                        Ok(Some(metadata)) => {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let icon_url = metadata.icon_url.clone();
+                            let needs_icon = metadata.icon_path.is_none() && icon_url.is_some();
+                            worker.emit(Event::InstanceFileMetadataUpdated {
+                                instance: instance.clone(),
+                                category: file.category.clone(),
+                                filename: file.filename.clone(),
+                                sha1: sha1.clone(),
+                                name: metadata.name,
+                                version: metadata.version,
+                                author: metadata.author,
+                                icon_path: metadata.icon_path,
+                                project_url: metadata.project_url,
+                                provider: Some(metadata.provider),
+                                project_id: metadata.project_id,
+                            });
+
+                            if needs_icon && let Some(icon_url) = icon_url {
+                                let icon_worker = worker.clone();
+                                let icon_instance = instance.clone();
+                                let icon_filename = file.filename.clone();
+                                let icon_sha1 = sha1.clone();
+                                let icon_category = file.category.clone();
+                                let icon_slots = icon_slots.clone();
+                                let icon_cancel = cancel.clone();
+                                tokio::spawn(async move {
+                                    let Ok(_permit) = icon_slots.acquire_owned().await else {
+                                        return;
+                                    };
+                                    if icon_cancel.is_cancelled() {
+                                        return;
+                                    }
+                                    match crate::mod_lookup::download_installed_project_icon(
+                                        &icon_worker.client,
+                                        &icon_worker.layout,
+                                        &icon_category,
+                                        &icon_sha1,
+                                        &icon_url,
+                                    ).await {
+                                        Ok(Some(icon_path)) => {
+                                            if !icon_cancel.is_cancelled() {
+                                                icon_worker.emit(Event::InstanceFileIconUpdated {
+                                                    instance: icon_instance,
+                                                    category: icon_category.clone(),
+                                                    filename: icon_filename,
+                                                    sha1: icon_sha1,
+                                                    icon_path,
+                                                });
+                                            }
+                                        }
+                                        Ok(None) => {},
+                                        Err(error) => icon_worker.logger.log(&format!(
+                                            "mod icon download failed for {}: {error:#}", icon_filename
+                                        )),
+                                    }
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => worker.logger.log(&format!(
+                            "mod metadata lookup failed for {}: {error:#}", file.filename
+                        )),
+                    }
+                }
+            })
+            .await;
+    });
 }
 
 async fn handle(shared: &Arc<Shared>, command: Command) {
@@ -270,15 +512,22 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     instance: instance.clone(),
                     project_title: project_title.clone(),
                 });
+                let progress = Arc::new(Progress::default());
+                let task_id = shared.begin_download_task(
+                    format!("Installing mod: {} · {}", project_title, instance),
+                    progress.clone(),
+                );
                 let result = crate::catalog::install_latest_for_instance(
                     &shared.layout,
                     shared.index.clone(),
                     shared.client.clone(),
                     instance.clone(),
                     request,
+                    progress,
                 )
                 .await
                 .map_err(|error| format!("{error:#}"));
+                shared.finish_download_task(task_id);
                 if result.is_ok() {
                     refresh_instance_files(&shared, instance.clone());
                 }
@@ -299,15 +548,23 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     instance: instance.clone(),
                     project_title: project_title.clone(),
                 });
+                let progress = Arc::new(Progress::default());
+                let install_label = if request.kind == "shaders" { "shaderpack" } else { "mod" };
+                let task_id = shared.begin_download_task(
+                    format!("Installing {install_label}: {} · {}", project_title, instance),
+                    progress.clone(),
+                );
                 let result = crate::catalog::install_for_instance(
                     &shared.layout,
                     shared.index.clone(),
                     shared.client.clone(),
                     instance.clone(),
                     request,
+                    progress,
                 )
                 .await
                 .map_err(|error| format!("{error:#}"));
+                shared.finish_download_task(task_id);
                 if result.is_ok() {
                     refresh_instance_files(&shared, instance.clone());
                 }
@@ -326,26 +583,31 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::SaveSettings(mut settings) => {
             settings.schema = SETTINGS_SCHEMA;
             settings.concurrency = settings.concurrency.clamp(4, 64);
-            let requested = if settings.instances_directory.trim().is_empty() {
-                shared.layout.root.join("instances")
-            } else {
-                std::path::PathBuf::from(settings.instances_directory.trim())
-            };
-            match shared.layout.change_instances_directory(&requested) {
-                Ok(path) => settings.instances_directory = path.display().to_string(),
-                Err(error) => {
-                    shared.fail(error);
-                    return;
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let layout = shared.layout.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let requested = if settings.instances_directory.trim().is_empty() {
+                        layout.root.join("instances")
+                    } else {
+                        std::path::PathBuf::from(settings.instances_directory.trim())
+                    };
+                    let path = layout.change_instances_directory(&requested)?;
+                    settings.instances_directory = path.display().to_string();
+                    stl_fetch::write_json(&layout.settings(), &settings)?;
+                    Ok::<_, anyhow::Error>(settings)
+                })
+                .await;
+                match result {
+                    Ok(Ok(saved)) => {
+                        *shared.settings.lock().unwrap() = saved.clone();
+                        shared.emit(Event::Settings(saved));
+                        shared.send_instances();
+                    }
+                    Ok(Err(error)) => shared.fail(error),
+                    Err(error) => shared.fail(anyhow::anyhow!("settings save failed: {error}")),
                 }
-            }
-            match stl_fetch::write_json(&shared.layout.settings(), &settings) {
-                Ok(()) => {
-                    *shared.settings.lock().unwrap() = settings.clone();
-                    shared.emit(Event::Settings(settings));
-                    shared.send_instances();
-                }
-                Err(e) => shared.fail(e),
-            }
+            });
         }
         Command::LoadSeasonManifest(url) => jobs::load_season_manifest(shared.clone(), url),
         Command::InstallSeason(manifest) => jobs::install_season(shared.clone(), manifest),
@@ -364,27 +626,18 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         },
         Command::DeleteInstance(id) => jobs::delete(shared, &id),
         Command::RefreshInstanceFiles(id) => {
-            match crate::instance::files(&shared.layout, &id) {
-                Ok(files) => shared.emit(Event::InstanceFiles { instance: id, files }),
-                Err(e) => shared.fail(e),
-            }
+            refresh_instance_files(shared, id);
         }
         Command::ToggleInstanceFile { instance, file } => {
             match crate::instance::toggle_file(&shared.layout, &instance, &file) {
-                Ok(()) => match crate::instance::files(&shared.layout, &instance) {
-                    Ok(files) => shared.emit(Event::InstanceFiles { instance, files }),
-                    Err(e) => shared.fail(e),
-                },
-                Err(e) => shared.fail(e),
+                Ok(()) => refresh_instance_files(shared, instance),
+                Err(error) => shared.fail(error),
             }
         }
         Command::DeleteInstanceFile { instance, file } => {
             match crate::instance::delete_file(&shared.layout, &instance, &file) {
-                Ok(()) => match crate::instance::files(&shared.layout, &instance) {
-                    Ok(files) => shared.emit(Event::InstanceFiles { instance, files }),
-                    Err(e) => shared.fail(e),
-                },
-                Err(e) => shared.fail(e),
+                Ok(()) => refresh_instance_files(shared, instance),
+                Err(error) => shared.fail(error),
             }
         }
         Command::SetInstanceFilesEnabled {
@@ -422,6 +675,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             jobs::start(shared.clone(), instance, JobKind::PlayDemo, Some(nickname));
         }
         Command::Repair(id) => jobs::start(shared.clone(), id, JobKind::Repair, None),
+        Command::InstallDefaultJava => jobs::install_default_java(shared.clone()),
         Command::CancelJob => {
             if let Some((_, token)) = shared.job.lock().unwrap().as_ref() {
                 token.cancel();

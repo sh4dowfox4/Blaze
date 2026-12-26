@@ -9,6 +9,7 @@ mod instance;
 mod layout;
 mod logger;
 mod natives;
+mod mod_lookup;
 mod plan;
 mod planner;
 mod player;
@@ -26,7 +27,7 @@ pub use season::{
     SeasonContent, SeasonContentFormat, SeasonDefinition, SeasonInstance, SeasonJava,
     SeasonLoader, SeasonLoaderKind, SeasonManifest, SeasonMemory, SeasonMinecraft,
 };
-pub use service::{Command, Core, Event, JobKind, LogBuffer};
+pub use service::{Command, Core, DownloadTaskInfo, Event, JobKind, LogBuffer};
 pub use stl_auth::{AuthEndpoints, TokenStore};
 pub use stl_fetch::Progress;
 pub use stl_meta::{Endpoints, VersionEntry, VersionKind};

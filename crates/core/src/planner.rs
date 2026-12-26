@@ -1,6 +1,7 @@
 //! Turns an instance into a [`LaunchPlan`].
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use stl_fetch::{Item, is_plain_name, is_sha1, read_json, safe_join, sha1_bytes, write_json};
@@ -23,6 +24,34 @@ pub(crate) struct Planner {
 }
 
 const MANIFEST: &str = "version_manifest.json";
+
+fn plan_cache_key(
+    instance: &Instance,
+    effective_java: Option<&Path>,
+    entry_sha1: &str,
+    platform: Platform,
+    root: &Path,
+) -> Result<String> {
+    Ok(sha1_bytes(&serde_json::to_vec(&(
+        &instance.id,
+        &instance.version,
+        &instance.loader,
+        instance.memory_mb,
+        effective_java,
+        &instance.jvm_args,
+        instance.window_width,
+        instance.window_height,
+        instance.fullscreen,
+        entry_sha1,
+        platform.os,
+        platform.arch,
+        root,
+        env!("CARGO_PKG_VERSION"),
+        // Invalidate plans made before component libraries were kept in
+        // the Maven tree and deduplicated against base libraries.
+        "component-libraries-maven-layout-v2-java-major-v4-default-java",
+    ))?))
+}
 
 impl Planner {
     /// The version list and whether it came from the offline cache.
@@ -150,22 +179,27 @@ impl Planner {
             .with_context(|| format!("unknown version {id}"))
     }
 
-    pub async fn plan(&self, instance: &Instance, refresh: bool) -> Result<LaunchPlan> {
+    pub async fn plan(
+        &self,
+        instance: &Instance,
+        default_java: Option<&Path>,
+        refresh: bool,
+    ) -> Result<LaunchPlan> {
         let entry = self.entry(&instance.version, refresh).await?;
         if !entry.supported() || !is_plain_name(&entry.id) {
             bail!("version {} is not supported", entry.id);
         }
-        let key = sha1_bytes(&serde_json::to_vec(&(
+        let effective_java = instance
+            .java_path
+            .as_deref()
+            .or_else(|| default_java.filter(|p| p.is_file()));
+        let key = plan_cache_key(
             instance,
+            effective_java,
             &entry.sha1,
-            self.platform.os,
+            self.platform,
             self.layout.root(),
-            env!("CARGO_PKG_VERSION"),
-            // Invalidate plans made before component libraries were kept in
-            // the Maven tree. Old plans contain hash-store paths and can
-            // recreate the BootstrapLauncher duplicate-module crash.
-            "component-libraries-maven-layout-v2-java-major-v1",
-        ))?);
+        )?;
         let cache_path = self.layout.plan(&instance.id);
         if !refresh
             && let Ok(plan) = read_json::<LaunchPlan>(&cache_path)
@@ -177,7 +211,7 @@ impl Planner {
         {
             return Ok(plan);
         }
-        let plan = self.build(instance, &entry, key, refresh).await?;
+        let plan = self.build(instance, effective_java, &entry, key, refresh).await?;
         write_json(&cache_path, &plan)?;
         Ok(plan)
     }
@@ -358,6 +392,7 @@ impl Planner {
     async fn build(
         &self,
         instance: &Instance,
+        effective_java: Option<&Path>,
         entry: &VersionEntry,
         key: String,
         refresh: bool,
@@ -372,8 +407,24 @@ impl Planner {
             }
             _ => None,
         };
+        let component_keys: HashSet<String> = if let Some(profile) = &component {
+            let mut keys = HashSet::new();
+            for library in &profile.libraries {
+                if allowed(&library.rules, self.platform) {
+                    keys.insert(Coordinate::parse(&library.name)?.key());
+                }
+            }
+            keys
+        } else {
+            HashSet::new()
+        };
         let (mut files, mut classpath, mut natives) = (Vec::new(), Vec::new(), Vec::new());
         for library in &info.libraries {
+            if !component_keys.is_empty()
+                && component_keys.contains(&Coordinate::parse(&library.name)?.key())
+            {
+                continue;
+            }
             self.add_library(library, &mut files, &mut classpath, &mut natives)?;
         }
         if let Some(profile) = &component {
@@ -503,8 +554,8 @@ impl Planner {
         jvm_args.extend(crate::args::split(&instance.jvm_args)?);
 
         let (mut dirs, mut links) = (Vec::new(), Vec::new());
-        let java = match &instance.java_path {
-            Some(path) => path.clone(),
+        let java = match effective_java {
+            Some(path) => path.to_path_buf(),
             None => {
                 let component = &info.java_version.component;
                 let java_dir = self.layout.java();
@@ -565,5 +616,71 @@ fn replace_game_argument(args: &mut Vec<String>, flag: &str, value: Option<Strin
         if !value.is_empty() {
             args.push(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_cache_key;
+    use crate::instance::{Instance, Loader};
+    use std::path::Path;
+    use stl_meta::Platform;
+
+    #[test]
+    fn plan_cache_key_ignores_non_launch_metadata() {
+        let mut a = Instance::default();
+        a.id = "i-test".into();
+        a.name = "First Name".into();
+        a.version = "1.21.1".into();
+        a.playtime_seconds = 0;
+
+        let mut b = a.clone();
+        b.name = "Renamed".into();
+        b.playtime_seconds = 3600;
+        b.icon_path = Some("/tmp/icon.png".into());
+
+        let ka = plan_cache_key(&a, None, "abc", Platform::LINUX, Path::new("/data")).unwrap();
+        let kb = plan_cache_key(&b, None, "abc", Platform::LINUX, Path::new("/data")).unwrap();
+        assert_eq!(ka, kb);
+    }
+
+    #[test]
+    fn plan_cache_key_changes_when_launch_settings_change() {
+        let mut base = Instance::default();
+        base.id = "i-test".into();
+        base.version = "1.21.1".into();
+        let k0 = plan_cache_key(&base, None, "abc", Platform::LINUX, Path::new("/data")).unwrap();
+
+        let mut mem = base.clone();
+        mem.memory_mb = 8192;
+        assert_ne!(k0, plan_cache_key(&mem, None, "abc", Platform::LINUX, Path::new("/data")).unwrap());
+
+        let mut ver = base.clone();
+        ver.version = "1.20.4".into();
+        assert_ne!(k0, plan_cache_key(&ver, None, "abc", Platform::LINUX, Path::new("/data")).unwrap());
+
+        let mut loader = base.clone();
+        loader.loader = Loader::Fabric { version: "0.16.0".into() };
+        assert_ne!(k0, plan_cache_key(&loader, None, "abc", Platform::LINUX, Path::new("/data")).unwrap());
+
+        let mut jvm = base.clone();
+        jvm.jvm_args = "-XX:+UseG1GC".into();
+        assert_ne!(k0, plan_cache_key(&jvm, None, "abc", Platform::LINUX, Path::new("/data")).unwrap());
+
+        assert_ne!(
+            k0,
+            plan_cache_key(&base, None, "abc", Platform::LINUX_ARM64, Path::new("/data")).unwrap()
+        );
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &base,
+                Some(Path::new("/usr/bin/java")),
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
     }
 }

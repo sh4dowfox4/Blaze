@@ -11,7 +11,7 @@ impl HttpClient {
     /// `allow_http` exists only for tests against a local mock server.
     pub fn new(allow_http: bool) -> Result<Self> {
         let client = reqwest::Client::builder()
-            .user_agent(concat!("stlauncher/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("blaze/", env!("CARGO_PKG_VERSION")))
             .https_only(!allow_http)
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))

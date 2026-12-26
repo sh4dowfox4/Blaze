@@ -53,6 +53,8 @@ impl Downloader {
         cancel: CancellationToken,
     ) -> Result<usize> {
         // Verification is disk and CPU bound, so it runs on the rayon pool.
+        // Avoid write-lock contention by collecting newly verified hashes and
+        // inserting them in one batch after the parallel scan completes.
         let checker = index.clone();
         let stop = cancel.clone();
         let missing: Vec<Item> = tokio::task::spawn_blocking(move || {
@@ -61,19 +63,35 @@ impl Downloader {
                 .into_iter()
                 .filter(|i| seen.insert(i.dest.clone()))
                 .collect();
-            unique
+            let outcomes: Vec<(Option<Item>, Option<(PathBuf, String)>)> = unique
                 .into_par_iter()
-                .filter(|i| {
+                .map(|i| {
                     if stop.is_cancelled() {
-                        return false;
+                        return (None, None);
                     }
-                    let ok = checker.verify(&i.dest, i.sha1.as_deref(), i.size, rehash);
+                    let (ok, newly_verified) =
+                        checker.verify_without_recording(&i.dest, i.sha1.as_deref(), i.size, rehash);
                     if ok {
-                        set_executable(i);
+                        set_executable(&i);
+                        let record = newly_verified.map(|hash| (i.dest, hash));
+                        (None, record)
+                    } else {
+                        (Some(i), None)
                     }
-                    !ok
                 })
-                .collect()
+                .collect();
+            let mut missing = Vec::new();
+            let mut newly_verified = Vec::new();
+            for (miss, rec) in outcomes {
+                if let Some(item) = miss {
+                    missing.push(item);
+                }
+                if let Some(entry) = rec {
+                    newly_verified.push(entry);
+                }
+            }
+            checker.record_batch(newly_verified);
+            missing
         })
         .await?;
         if cancel.is_cancelled() {
@@ -82,6 +100,10 @@ impl Downloader {
 
         let count = missing.len();
         progress.files_total.store(count as u64, Ordering::Relaxed);
+        if count == 0 {
+            progress.bytes_total.store(0, Ordering::Relaxed);
+            return Ok(0);
+        }
         let bytes = missing.iter().filter_map(|i| i.size).sum();
         progress.bytes_total.store(bytes, Ordering::Relaxed);
 

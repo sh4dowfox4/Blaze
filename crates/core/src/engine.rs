@@ -45,7 +45,7 @@ pub(crate) async fn install(
 }
 
 #[cfg(unix)]
-fn make_link(link: &stl_java::Link) -> Result<()> {
+pub(crate) fn make_link(link: &stl_java::Link) -> Result<()> {
     if std::fs::read_link(&link.path).is_ok_and(|t| t.as_os_str() == link.target.as_str()) {
         return Ok(());
     }
@@ -59,7 +59,7 @@ fn make_link(link: &stl_java::Link) -> Result<()> {
 
 /// Windows runtimes contain no links.
 #[cfg(not(unix))]
-fn make_link(_: &stl_java::Link) -> Result<()> {
+pub(crate) fn make_link(_: &stl_java::Link) -> Result<()> {
     Ok(())
 }
 
@@ -97,7 +97,7 @@ pub(crate) fn launch_spec(
             "classpath_separator",
             platform.classpath_separator().to_owned(),
         ),
-        ("launcher_name", "stlauncher".to_owned()),
+        ("launcher_name", "Blaze".to_owned()),
         ("launcher_version", env!("CARGO_PKG_VERSION").to_owned()),
     ]);
     let fill = |a: &String| crate::args::substitute(a, &values);

@@ -1,6 +1,7 @@
 //! Long-running work: version lists, install, repair and the game itself.
 
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -150,7 +151,7 @@ async fn install_season_files(
     shared.emit(Event::JobStage("Installing Minecraft and mod loader"));
     let plan = tokio::select! {
         _ = cancel.cancelled() => bail!("season installation cancelled"),
-        plan = shared.planner.plan(&instance, false) => plan?,
+        plan = shared.planner.plan(&instance, None, false) => plan?,
     };
     if let Some(required_java) = &season.java
         && plan.java_major != required_java.major
@@ -256,6 +257,60 @@ pub(super) fn load_loaders(shared: Arc<Shared>, game_version: String, loader: Lo
     });
 }
 
+pub(super) fn install_default_java(shared: Arc<Shared>) {
+    const COMPONENT: &str = "java-runtime-delta";
+    let progress = Arc::new(Progress::default());
+    let task_id = shared.begin_download_task("Installing Java 21".into(), progress.clone());
+    tokio::spawn(async move {
+        let result: Result<PathBuf> = async {
+            let java_dir = shared.layout.java();
+            let runtime = stl_java::runtime_files(
+                &shared.planner.cache,
+                &shared.planner.endpoints,
+                shared.planner.platform,
+                COMPONENT,
+                &java_dir,
+                false,
+            )
+            .await
+            .context("Failed to fetch Java 21 runtime metadata")?;
+
+            let downloader = Downloader {
+                client: shared.client.clone(),
+                concurrency: shared.settings.lock().unwrap().concurrency,
+            };
+            let cancel = CancellationToken::new();
+            downloader
+                .ensure(runtime.items, shared.index.clone(), false, progress, cancel)
+                .await?;
+            let _ = shared.index.save();
+            for dir in &runtime.dirs {
+                std::fs::create_dir_all(dir)?;
+            }
+            for link in &runtime.links {
+                crate::engine::make_link(link)?;
+            }
+            Ok(stl_java::java_executable(
+                &java_dir,
+                COMPONENT,
+                shared.planner.platform,
+            ))
+        }
+        .await;
+
+        shared.finish_download_task(task_id);
+        match result {
+            Ok(exe) => {
+                shared.emit(Event::Warning(format!(
+                    "Java 21 installed: {}",
+                    exe.display()
+                )));
+            }
+            Err(error) => shared.fail(error),
+        }
+    });
+}
+
 pub(super) fn delete(shared: &Shared, id: &str) {
     let busy = [&shared.job, &shared.game]
         .iter()
@@ -289,7 +344,12 @@ pub(super) fn start(shared: Arc<Shared>, id: String, kind: JobKind, nickname: Op
         }
         *job = Some((id.clone(), cancel.clone()));
     }
-    *shared.progress.lock().unwrap() = Arc::new(Progress::default());
+    let progress = Arc::new(Progress::default());
+    *shared.progress.lock().unwrap() = progress.clone();
+    let task_id = shared.begin_download_task(
+        format!("{} · {}", if kind == JobKind::Repair { "Repairing Minecraft" } else { "Preparing Minecraft" }, id),
+        progress,
+    );
     shared.emit(Event::JobStarted {
         instance: id.clone(),
         kind,
@@ -298,6 +358,7 @@ pub(super) fn start(shared: Arc<Shared>, id: String, kind: JobKind, nickname: Op
     tokio::spawn(async move {
         let result = run(&shared, &id, kind, nickname, cancel.clone()).await;
         *shared.job.lock().unwrap() = None;
+        shared.finish_download_task(task_id);
         let result = result.map_err(|e| {
             let message = if cancel.is_cancelled() {
                 "Cancelled.".into()
@@ -342,9 +403,14 @@ async fn run(
 
     shared.emit(Event::JobStage("Reading metadata"));
     let repair = kind == JobKind::Repair;
+    let default_java = {
+        let configured = shared.settings.lock().unwrap().default_java_path.clone();
+        let trimmed = configured.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    };
     let plan = tokio::select! {
         _ = cancel.cancelled() => bail!("cancelled"),
-        plan = shared.planner.plan(&instance, repair) => plan?,
+        plan = shared.planner.plan(&instance, default_java.as_deref(), repair) => plan?,
     };
 
     shared.emit(Event::JobStage(if repair {
@@ -394,12 +460,24 @@ async fn run(
         let log = instance_log.clone();
         let global_log = game.log.clone();
         let notify = game.notify.clone();
+        let last_notify_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let launch_time = Instant::now();
         let sink = move |line: &str| {
-            log.lock().unwrap().push(line.to_string().clone());
-            global_log.lock().unwrap().push(line.to_string());
-            notify();
+            log.lock().unwrap().push(line.to_owned());
+            global_log.lock().unwrap().push(line.to_owned());
+            let now_ms = launch_time.elapsed().as_millis() as u64;
+            let prev = last_notify_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 30
+                && last_notify_ms
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                notify();
+            }
         };
         let result = stl_java::run(spec, sink, stop).await;
+        // Always flush one final repaint so trailing log lines show immediately.
+        (game.notify)();
         *game.game.lock().unwrap() = None;
         match result {
             Ok(code) => {
@@ -424,12 +502,20 @@ pub(super) fn import_external_instances(
         shared.emit(Event::InstancesImported(Ok(Vec::new())));
         return;
     }
+    let progress = Arc::new(Progress::default());
+    progress.files_total.store(imports.len() as u64, Ordering::Relaxed);
+    let task_id = shared.begin_download_task(
+        format!("Importing {} instance(s)", imports.len()),
+        progress.clone(),
+    );
     tokio::spawn(async move {
         let layout = shared.layout.clone();
+        let task_progress = progress.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut ids = Vec::with_capacity(imports.len());
             for import in imports {
                 ids.push(crate::instance::import_external(&layout, import)?);
+                task_progress.files_done.fetch_add(1, Ordering::Relaxed);
             }
             Ok::<_, anyhow::Error>(ids)
         })
@@ -437,6 +523,7 @@ pub(super) fn import_external_instances(
         .map_err(|error| format!("Import task failed: {error}"))
         .and_then(|result| result.map_err(|error| format!("{error:#}")));
 
+        shared.finish_download_task(task_id);
         if result.is_ok() {
             shared.send_instances();
         }
@@ -472,17 +559,20 @@ struct MrpackEnvironment {
 }
 
 fn read_mrpack_manifest(archive_path: &Path) -> Result<MrpackManifest> {
+    const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
     let file = File::open(archive_path)
         .with_context(|| format!("Cannot open modpack: {}", archive_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("Invalid .mrpack ZIP archive")?;
     let mut entry = archive
         .by_name("modrinth.index.json")
         .context("This archive does not contain modrinth.index.json")?;
-    if entry.size() > 8 * 1024 * 1024 {
+    let mut bytes = Vec::with_capacity(entry.size().min(MAX_MANIFEST_BYTES) as usize);
+    (&mut entry)
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("Modpack manifest is unexpectedly large.");
     }
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut bytes)?;
     let manifest: MrpackManifest = serde_json::from_slice(&bytes)
         .context("Cannot parse modrinth.index.json")?;
     if manifest.format_version != 1 || manifest.game != "minecraft" {
@@ -495,7 +585,7 @@ fn read_mrpack_manifest(archive_path: &Path) -> Result<MrpackManifest> {
 }
 
 fn safe_mrpack_relative_path(raw: &str) -> Result<PathBuf> {
-    if raw.trim().is_empty() || raw.contains('\\') || raw.contains(':') {
+    if raw.trim().is_empty() || raw.contains(['\\', ':', '\0']) {
         bail!("Modpack contains an unsafe file path.");
     }
     let path = Path::new(raw);
@@ -508,6 +598,45 @@ fn safe_mrpack_relative_path(raw: &str) -> Result<PathBuf> {
         }
     }
     Ok(path.to_path_buf())
+}
+
+fn reject_reserved_mrpack_path(relative: &Path) -> Result<()> {
+    let first = relative
+        .components()
+        .find_map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .context("Modpack contains an empty file path.")?;
+    let first = first.to_ascii_lowercase();
+    if first.starts_with(".blaze-") || first == "instance.json" || first == "season-icon" {
+        bail!("Modpack cannot write reserved launcher file: {first}");
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_parent(root: &Path, relative: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            bail!("Modpack contains an unsafe file path.");
+        };
+        current.push(name);
+        let has_more = components.peek().is_some();
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("Modpack cannot write through a symbolic link.");
+            }
+            Ok(metadata) if has_more && !metadata.is_dir() => {
+                bail!("Modpack path parent is not a directory.");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn allowed_mrpack_url(raw: &str) -> Result<()> {
@@ -548,7 +677,7 @@ fn mrpack_instance(manifest: &MrpackManifest, mut instance: Instance) -> Result<
     } else if let Some(version) = manifest.dependencies.get("neoforge") {
         Loader::NeoForge { version: version.clone() }
     } else if manifest.dependencies.contains_key("quilt-loader") {
-        bail!("This modpack requires Quilt. Quilt instances are not supported by this STLauncher build yet.");
+        bail!("This modpack requires a mod loader that is not supported by this Blaze build yet.");
     } else {
         Loader::Vanilla
     };
@@ -562,6 +691,7 @@ fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Resu
             continue;
         }
         let relative = safe_mrpack_relative_path(&file.path)?;
+        reject_reserved_mrpack_path(&relative)?;
         let sha1 = file.hashes.get("sha1").context("Modpack file is missing its SHA-1 hash")?;
         if !is_sha1(sha1) {
             bail!("Modpack contains an invalid SHA-1 hash for {}", file.path);
@@ -585,11 +715,20 @@ fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Resu
 }
 
 fn extract_mrpack_overrides(archive_path: &Path, instance_dir: &Path) -> Result<usize> {
+    const MAX_OVERRIDE_BYTES: u64 = 1024 * 1024 * 1024;
+    extract_mrpack_overrides_with_limit(archive_path, instance_dir, MAX_OVERRIDE_BYTES)
+}
+
+fn extract_mrpack_overrides_with_limit(
+    archive_path: &Path,
+    instance_dir: &Path,
+    max_override_bytes: u64,
+) -> Result<usize> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file).context("Invalid modpack ZIP archive")?;
     let mut extracted = 0usize;
     let mut total_bytes = 0u64;
-    const MAX_OVERRIDE_BYTES: u64 = 1024 * 1024 * 1024;
+    let mut buffer = [0_u8; 64 * 1024];
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let entry_name = entry.name().to_owned();
@@ -597,14 +736,19 @@ fn extract_mrpack_overrides(archive_path: &Path, instance_dir: &Path) -> Result<
             .strip_prefix("overrides/")
             .or_else(|| entry_name.strip_prefix("client-overrides/"));
         let Some(relative_name) = relative_name else { continue };
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            bail!("Symbolic links are not allowed in modpack overrides.");
+        }
         if entry.is_dir() || entry_name.ends_with('/') {
             continue;
         }
         let relative = safe_mrpack_relative_path(relative_name)?;
-        if entry.size() > MAX_OVERRIDE_BYTES.saturating_sub(total_bytes) {
-            bail!("Modpack override files exceed the 1 GiB safety limit.");
-        }
-        let destination = instance_dir.join(relative);
+        reject_reserved_mrpack_path(&relative)?;
+        ensure_no_symlink_parent(instance_dir, &relative)?;
+        let destination = instance_dir.join(&relative);
         if !destination.starts_with(instance_dir) {
             bail!("Modpack override path escaped the instance directory.");
         }
@@ -612,7 +756,19 @@ fn extract_mrpack_overrides(archive_path: &Path, instance_dir: &Path) -> Result<
             std::fs::create_dir_all(parent)?;
         }
         let mut output = File::create(&destination)?;
-        total_bytes = total_bytes.saturating_add(std::io::copy(&mut entry, &mut output)?);
+        loop {
+            let count = entry.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(count as u64);
+            if total_bytes > max_override_bytes {
+                drop(output);
+                let _ = std::fs::remove_file(&destination);
+                bail!("Modpack override files exceed the 1 GiB safety limit.");
+            }
+            output.write_all(&buffer[..count])?;
+        }
         output.flush()?;
         extracted += 1;
     }
@@ -632,12 +788,18 @@ pub(super) fn install_mrpack(shared: Arc<Shared>, archive: PathBuf, instance: In
         }
         *job = Some((display_name.clone(), cancel.clone()));
     }
-    *shared.progress.lock().unwrap() = Arc::new(Progress::default());
+    let progress = Arc::new(Progress::default());
+    *shared.progress.lock().unwrap() = progress.clone();
+    let task_id = shared.begin_download_task(
+        format!("Installing modpack · {}", display_name),
+        progress,
+    );
     shared.emit(Event::JobStarted { instance: display_name.clone(), kind: JobKind::ModpackInstall });
 
     tokio::spawn(async move {
         let result = install_mrpack_files(&shared, &archive, instance, cancel.clone()).await;
         *shared.job.lock().unwrap() = None;
+        shared.finish_download_task(task_id);
         match result {
             Ok((instance_id, count)) => {
                 shared.send_instances();
@@ -701,5 +863,84 @@ async fn install_mrpack_files(
             let _ = crate::instance::delete(&shared.layout, &instance_id);
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
+        let file = File::create(path).expect("create zip");
+        let mut zip = zip::ZipWriter::new(file);
+        for (name, data, mode) in entries {
+            let mut opts = zip::write::SimpleFileOptions::default();
+            if let Some(mode) = mode {
+                opts = opts.unix_permissions(*mode);
+            }
+            zip.start_file(*name, opts).expect("start file");
+            zip.write_all(data).expect("write data");
+        }
+        zip.finish().expect("finish zip");
+    }
+
+    #[test]
+    fn mrpack_overrides_reject_reserved_instance_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for reserved in ["overrides/instance.json", "client-overrides/INSTANCE.JSON", "overrides/.blaze-foo"] {
+            let zip_path = tmp.path().join("pack.mrpack");
+            let dest = tmp.path().join("inst");
+            std::fs::create_dir_all(&dest).expect("mkdir");
+            write_zip(&zip_path, &[(reserved, b"{}", None)]);
+            assert!(extract_mrpack_overrides(&zip_path, &dest).is_err(), "{reserved}");
+        }
+    }
+
+    #[test]
+    fn mrpack_overrides_reject_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zip_path = tmp.path().join("symlink.mrpack");
+        let dest = tmp.path().join("inst");
+        std::fs::create_dir_all(&dest).expect("mkdir");
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.add_symlink(
+                "overrides/evil",
+                "/etc/passwd",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("add symlink");
+            zip.finish().expect("finish zip");
+        }
+        assert!(extract_mrpack_overrides(&zip_path, &dest).is_err());
+    }
+
+    #[test]
+    fn mrpack_overrides_enforce_actual_size_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zip_path = tmp.path().join("big.mrpack");
+        let dest = tmp.path().join("inst");
+        std::fs::create_dir_all(&dest).expect("mkdir");
+        write_zip(&zip_path, &[("overrides/config/a.txt", b"0123456789abcdef", None)]);
+        assert!(extract_mrpack_overrides_with_limit(&zip_path, &dest, 8).is_err());
+        assert!(!dest.join("config/a.txt").exists());
+    }
+
+    #[test]
+    fn mrpack_manifest_enforces_size_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zip_path = tmp.path().join("huge-manifest.mrpack");
+        let payload = vec![b' '; 8 * 1024 * 1024 + 1024];
+        write_zip(&zip_path, &[("modrinth.index.json", &payload, None)]);
+        assert!(read_mrpack_manifest(&zip_path).is_err());
+    }
+
+    #[test]
+    fn mrpack_path_rejects_nul_and_traversal() {
+        for bad in ["mods/a\0b.jar", "../x.jar", "a\\b.jar", "C:/x.jar", ""] {
+            assert!(safe_mrpack_relative_path(bad).is_err(), "{bad:?}");
+        }
+        assert!(safe_mrpack_relative_path("mods/sodium.jar").is_ok());
     }
 }

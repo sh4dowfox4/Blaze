@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -132,21 +132,104 @@ impl Default for Instance {
     }
 }
 
+fn transliterate_cyrillic(c: char) -> Option<&'static str> {
+    Some(match c.to_lowercase().next()? {
+        'а' => "a",
+        'б' => "b",
+        'в' => "v",
+        'г' => "g",
+        'д' => "d",
+        'е' => "e",
+        'ё' => "yo",
+        'ж' => "zh",
+        'з' => "z",
+        'и' => "i",
+        'й' => "y",
+        'к' => "k",
+        'л' => "l",
+        'м' => "m",
+        'н' => "n",
+        'о' => "o",
+        'п' => "p",
+        'р' => "r",
+        'с' => "s",
+        'т' => "t",
+        'у' => "u",
+        'ф' => "f",
+        'х' => "kh",
+        'ц' => "ts",
+        'ч' => "ch",
+        'ш' => "sh",
+        'щ' => "shch",
+        'ъ' | 'ь' => "",
+        'ы' => "y",
+        'э' => "e",
+        'ю' => "yu",
+        'я' => "ya",
+        'є' => "ye",
+        'і' => "i",
+        'ї' => "yi",
+        'ґ' => "g",
+        _ => return None,
+    })
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 fn slug(name: &str) -> String {
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
+    let mut out = String::with_capacity(name.len().min(48));
+    let mut prev_dash = true;
+    for c in name.chars() {
+        if let Some(latin) = transliterate_cyrillic(c) {
+            if !latin.is_empty() {
+                out.push_str(latin);
+                prev_dash = false;
             }
-        })
-        .take(32)
-        .collect();
-    let slug = slug.trim_matches('-');
-    // The prefix avoids reserved Windows names such as "con" or "nul".
-    format!("i-{}", if slug.is_empty() { "instance" } else { slug })
+        } else if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_owned();
+    if clean.is_empty() {
+        "instance".to_owned()
+    } else if is_windows_reserved_name(&clean) {
+        format!("{clean}-1")
+    } else {
+        clean
+    }
 }
 
 pub(crate) fn list(layout: &Layout) -> Vec<Instance> {
@@ -407,16 +490,28 @@ pub struct InstanceFile {
     pub name: String,
     pub version: String,
     pub enabled: bool,
+    /// SHA-1 of a local JAR/ZIP content file, used for exact provider lookups.
+    pub mod_sha1: Option<String>,
+    /// Provider project identifier read from a JAR manifest, when available.
+    pub mod_id: Option<String>,
+    /// Author/project metadata resolved in the background from a public catalog.
+    pub author: Option<String>,
+    pub icon_path: Option<PathBuf>,
+    pub project_url: Option<String>,
+    pub provider: Option<String>,
+    pub project_id: Option<String>,
 }
 
 const CONTENT_DIRS: [&str; 4] = ["mods", "shaderpacks", "resourcepacks", "texturepacks"];
 
 pub(crate) fn files(layout: &Layout, id: &str) -> Result<Vec<InstanceFile>> {
+    use rayon::prelude::*;
+
     if !is_plain_name(id) {
         bail!("invalid instance id");
     }
     let root = layout.instance(id);
-    let mut out = Vec::new();
+    let mut entries_to_scan = Vec::new();
     for category in CONTENT_DIRS {
         let dir = root.join(category);
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -435,22 +530,46 @@ pub(crate) fn files(layout: &Layout, id: &str) -> Result<Vec<InstanceFile>> {
             else {
                 continue;
             };
+            entries_to_scan.push((category, path, filename));
+        }
+    }
+
+    let mut out: Vec<InstanceFile> = entries_to_scan
+        .into_par_iter()
+        .map(|(category, path, filename)| {
             let enabled = !filename.ends_with(".disabled");
             let active_name = filename.strip_suffix(".disabled").unwrap_or(&filename);
-            let (name, version) = if category == "mods" {
+            let (name, version, mod_id) = if category == "mods" {
                 mod_metadata(&path, active_name)
+            } else if category == "shaderpacks" {
+                let stem = Path::new(active_name)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| !stem.trim().is_empty())
+                    .unwrap_or(active_name);
+                let (display_name, display_version) = shaderpack_name_and_version(stem);
+                (display_name, display_version, None)
             } else {
-                (active_name.to_owned(), "—".to_owned())
+                (active_name.to_owned(), "—".to_owned(), None)
             };
-            out.push(InstanceFile {
+            // Hashing potentially large mod JARs is deferred to the core
+            // background worker after the local file list has been emitted.
+            InstanceFile {
                 category: category.to_owned(),
                 filename,
                 name,
                 version,
                 enabled,
-            });
-        }
-    }
+                mod_sha1: None,
+                mod_id,
+                author: None,
+                icon_path: None,
+                project_url: None,
+                provider: None,
+                project_id: None,
+            }
+        })
+        .collect();
     out.sort_by(|left, right| {
         left.category.cmp(&right.category).then_with(|| {
             left.name
@@ -461,13 +580,54 @@ pub(crate) fn files(layout: &Layout, id: &str) -> Result<Vec<InstanceFile>> {
     Ok(out)
 }
 
-fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
+
+fn shaderpack_name_and_version(stem: &str) -> (String, String) {
+    // Shaderpack archives commonly use names such as
+    // `ComplementaryReimagined_r5.5.1.zip`, `BSL_v8.2.02.zip`, or
+    // `Sildurs-Vibrant-v1.50.zip`. Keep the version visible when the provider
+    // can only identify the project by its name instead of an exact file hash.
+    let mut version_start = None;
+    for (index, character) in stem.char_indices() {
+        if !matches!(character, '-' | '_' | ' ') {
+            continue;
+        }
+        let suffix = &stem[index + character.len_utf8()..];
+        let has_version_marker = suffix
+            .chars()
+            .next()
+            .is_some_and(|character| matches!(character, 'v' | 'V' | 'r' | 'R'));
+        let numeric = suffix
+            .trim_start_matches(|character| matches!(character, 'v' | 'V' | 'r' | 'R'));
+        let version_like = (numeric.contains('.') || has_version_marker)
+            && numeric.chars().any(|character| character.is_ascii_digit())
+            && numeric.chars().all(|character| {
+                character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'x' | 'X')
+            });
+        if version_like {
+            version_start = Some(index);
+        }
+    }
+
+    if let Some(index) = version_start {
+        let name = stem[..index]
+            .trim_end_matches(|character| matches!(character, '-' | '_' | ' '))
+            .trim()
+            .to_owned();
+        let version = stem[index + 1..].trim().to_owned();
+        if !name.is_empty() && !version.is_empty() {
+            return (name, version);
+        }
+    }
+    (stem.to_owned(), "—".to_owned())
+}
+
+fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String, Option<String>) {
     use std::io::Read;
     let Ok(file) = fs::File::open(path) else {
-        return (fallback.to_owned(), "—".into());
+        return (fallback.to_owned(), "—".into(), None);
     };
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return (fallback.to_owned(), "—".into());
+        return (fallback.to_owned(), "—".into(), None);
     };
     for candidate in [
         "fabric.mod.json",
@@ -478,11 +638,48 @@ fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
         let Ok(mut entry) = zip.by_name(candidate) else {
             continue;
         };
+        const MAX_METADATA_BYTES: u64 = 512 * 1024;
         let mut text = String::new();
-        if entry.read_to_string(&mut text).is_err() {
+        if (&mut entry)
+            .take(MAX_METADATA_BYTES)
+            .read_to_string(&mut text)
+            .is_err()
+        {
             continue;
         }
-        if candidate.ends_with(".json") {
+        if candidate == "mcmod.info" {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                // Legacy Forge metadata is usually an array, while some
+                // launchers wrap the entries in a `modList` property.
+                let entry = json
+                    .as_array()
+                    .and_then(|entries| entries.first())
+                    .or_else(|| {
+                        json.get("modList")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|entries| entries.first())
+                    })
+                    .unwrap_or(&json);
+                let name = entry
+                    .get("name")
+                    .or_else(|| entry.get("modid"))
+                    .or_else(|| entry.get("modId"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(fallback)
+                    .to_owned();
+                let version = entry
+                    .get("version")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("—")
+                    .to_owned();
+                let mod_id = entry
+                    .get("modid")
+                    .or_else(|| entry.get("modId"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned);
+                return (name, version, mod_id);
+            }
+        } else if candidate.ends_with(".json") {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                 let name = json
                     .get("name")
@@ -495,45 +692,44 @@ fn mod_metadata(path: &std::path::Path, fallback: &str) -> (String, String) {
                     .and_then(|value| value.as_str())
                     .unwrap_or("—")
                     .to_owned();
-                return (name, version);
+                let mod_id = json
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned);
+                return (name, version, mod_id);
             }
         } else {
             let mut display_name = None;
             let mut mod_id = None;
             let mut version = None;
             for line in text.lines() {
-                let line = line.trim();
-                if display_name.is_none() && line.starts_with("displayName") {
-                    display_name = line
-                        .split_once('=')
-                        .map(|(_, value)| {
-                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
-                        });
-                }
-                if mod_id.is_none() && line.starts_with("modId") {
-                    mod_id = line
-                        .split_once('=')
-                        .map(|(_, value)| {
-                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
-                        });
-                }
-                if version.is_none() && line.starts_with("version") {
-                    version = line
-                        .split_once('=')
-                        .map(|(_, value)| {
-                            value.trim().trim_matches('\"').trim_matches('\'').to_owned()
-                        });
+                let Some((key, raw_value)) = line.trim().split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                let value = raw_value
+                    .trim()
+                    .trim_matches('\"')
+                    .trim_matches('\'')
+                    .to_owned();
+                if key == "displayName" && display_name.is_none() {
+                    display_name = Some(value);
+                } else if key == "modId" && mod_id.is_none() {
+                    mod_id = Some(value);
+                } else if key == "version" && version.is_none() {
+                    version = Some(value);
                 }
             }
             if display_name.is_some() || mod_id.is_some() || version.is_some() {
                 return (
-                    display_name.or(mod_id).unwrap_or_else(|| fallback.to_owned()),
+                    display_name.unwrap_or_else(|| fallback.to_owned()),
                     version.unwrap_or_else(|| "—".into()),
+                    mod_id,
                 );
             }
         }
     }
-    (fallback.to_owned(), "—".into())
+    (fallback.to_owned(), "—".into(), None)
 }
 
 fn content_file(layout: &Layout, id: &str, filename: &str) -> Result<std::path::PathBuf> {
@@ -677,6 +873,93 @@ mod tests {
     }
 
     #[test]
+    fn installed_mod_file_hash_is_deferred_until_after_list_display() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let layout = Layout::new(temp.path().to_path_buf());
+        let instance = test_instance(&layout);
+        let mods_dir = layout.instance(&instance.id).join("mods");
+        fs::create_dir_all(&mods_dir).expect("mods directory");
+        let bytes = b"local mod jar bytes";
+        fs::write(mods_dir.join("sample-mod.jar"), bytes).expect("mod file");
+
+        let files = files(&layout, &instance.id).expect("instance files");
+        let file = files.iter().find(|file| file.filename == "sample-mod.jar")
+            .expect("mod should be listed");
+        assert!(file.mod_sha1.is_none(), "hashing is deferred until after the local list is shown");
+        assert!(file.project_url.is_none());
+        assert!(file.icon_path.is_none());
+    }
+
+    #[test]
+    fn shaderpack_names_keep_the_version_from_common_archive_suffixes() {
+        assert_eq!(
+            shaderpack_name_and_version("ComplementaryReimagined_r5.5.1"),
+            ("ComplementaryReimagined".into(), "r5.5.1".into()),
+        );
+        assert_eq!(
+            shaderpack_name_and_version("BSL_v8.2.02"),
+            ("BSL".into(), "v8.2.02".into()),
+        );
+        assert_eq!(
+            shaderpack_name_and_version("ShaderPack_v5"),
+            ("ShaderPack".into(), "v5".into()),
+        );
+        assert_eq!(
+            shaderpack_name_and_version("Sildurs Vibrant Shaders"),
+            ("Sildurs Vibrant Shaders".into(), "—".into()),
+        );
+    }
+
+    #[test]
+    fn shaderpack_archives_are_listed_with_clean_names_and_deferred_hashes() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let layout = Layout::new(temp.path().to_path_buf());
+        let instance = test_instance(&layout);
+        let shaderpacks_dir = layout.instance(&instance.id).join("shaderpacks");
+        fs::create_dir_all(&shaderpacks_dir).expect("shaderpacks directory");
+        fs::write(
+            shaderpacks_dir.join("ComplementaryReimagined_r5.5.1.zip"),
+            b"shaderpack archive bytes",
+        )
+        .expect("shaderpack archive");
+
+        let files = files(&layout, &instance.id).expect("instance files");
+        let shaderpack = files
+            .iter()
+            .find(|file| file.category == "shaderpacks")
+            .expect("shaderpack should be listed");
+        assert_eq!(shaderpack.name, "ComplementaryReimagined");
+        assert_eq!(shaderpack.version, "r5.5.1");
+        assert!(shaderpack.mod_sha1.is_none(), "hashing is deferred until after list display");
+        assert!(shaderpack.project_url.is_none());
+    }
+
+    #[test]
+    fn legacy_mcmod_info_provides_mod_name_id_and_version() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let jar_path = temp.path().join("legacy.jar");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&jar_path).expect("jar file"));
+        archive
+            .start_file("mcmod.info", zip::write::SimpleFileOptions::default())
+            .expect("mcmod.info entry");
+        archive
+            .write_all(br#"[{"modid":"examplemod","name":"Example Mod","version":"2.4.1"}]"#)
+            .expect("write metadata");
+        archive.finish().expect("finish jar");
+
+        assert_eq!(
+            mod_metadata(&jar_path, "legacy.jar"),
+            (
+                "Example Mod".to_owned(),
+                "2.4.1".to_owned(),
+                Some("examplemod".to_owned()),
+            ),
+        );
+    }
+
+    #[test]
     fn bulk_content_actions_respect_category_and_enabled_state() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let layout = Layout::new(temp.path().to_path_buf());
@@ -696,6 +979,13 @@ mod tests {
                 name: "Example mod".into(),
                 version: "1.0".into(),
                 enabled: true,
+                mod_sha1: None,
+                mod_id: None,
+                author: None,
+                icon_path: None,
+                project_url: None,
+                provider: None,
+                project_id: None,
             },
             InstanceFile {
                 category: "resourcepacks".into(),
@@ -703,6 +993,13 @@ mod tests {
                 name: "Example pack".into(),
                 version: "—".into(),
                 enabled: false,
+                mod_sha1: None,
+                mod_id: None,
+                author: None,
+                icon_path: None,
+                project_url: None,
+                provider: None,
+                project_id: None,
             },
         ];
 
@@ -725,5 +1022,14 @@ mod tests {
             .expect("selected files should be deleted");
         assert!(!mods_dir.join("example.jar.disabled").exists());
         assert!(!packs_dir.join("example.jar.disabled").exists());
+    }
+
+    #[test]
+    fn slug_uses_clean_name_with_cyrillic_transliteration() {
+        assert_eq!(slug("My Modpack 1.21"), "my-modpack-1-21");
+        assert_eq!(slug("Моя Сборка!!!"), "moya-sborka");
+        assert_eq!(slug("Щука & Ёжик"), "shchuka-yozhik");
+        assert_eq!(slug("con"), "con-1");
+        assert_eq!(slug("   "), "instance");
     }
 }

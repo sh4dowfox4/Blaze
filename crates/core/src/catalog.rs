@@ -507,11 +507,23 @@ async fn get_modrinth_details(client: &Client, request: &CatalogDetailsRequest) 
 
 async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest) -> Result<CatalogProjectDetails> {
     let base = CURSEFORGE_PROXY_API.trim_end_matches('/');
-    let response = client
+
+    // Project metadata and the full HTML description are separate proxy calls.
+    // Fetch them concurrently so the page does not wait for one request before
+    // starting the other (the description endpoint is often the slower one).
+    let metadata_request = client
         .get(format!("{base}/mods/{}", request.project_id))
         .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
+        .send();
+    let description_request = client
+        .get(format!("{base}/mods/{}/description", request.project_id))
+        .query(&[("raw", "true")])
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send();
+    let (metadata_response, description_response) =
+        tokio::join!(metadata_request, description_request);
+
+    let response = metadata_response
         .context("could not load the CurseForge project page through the proxy")?;
     let response = curseforge_json(
         response,
@@ -550,16 +562,9 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
                 .then_some(value)
         });
 
-    // CurseForge's Get Mod response contains only a short summary. The full
-    // HTML body is a separate authenticated API endpoint and is proxied by
-    // api.stserver.ru so the API key never leaves the server.
-    let body = match client
-        .get(format!("{base}/mods/{}/description", request.project_id))
-        .query(&[("raw", "true")])
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-    {
+    // The description endpoint is optional: a temporary proxy failure must not
+    // make the metadata page or Versions tab unusable.
+    let body = match description_response {
         Ok(description_response) => match curseforge_json(
             description_response,
             "CurseForge proxy rejected the mod description request",
@@ -573,9 +578,6 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
                 .or_else(|| payload.as_str())
                 .unwrap_or_default()
                 .to_owned(),
-            // Keep the project page and Versions tab usable if a provider
-            // description is temporarily unavailable. The short summary and
-            // official-site link are still available from the metadata call.
             Err(_) => String::new(),
         },
         Err(_) => String::new(),
@@ -601,7 +603,11 @@ async fn get_modrinth_versions(client: &Client, request: &CatalogVersionsRequest
             &serde_json::to_string(&vec![request.game_version.trim()])?,
         );
     }
-    let loader = normalized_loader(&request.loader);
+    let loader = if request.kind == "shaders" {
+        normalized_shader_loader(&request.loader)
+    } else {
+        normalized_loader(&request.loader)
+    };
     if !loader.is_empty() {
         url.query_pairs_mut().append_pair("loaders", &serde_json::to_string(&vec![loader])?);
     }
@@ -678,12 +684,19 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
     let url = format!("{base}/mods/{}/files", request.project_id);
     const MAX_FILES: usize = 10_000;
 
-    let requested_loader = normalized_loader(&request.loader);
+    let requested_loader = if request.kind == "shaders" {
+        normalized_shader_loader(&request.loader)
+    } else {
+        normalized_loader(&request.loader)
+    };
     // Get Mod Files does not include a loader field in its File response. Query
-    // the official loader filter and merge by file id so the versions table can
-    // display trustworthy loader labels for old files as well as recent ones.
-    // ModLoaderType=0 is CurseForge's "Any" value for universal files.
-    let loader_queries: Vec<(&str, &str)> = if !requested_loader.is_empty() {
+    // the official mod-loader filter and merge by file id for mods. Shaderpack
+    // files use a separate loader taxonomy (Iris/OptiFine/Canvas), not the
+    // ModLoaderType enum, so fetch them once with Any and infer only from the
+    // shader-loader tags actually present in the response.
+    let loader_queries: Vec<(&str, &str)> = if request.kind == "shaders" {
+        vec![("", "0")]
+    } else if !requested_loader.is_empty() {
         if request.game_version.trim().is_empty() {
             vec![(requested_loader.as_str(), curseforge_loader_id(&requested_loader).unwrap_or("0"))]
         } else {
@@ -800,29 +813,48 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
         let mut game_versions = Vec::new();
         let mut detected_loaders = Vec::new();
         for tag in raw_game_versions {
-            let normalized = normalized_loader(&tag);
+            let normalized = if request.kind == "shaders" {
+                normalized_shader_loader(&tag)
+            } else {
+                normalized_loader(&tag)
+            };
             if !normalized.is_empty() && normalized != "minecraft" && !detected_loaders.contains(&normalized) {
                 detected_loaders.push(normalized);
             } else if looks_like_minecraft_version(&tag) && !game_versions.contains(&tag) {
                 game_versions.push(tag);
             }
         }
-        // Some proxy versions or future API variants may add an explicit
-        // per-file loader value. It takes precedence over inferred query tags.
-        let loader_value = file.get("modLoader").or_else(|| file.get("modLoaderType"));
-        let file_loader = loader_value
-            .and_then(Value::as_u64)
-            .and_then(curseforge_mod_loader_name)
-            .map(str::to_owned)
-            .or_else(|| loader_value.and_then(Value::as_str).map(normalized_loader))
-            .filter(|loader| !loader.is_empty());
-        if let Some(loader) = file_loader {
-            detected_loaders.clear();
-            detected_loaders.push(loader);
-        } else {
-            for loader in queried_loaders {
+        if request.kind == "shaders" {
+            let mut explicit_shader_loaders = strings(&file, &["shaderLoaders", "shader_loaders", "loaders"])
+                .into_iter()
+                .filter_map(|loader| {
+                    let normalized = normalized_shader_loader(&loader);
+                    (!normalized.is_empty()).then_some(normalized)
+                })
+                .collect::<Vec<_>>();
+            for loader in explicit_shader_loaders.drain(..) {
                 if !detected_loaders.contains(&loader) {
                     detected_loaders.push(loader);
+                }
+            }
+        } else {
+            // Some proxy versions or future API variants may add an explicit
+            // per-file loader value. It takes precedence over inferred query tags.
+            let loader_value = file.get("modLoader").or_else(|| file.get("modLoaderType"));
+            let file_loader = loader_value
+                .and_then(Value::as_u64)
+                .and_then(curseforge_mod_loader_name)
+                .map(str::to_owned)
+                .or_else(|| loader_value.and_then(Value::as_str).map(normalized_loader))
+                .filter(|loader| !loader.is_empty());
+            if let Some(loader) = file_loader {
+                detected_loaders.clear();
+                detected_loaders.push(loader);
+            } else {
+                for loader in queried_loaders {
+                    if !loader.is_empty() && !detected_loaders.contains(&loader) {
+                        detected_loaders.push(loader);
+                    }
                 }
             }
         }
@@ -893,12 +925,26 @@ fn append_description_images(
         let host = parsed.host_str().unwrap_or_default();
         let allowed = parsed.scheme() == "https" && match provider {
             CatalogProvider::Modrinth => host == "cdn.modrinth.com",
-            CatalogProvider::CurseForge => matches!(
-                host,
-                "media.forgecdn.net" | "mediafilez.forgecdn.net" | "mediafiles.forgecdn.net"
-            ),
+            CatalogProvider::CurseForge => {
+                matches!(
+                    host,
+                    "media.forgecdn.net"
+                        | "mediafilez.forgecdn.net"
+                        | "mediafiles.forgecdn.net"
+                        | "cdn.modrinth.com"
+                        | "static-beta.curseforge.com"
+                        | "dcvke.github.io"
+                        | "raw.githubusercontent.com"
+                        | "user-images.githubusercontent.com"
+                        | "github.com"
+                ) || host.ends_with(".modrinth.com")
+                    || host.ends_with(".githubusercontent.com")
+                    || host.ends_with(".github.com")
+                    || host.ends_with(".github.io")
+            }
         };
-        if !allowed || gallery.iter().any(|image| image.url == url) || gallery.len() >= 100 {
+        let is_svg = parsed.path().to_ascii_lowercase().ends_with(".svg");
+        if !allowed || is_svg || gallery.iter().any(|image| image.url == url) || gallery.len() >= 100 {
             continue;
         }
         gallery.push(CatalogGalleryImage {
@@ -976,31 +1022,40 @@ pub async fn install_for_instance(
     client: HttpClient,
     instance_id: String,
     request: CatalogInstallRequest,
+    progress: Arc<Progress>,
 ) -> Result<()> {
     validate_project_id(&request.project_id)?;
     if !is_plain_name(&instance_id) {
         bail!("invalid instance id");
     }
-    if request.kind != "mods" {
-        bail!("only Minecraft mods can currently be installed from this catalog");
+    let is_shaderpack = request.kind == "shaders";
+    if request.kind != "mods" && !is_shaderpack {
+        bail!("only mods and shaderpacks can currently be installed from this catalog");
     }
     let instance = crate::instance::load(layout, &instance_id)?;
     if instance.version.is_empty() {
         bail!("the selected instance has no Minecraft version");
     }
     if !request.version.game_versions.iter().any(|version| version == &instance.version) {
-        bail!("could not verify that this mod version supports Minecraft {}", instance.version);
+        bail!("could not verify that this catalog file supports Minecraft {}", instance.version);
     }
-    let selected_loader = loader_for_instance(&instance.loader);
-    if !request.version.loaders.iter().any(|loader| {
-        let loader = normalized_loader(loader);
-        loader == selected_loader || loader == "any"
-    }) {
-        bail!("could not verify that this mod version supports the instance's mod loader");
+    if !is_shaderpack {
+        let selected_loader = loader_for_instance(&instance.loader);
+        if !request.version.loaders.iter().any(|loader| {
+            let loader = normalized_loader(loader);
+            loader == selected_loader || loader == "any"
+        }) {
+            bail!("could not verify that this mod version supports the instance's mod loader");
+        }
     }
 
-    let filename = safe_mod_filename(&request.version.file_name)?;
-    let destination = layout.instance(&instance.id).join("mods").join(filename);
+    let extension = if is_shaderpack { "zip" } else { "jar" };
+    let filename = safe_catalog_filename(&request.version.file_name, extension)?;
+    let content_directory = if is_shaderpack { "shaderpacks" } else { "mods" };
+    let destination_directory = layout.instance(&instance.id).join(content_directory);
+    std::fs::create_dir_all(&destination_directory)
+        .with_context(|| format!("cannot create the {content_directory} folder"))?;
+    let destination = destination_directory.join(filename);
     if destination.exists() {
         bail!("{} is already installed in this instance", destination.file_name().and_then(|n| n.to_str()).unwrap_or("this file"));
     }
@@ -1018,7 +1073,7 @@ pub async fn install_for_instance(
         vec![item],
         index,
         false,
-        Arc::new(Progress::default()),
+        progress,
         CancellationToken::new(),
     ).await?;
     Ok(())
@@ -1030,6 +1085,7 @@ pub async fn install_latest_for_instance(
     client: HttpClient,
     instance_id: String,
     request: CatalogAutoInstallRequest,
+    progress: Arc<Progress>,
 ) -> Result<()> {
     validate_project_id(&request.project_id)?;
     if request.kind != "mods" {
@@ -1090,6 +1146,7 @@ pub async fn install_latest_for_instance(
             kind: request.kind,
             version: selected,
         },
+        progress,
     ).await
 }
 
@@ -1106,9 +1163,9 @@ fn validate_project_id(value: &str) -> Result<()> {
 }
 
 fn validate_download_url(provider: CatalogProvider, value: &str) -> Result<()> {
-    let url = Url::parse(value).context("invalid mod download URL")?;
+    let url = Url::parse(value).context("invalid catalog download URL")?;
     if url.scheme() != "https" {
-        bail!("mod download URL must use HTTPS");
+        bail!("catalog download URL must use HTTPS");
     }
     let host = url.host_str().unwrap_or_default();
     let allowed = match provider {
@@ -1121,8 +1178,10 @@ fn validate_download_url(provider: CatalogProvider, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn safe_mod_filename(value: &str) -> Result<String> {
+fn safe_catalog_filename(value: &str, extension: &str) -> Result<String> {
     let name = value.trim();
+    let expected_suffix = format!(".{extension}");
+    let lowercase_name = name.to_ascii_lowercase();
     if name.is_empty()
         || name.len() > 180
         || name.contains('/')
@@ -1130,10 +1189,10 @@ fn safe_mod_filename(value: &str) -> Result<String> {
         || name.contains(':')
         || name == "."
         || name == ".."
-        || !name.to_ascii_lowercase().ends_with(".jar")
+        || !lowercase_name.ends_with(expected_suffix.as_str())
         || name.chars().any(char::is_control)
     {
-        bail!("the selected file has an invalid mod filename");
+        bail!("the selected catalog file has an invalid {extension} filename");
     }
     Ok(name.to_owned())
 }
@@ -1265,7 +1324,7 @@ mod tests {
     use super::{
         CatalogProvider, curseforge_class_id, curseforge_loader_id, curseforge_mod_loader_name,
         looks_like_minecraft_version, normalize_catalog_kind, normalized_loader, normalized_shader_loader,
-        release_channel_priority, safe_mod_filename, validate_download_url,
+        release_channel_priority, safe_catalog_filename, validate_download_url,
     };
 
     #[test]
@@ -1293,6 +1352,15 @@ mod tests {
     }
 
     #[test]
+    fn shaderpacks_use_their_own_curseforge_class_and_loader_taxonomy() {
+        assert_eq!(curseforge_class_id("shaders"), "6552");
+        assert_eq!(normalized_shader_loader("Iris"), "iris");
+        assert_eq!(normalized_shader_loader("OptiFine"), "optifine");
+        assert_eq!(normalized_shader_loader("Canvas"), "canvas");
+        assert_eq!(normalized_shader_loader("Forge"), "");
+    }
+
+    #[test]
     fn normalizes_provider_project_types_for_installation() {
         assert_eq!(normalize_catalog_kind(Some("mod"), "mods"), "mods");
         assert_eq!(normalize_catalog_kind(Some("modpack"), "mods"), "modpacks");
@@ -1309,10 +1377,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_mod_filenames() {
-        assert!(safe_mod_filename("sodium.jar").is_ok());
-        assert!(safe_mod_filename("../sodium.jar").is_err());
-        assert!(safe_mod_filename("sodium.zip").is_err());
+    fn validates_mod_and_shaderpack_filenames_without_path_traversal() {
+        assert!(safe_catalog_filename("sodium.jar", "jar").is_ok());
+        assert!(safe_catalog_filename("../sodium.jar", "jar").is_err());
+        assert!(safe_catalog_filename("sodium.zip", "jar").is_err());
+        assert!(safe_catalog_filename("complementary.zip", "zip").is_ok());
+        assert!(safe_catalog_filename("../complementary.zip", "zip").is_err());
+        assert!(safe_catalog_filename("complementary.jar", "zip").is_err());
     }
 
     #[test]

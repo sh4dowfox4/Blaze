@@ -361,6 +361,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blaze"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "eframe",
+ "image",
+ "reqwest",
+ "rfd",
+ "rusqlite",
+ "serde_json",
+ "stl-core",
+ "tokio",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1985,6 +2001,8 @@ dependencies = [
  "dbus-secret-service",
  "log",
  "secret-service",
+ "security-framework 2.11.1",
+ "security-framework 3.7.0",
  "windows-sys 0.60.2",
  "zbus 4.4.0",
  "zeroize",
@@ -3350,7 +3368,7 @@ dependencies = [
  "openssl-probe",
  "rustls-pki-types",
  "schannel",
- "security-framework",
+ "security-framework 3.7.0",
 ]
 
 [[package]]
@@ -3378,7 +3396,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-platform-verifier-android",
  "rustls-webpki",
- "security-framework",
+ "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
  "windows-sys 0.61.2",
@@ -3449,6 +3467,19 @@ dependencies = [
  "serde",
  "sha2",
  "zbus 4.4.0",
+]
+
+[[package]]
+name = "security-framework"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
 ]
 
 [[package]]
@@ -3773,6 +3804,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "image",
  "rayon",
  "reqwest",
  "serde",
@@ -3827,22 +3859,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "stl-fetch",
-]
-
-[[package]]
-name = "stlauncher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "directories",
- "eframe",
- "image",
- "reqwest",
- "rfd",
- "rusqlite",
- "serde_json",
- "stl-core",
- "tokio",
 ]
 
 [[package]]

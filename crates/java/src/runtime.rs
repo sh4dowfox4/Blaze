@@ -52,12 +52,19 @@ pub struct RuntimeFiles {
 }
 
 pub fn java_executable(java_dir: &Path, component: &str, platform: Platform) -> PathBuf {
-    let name = if platform.os == "windows" {
-        "javaw.exe"
-    } else {
-        "java"
-    };
-    java_dir.join(component).join("bin").join(name)
+    let root = java_dir.join(component);
+    if platform.os == "windows" {
+        return root.join("bin").join("javaw.exe");
+    }
+    if platform.os == "osx" {
+        let bundle = root.join("jre.bundle/Contents/Home/bin/java");
+        let direct = root.join("bin").join("java");
+        if direct.exists() && !bundle.exists() {
+            return direct;
+        }
+        return bundle;
+    }
+    root.join("bin").join("java")
 }
 
 /// Resolves a runtime component (named by the version metadata) to its files.
@@ -82,12 +89,17 @@ pub async fn runtime_files(
         cache.cached(url, "java/all.json").await?
     };
     
-    let key = platform.runtime_key();
-    let release = all
-        .get(key)
-        .and_then(|c| c.get(component))
-        .and_then(|r| r.first())
-        .with_context(|| format!("no Java runtime {component} for {key}"))?;
+    let (key, release) = platform
+        .runtime_keys()
+        .iter()
+        .copied()
+        .find_map(|candidate| {
+            all.get(candidate)
+                .and_then(|c| c.get(component))
+                .and_then(|r| r.first())
+                .map(|release| (candidate, release))
+        })
+        .with_context(|| format!("no Java runtime {component} for {}", platform.runtime_key()))?;
     
     let name = format!("java/{component}-{key}.json");
     let remote = &release.manifest;
@@ -161,12 +173,31 @@ fn check_link(rel: &str, target: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_link;
+    use super::{check_link, java_executable};
+    use std::path::Path;
+    use stl_meta::Platform;
 
     #[test]
     fn link_targets_stay_inside() {
         assert!(check_link("legal/b/LICENSE", "../a/LICENSE").is_ok());
         assert!(check_link("a", "../x").is_err());
         assert!(check_link("a/b", "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn resolves_java_executable_per_platform() {
+        let root = Path::new("/data/java");
+        assert_eq!(
+            java_executable(root, "java-runtime-delta", Platform::WINDOWS),
+            root.join("java-runtime-delta/bin/javaw.exe")
+        );
+        assert_eq!(
+            java_executable(root, "java-runtime-delta", Platform::LINUX),
+            root.join("java-runtime-delta/bin/java")
+        );
+        assert_eq!(
+            java_executable(root, "java-runtime-delta", Platform::MACOS_ARM64),
+            root.join("java-runtime-delta/jre.bundle/Contents/Home/bin/java")
+        );
     }
 }

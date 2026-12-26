@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow};
 use keyring::{Entry, Error};
 
-const SERVICE: &str = "stlauncher";
+const SERVICE: &str = "blaze";
 /// Windows limits one credential to 2560 bytes, so long tokens are split.
 const CHUNK: usize = 2000;
 const MAX_CHUNKS: usize = 16;
@@ -66,6 +66,9 @@ impl TokenStore {
     pub async fn save(self, token: String) -> Result<()> {
         if matches!(self, Self::None) {
             return Ok(());
+        }
+        if token.len().div_ceil(CHUNK) > MAX_CHUNKS {
+            return Err(anyhow!("refresh token exceeds keyring storage limit"));
         }
         blocking(move || {
             let mut count = 0;

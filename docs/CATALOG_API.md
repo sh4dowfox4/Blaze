@@ -23,6 +23,11 @@ The launcher currently expects these CurseForge-compatible routes under
   visible instead of only a generic HTTP status.
 - `GET /mods/{modId}` — project metadata including summary, screenshots, icon,
   authors, and official website link.
+- `POST /fingerprints/{gameId}` — optional CurseForge fingerprint matching
+  route. The launcher uses `gameId=432` and sends `{ "fingerprints": [number] }`;
+  the gateway should forward it to CurseForge's official `POST /v1/fingerprints/{gameId}`
+  endpoint using its server-side API key. If this route is not available, the
+  launcher falls back to exact project-name search.
 - `GET /mods/{modId}/description` — full HTML description response
   (`{ "data": "..." }`). The official CurseForge API exposes this separately
   from project metadata; the backend must add the server-side API key.

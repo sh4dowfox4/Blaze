@@ -1,35 +1,22 @@
-use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use image::{AnimationDecoder, ImageDecoder};
-
 use anyhow::Result;
 use eframe::egui;
 use stl_core::{CatalogProvider, CatalogSearchRequest, Command, Config, Core};
 
+use crate::catalog_images::{CatalogImageCache, round_icon_corners};
 use crate::screens;
 use crate::season_config::SEASON_MANIFEST_URL;
 use crate::state::{Account, Screen, State};
 use crate::theme;
 
-const SIDEBAR_WIDTH: f32 = 64.0;
 const SIDEBAR_ICON_SIZE: f32 = 40.0;
-const SIDEBAR_ITEM_GAP: f32 = 10.0;
+const SIDEBAR_ITEM_GAP: f32 = 14.0;
 const SIDEBAR_BOTTOM_INSET: f32 = 20.0;
 const UI_MUTED: egui::Color32 = egui::Color32::from_rgb(145, 145, 145);
-
-// Official, unmodified loader artwork. These are fetched lazily while the
-// Content screen is open so the catalog UI uses the projects' own marks.
-const LOADER_BRAND_ASSETS: [(&str, &str); 4] = [
-    ("loader:fabric", "https://raw.githubusercontent.com/FabricMC/fabric-loader/master/src/main/resources/assets/fabricloader/icon.png"),
-    ("loader:forge", "https://files.minecraftforge.net/static/images/apple-touch-icon.png"),
-    ("loader:neoforge", "https://raw.githubusercontent.com/neoforged/.github/main/art/neoforged_icon_16x16.png"),
-    ("loader:quilt", "https://raw.githubusercontent.com/QuiltMC/art/main/brand/128png/quilt_mini_icon_transparent.png"),
-];
 
 pub struct App {
     core: Core,
@@ -38,31 +25,19 @@ pub struct App {
     skin_tx: Sender<(String, std::result::Result<Vec<u8>, String>)>,
     skin_rx: Receiver<(String, std::result::Result<Vec<u8>, String>)>,
     skin_texture: Option<(String, egui::TextureHandle)>,
-    catalog_icon_tx: Sender<(String, String, std::result::Result<Vec<u8>, String>)>,
-    catalog_icon_rx: Receiver<(String, String, std::result::Result<Vec<u8>, String>)>,
-    catalog_icon_textures: HashMap<String, egui::TextureHandle>,
-    catalog_animated_images: HashMap<String, AnimatedCatalogImage>,
-    catalog_icon_requested: HashSet<String>,
-    catalog_icon_inflight: HashSet<String>,
-    catalog_icon_retry_after: HashMap<String, Instant>,
+    catalog_images: CatalogImageCache,
+    applied_accent: Option<[u8; 3]>,
     base_style: egui::Style,
+    startup_started_at: Instant,
     active_playtime: Option<ActivePlaytime>,
+    sidebar_width: f32,
+    sidebar_drag_start: Option<(f32, f32)>,
 }
 
 struct ActivePlaytime {
     instance: String,
     last_saved: Instant,
 }
-
-struct AnimatedCatalogImage {
-    frames: Vec<(egui::ColorImage, Duration)>,
-    frame_index: usize,
-    next_frame_at: Instant,
-}
-
-const MAX_ANIMATED_CATALOG_IMAGES: usize = 20;
-const MAX_GIF_FRAMES: usize = 10;
-const MAX_GIF_PIXELS: u64 = 8_000_000;
 
 #[derive(Clone)]
 enum SidebarAction {
@@ -81,9 +56,10 @@ impl App {
         let notify = move || notify_ctx.request_repaint_after(Duration::from_millis(30));
         let core = Core::start(Config::new(data), notify)?;
         let (skin_tx, skin_rx) = mpsc::channel();
-        let (catalog_icon_tx, catalog_icon_rx) = mpsc::channel();
-        #[allow(unused_mut)]
         let mut state = State::default();
+        state.startup_stage = "local_data".into();
+        state.versions_loading = true;
+        core.send(Command::LoadVersions);
         if !SEASON_MANIFEST_URL.trim().is_empty() {
             state.season_loading = true;
             core.send(Command::LoadSeasonManifest(
@@ -101,16 +77,108 @@ impl App {
             skin_tx,
             skin_rx,
             skin_texture: None,
-            catalog_icon_tx,
-            catalog_icon_rx,
-            catalog_icon_textures: HashMap::new(),
-            catalog_animated_images: HashMap::new(),
-            catalog_icon_requested: HashSet::new(),
-            catalog_icon_inflight: HashSet::new(),
-            catalog_icon_retry_after: HashMap::new(),
+            catalog_images: CatalogImageCache::new(),
+            applied_accent: None,
             base_style,
+            startup_started_at: Instant::now(),
             active_playtime: None,
+            sidebar_width: 64.0,
+            sidebar_drag_start: None,
         })
+    }
+
+    fn startup_screen_visible(&self) -> bool {
+        let initial_data_ready = self.state.startup_ready
+            && self.state.instances_loaded
+            && !self.state.versions_loading
+            && !self.state.season_loading;
+        !initial_data_ready || self.startup_started_at.elapsed() < Duration::from_millis(900)
+    }
+
+    fn startup_stage_label(&self) -> &'static str {
+        let russian = self.state.settings.language == "ru";
+        match self.state.startup_stage.as_str() {
+            "account" => {
+                if russian { "Проверка аккаунта Microsoft" } else { "Checking Microsoft account" }
+            }
+            "local_data" => {
+                if russian { "Подготовка файлов и инстанций" } else { "Preparing files and instances" }
+            }
+            _ if self.state.season_loading => {
+                if russian { "Загрузка данных сервера" } else { "Loading server data" }
+            }
+            _ if self.state.versions_loading => {
+                if russian { "Загрузка версий Minecraft" } else { "Loading Minecraft versions" }
+            }
+            _ => {
+                if russian { "Завершение запуска" } else { "Finishing startup" }
+            }
+        }
+    }
+
+    fn draw_startup_screen(&self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::BG);
+
+        let center = rect.center();
+        let logo_size = 82.0;
+        let logo_rect = egui::Rect::from_center_size(
+            center + egui::vec2(0.0, -92.0),
+            egui::vec2(logo_size, logo_size),
+        );
+        paint_blaze_mark(painter, logo_rect, theme::accent());
+
+        painter.text(
+            center + egui::vec2(0.0, -18.0),
+            egui::Align2::CENTER_CENTER,
+            "Blaze",
+            egui::FontId::proportional(31.0),
+            egui::Color32::WHITE,
+        );
+        painter.text(
+            center + egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_CENTER,
+            if self.state.settings.language == "ru" {
+                "Лаунчер Minecraft"
+            } else {
+                "Minecraft launcher"
+            },
+            egui::FontId::proportional(14.0),
+            theme::TEXT_MUTED,
+        );
+
+        let status_y = center.y + 75.0;
+        painter.text(
+            egui::pos2(center.x, status_y),
+            egui::Align2::CENTER_CENTER,
+            self.startup_stage_label(),
+            egui::FontId::proportional(13.5),
+            theme::TEXT_MUTED,
+        );
+
+        let bar_width = 260.0_f32.min((rect.width() - 48.0).max(120.0));
+        let bar_rect = egui::Rect::from_center_size(
+            egui::pos2(center.x, status_y + 28.0),
+            egui::vec2(bar_width, 5.0),
+        );
+        painter.rect_filled(bar_rect, egui::CornerRadius::same(3), theme::SURFACE_HI);
+        let travel = bar_rect.width() + 68.0;
+        let phase = (ui.ctx().input(|input| input.time) as f32 * 0.72) % 1.0;
+        let segment_left = bar_rect.left() - 68.0 + travel * phase;
+        let segment = egui::Rect::from_min_size(
+            egui::pos2(segment_left, bar_rect.top()),
+            egui::vec2(68.0, bar_rect.height()),
+        ).intersect(bar_rect);
+        painter.rect_filled(segment, egui::CornerRadius::same(3), theme::accent());
+
+        painter.text(
+            egui::pos2(center.x, status_y + 57.0),
+            egui::Align2::CENTER_CENTER,
+            if self.state.settings.language == "ru" { "Пожалуйста, подожди" } else { "Please wait" },
+            egui::FontId::proportional(11.5),
+            theme::TEXT_MUTED.gamma_multiply(0.72),
+        );
     }
 
     fn record_playtime(&mut self, force: bool) {
@@ -168,28 +236,125 @@ impl App {
                     "Game log"
                 }
             }
-            Screen::Settings => {
-                if self.state.settings.language == "ru" {
-                    "Настройки"
-                } else {
-                    "Settings"
-                }
-            }
         }
     }
 
-    fn notice(&mut self, ui: &mut egui::Ui) {
-        let Some(notice) = &self.state.notice else {
+    fn show_toast_notice(&mut self, ctx: &egui::Context) {
+        let Some((text, is_error, elapsed)) = self
+            .state
+            .notice
+            .as_ref()
+            .map(|n| (n.text.clone(), n.error, n.created_at.elapsed().as_secs_f32()))
+        else {
             return;
         };
-        let color = if notice.error { theme::ERROR } else { theme::WARNING };
+
+        let lifetime = if is_error { 9.0_f32 } else { 5.0_f32 };
+        if elapsed >= lifetime {
+            self.state.notice = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(40));
+
+        let remaining_ratio = (1.0 - elapsed / lifetime).clamp(0.0, 1.0);
+        let slide_in = if theme::animations_enabled() {
+            let t = (elapsed / 0.20).clamp(0.0, 1.0);
+            1.0 - (1.0 - t).powi(3)
+        } else {
+            1.0
+        };
+        let fade_out = if theme::animations_enabled() && elapsed > lifetime - 0.35 {
+            ((lifetime - elapsed) / 0.35).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let alpha = slide_in * fade_out;
+
+        let season_visible = self
+            .state
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == stl_core::JobKind::SeasonInstall);
+        let downloads_visible = !self.core.download_tasks().is_empty();
+        let mut offset_y = -18.0_f32;
+        if season_visible {
+            offset_y -= 372.0;
+        }
+        if downloads_visible {
+            offset_y -= 132.0;
+        }
+        let offset_x = -18.0 + (1.0 - slide_in) * 24.0;
+        let accent_color = if is_error { theme::ERROR } else { theme::accent() };
         let mut dismiss = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, &notice.text);
-                dismiss = ui.small_button("Dismiss").clicked();
+
+        egui::Area::new(egui::Id::unique("global-toast-notice"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(offset_x, offset_y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame_resp = egui::Frame::new()
+                    .fill(theme::SURFACE.gamma_multiply(alpha.clamp(0.1, 1.0)))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        accent_color.gamma_multiply(0.55 * alpha),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.set_width(332.0);
+                        ui.horizontal(|row| {
+                            row.spacing_mut().item_spacing.x = 10.0;
+                            let dot_color = accent_color.gamma_multiply(alpha);
+                            let (dot_rect, _) = row.allocate_exact_size(
+                                egui::vec2(10.0, 10.0),
+                                egui::Sense::hover(),
+                            );
+                            row.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                            row.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&text)
+                                        .size(13.0)
+                                        .color(egui::Color32::from_rgb(240, 243, 248).gamma_multiply(alpha)),
+                                )
+                                .wrap(),
+                            );
+                            row.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |right| {
+                                    if right
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("×")
+                                                    .size(15.0)
+                                                    .color(theme::TEXT_MUTED.gamma_multiply(alpha)),
+                                            )
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .min_size(egui::vec2(22.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                // Subtle remaining-time progress line at the bottom of the toast.
+                let r = frame_resp.response.rect;
+                let bar_h = 2.5;
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 8.0, r.bottom() - bar_h - 1.0),
+                    egui::pos2(
+                        r.left() + 8.0 + (r.width() - 16.0) * remaining_ratio,
+                        r.bottom() - 1.0,
+                    ),
+                );
+                ui.painter().rect_filled(
+                    bar_rect,
+                    egui::CornerRadius::same(2),
+                    accent_color.gamma_multiply(0.85 * alpha),
+                );
             });
-        });
+
         if dismiss {
             self.state.notice = None;
         }
@@ -211,19 +376,16 @@ impl App {
                 if id.len() == 32 {
                     let sender = self.skin_tx.clone();
                     std::thread::spawn(move || {
-                        let result = reqwest::blocking::Client::builder()
-                            .timeout(Duration::from_secs(12))
-                            .user_agent("stlauncher/0.1.0")
-                            .build()
+                        let result = crate::catalog_images::shared_blocking_client()
                             .and_then(|client| {
                                 client
                                     .get(format!("https://mc-heads.net/avatar/{id}/64"))
-                                    .send()?
-                                    .error_for_status()?
-                                    .bytes()
-                            })
-                            .map(|bytes| bytes.to_vec())
-                            .map_err(|error| error.to_string());
+                                    .send()
+                                    .and_then(|r| r.error_for_status())
+                                    .and_then(|r| r.bytes())
+                                    .map(|bytes| bytes.to_vec())
+                                    .map_err(|error| error.to_string())
+                            });
                         let _ = sender.send((uuid, result));
                     });
                 }
@@ -290,170 +452,71 @@ impl App {
         });
     }
 
-    fn sync_catalog_icons(&mut self, ctx: &egui::Context) {
-        let mut assets: Vec<(String, String)> = Vec::new();
-
-        // Keep official loader artwork at the front of the queue: these four
-        // small brand assets are needed by filters and every version row.
-        if self.state.screen == Screen::Content || self.state.create_flow.is_some() {
-            assets.extend(LOADER_BRAND_ASSETS.iter().map(|(key, url)| ((*key).to_owned(), (*url).to_owned())));
-        }
-
-        // Prioritize the currently opened project's screenshots and images
-        // embedded in its description. URL-based texture keys let description
-        // images render inline even when the provider omits them from `gallery`.
-        if let (Some(project), Some(details)) = (
-            self.state.catalog_selected_project.as_ref(),
-            self.state.catalog_detail.as_ref(),
-        ) {
-            if details.provider == project.provider && details.project_id == project.project_id {
-                let body = if details.body.trim().is_empty() {
-                    project.description.as_str()
-                } else {
-                    details.body.as_str()
-                };
-                for url in screens::content::description_image_urls(body, project.provider) {
-                    assets.push((
-                        screens::content::description_image_texture_key(project, &url),
-                        url,
-                    ));
-                }
-                for image in &details.gallery {
-                    let url = screens::content::normalize_description_image_url(&image.url, project.provider)
-                        .unwrap_or_else(|| image.url.clone());
-                    let key = screens::content::description_image_texture_key(project, &url);
-                    assets.push((key, url));
-                }
-            }
-        }
-
-        for project in &self.state.catalog_results {
-            if let Some(url) = project.icon_url.as_ref() {
-                assets.push((
-                    format!("{}:{}", project.provider.as_str(), project.project_id),
-                    url.clone(),
-                ));
-            }
-        }
-
-        for (icon_key, url) in assets {
-            if self.catalog_icon_inflight.len() >= 6 {
-                break;
-            }
-            let retry_blocked = self.catalog_icon_retry_after
-                .get(&icon_key)
-                .is_some_and(|retry_at| *retry_at > Instant::now());
-            if !(catalog_image_url_allowed(&url) || is_official_loader_asset(&icon_key, &url))
-                || retry_blocked
-                || self.catalog_icon_textures.contains_key(&icon_key)
-                || !self.catalog_icon_requested.insert(icon_key.clone())
-            {
-                continue;
-            }
-            self.catalog_icon_inflight.insert(icon_key.clone());
-
-            let (id, url, sender, repaint) = (
-                icon_key,
-                url,
-                self.catalog_icon_tx.clone(),
-                ctx.clone(),
-            );
-            std::thread::spawn(move || {
-                let result = (|| -> std::result::Result<Vec<u8>, String> {
-                    let client = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(15))
-                        .user_agent("stlauncher/0.1.0")
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    let response = client
-                        .get(&url)
-                        .send()
-                        .map_err(|error| error.to_string())?
-                        .error_for_status()
-                        .map_err(|error| error.to_string())?;
-                    const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-                    if response.content_length().is_some_and(|length| length > MAX_IMAGE_BYTES) {
-                        return Err("image is too large".into());
-                    }
-                    let mut limited = response.take(MAX_IMAGE_BYTES + 1);
-                    let mut bytes = Vec::new();
-                    limited.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-                    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-                        return Err("image is too large".into());
-                    }
-                    Ok(bytes)
-                })();
-                let _ = sender.send((id, url, result));
-                repaint.request_repaint();
-            });
-        }
-
-        while let Ok((id, _url, result)) = self.catalog_icon_rx.try_recv() {
-            self.catalog_icon_inflight.remove(&id);
-            let bytes = match result {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    self.catalog_icon_requested.remove(&id);
-                    self.catalog_icon_retry_after.insert(id, Instant::now() + Duration::from_secs(30));
-                    continue;
-                }
-            };
-            let allow_animation = self.catalog_animated_images.len() < MAX_ANIMATED_CATALOG_IMAGES;
-            let (color, animation) = match decode_catalog_image(&bytes, &id, allow_animation) {
-                Ok(decoded) => decoded,
-                Err(_) => {
-                    self.catalog_icon_requested.remove(&id);
-                    self.catalog_icon_retry_after.insert(id, Instant::now() + Duration::from_secs(60));
-                    continue;
-                }
-            };
-            self.catalog_icon_retry_after.remove(&id);
-            if let Some(animation) = animation {
-                self.catalog_animated_images.insert(id.clone(), animation);
-            } else {
-                self.catalog_animated_images.remove(&id);
-            }
-            self.catalog_icon_textures.insert(
-                id.clone(),
-                ctx.load_texture(
-                    format!("catalog-image-{id}"),
-                    color,
-                    egui::TextureOptions::LINEAR,
-                ),
-            );
-        }
-    }
-
-    fn advance_catalog_animations(&mut self, ctx: &egui::Context) {
-        // Do not spend CPU/GPU time advancing animated catalog images while the
-        // user is on unrelated screens. The current frame remains cached.
-        if self.state.screen != Screen::Content {
+    fn show_download_progress(&self, ctx: &egui::Context) {
+        let tasks = self.core.download_tasks();
+        if tasks.is_empty() {
             return;
         }
+        // Counters are atomics updated by downloader worker tasks, so keep the
+        // floating panel refreshed while any transfer is in flight.
+        ctx.request_repaint_after(Duration::from_millis(120));
+        let is_russian = self.state.settings.language == "ru";
+        let season_panel_visible = self
+            .state
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == stl_core::JobKind::SeasonInstall);
+        // The dedicated season install panel is also anchored at bottom-right.
+        // Keep ordinary download tasks visible above it when both are present.
+        let panel_offset_y = if season_panel_visible { -390.0 } else { -18.0 };
 
-        let now = Instant::now();
-        let mut next_repaint: Option<Duration> = None;
-        for (key, animation) in &mut self.catalog_animated_images {
-            if now >= animation.next_frame_at {
-                let mut advances = 0;
-                while now >= animation.next_frame_at && advances < MAX_GIF_FRAMES {
-                    animation.frame_index = (animation.frame_index + 1) % animation.frames.len();
-                    animation.next_frame_at += animation.frames[animation.frame_index].1;
-                    advances += 1;
-                }
-                if let (Some(texture), Some((frame, _))) = (
-                    self.catalog_icon_textures.get_mut(key),
-                    animation.frames.get(animation.frame_index),
-                ) {
-                    texture.set(frame.clone(), egui::TextureOptions::LINEAR);
-                }
-            }
-            let remaining = animation.next_frame_at.saturating_duration_since(now);
-            next_repaint = Some(next_repaint.map_or(remaining, |current| current.min(remaining)));
-        }
-        if let Some(delay) = next_repaint {
-            ctx.request_repaint_after(delay.max(Duration::from_millis(16)));
-        }
+        egui::Area::new(egui::Id::unique("global-download-progress"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, panel_offset_y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::same(13))
+                    .show(ui, |ui| {
+                        ui.set_width(350.0);
+                        ui.horizontal(|ui| {
+                            ui.heading(if is_russian { "Загрузки" } else { "Downloads" });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(tasks.len().to_string()).weak());
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                for task in &tasks {
+                                    let is_import = task.title.starts_with("Importing ");
+                                    ui.label(egui::RichText::new(&task.title).strong());
+                                    draw_progress_row(
+                                        ui,
+                                        match (is_russian, is_import) {
+                                            (true, true) => "Копирование инстанций",
+                                            (true, false) => "Загрузка файлов",
+                                            (false, true) => "Copying instances",
+                                            (false, false) => "Downloading files",
+                                        },
+                                        &task.progress,
+                                        !is_import,
+                                        false,
+                                        if is_import {
+                                            if is_russian { "инстанций" } else { "instances" }
+                                        } else if is_russian {
+                                            "файлов"
+                                        } else {
+                                            "files"
+                                        },
+                                        false,
+                                        is_russian,
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+            });
     }
 
     fn show_season_progress(&mut self, ctx: &egui::Context) {
@@ -692,12 +755,15 @@ fn draw_progress_row(
     } else if per_item_bytes && files_total > 0 && bytes_total > 0 {
         let current_item = (bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0);
         Some(((files_done as f32 + current_item) / files_total as f32).clamp(0.0, 1.0))
-    } else if !per_item_bytes && bytes_total > 0 {
+    } else if bytes_total > 0 {
         Some((bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0))
+    } else if files_total > 0 {
+        // Many metadata/CDN downloads do not publish a file size. In that case,
+        // keep the bar useful by tracking completed files instead of showing an
+        // endless indeterminate spinner while the file counter is advancing.
+        Some((files_done as f32 / files_total as f32).clamp(0.0, 1.0))
     } else if active {
         None
-    } else if files_total > 0 {
-        Some((files_done as f32 / files_total as f32).clamp(0.0, 1.0))
     } else {
         None
     };
@@ -755,157 +821,10 @@ enum SidebarGlyph {
 }
 
 #[derive(Clone, Copy)]
-enum ProfileAction {
-    SignIn,
-    SignOut,
-}
-
-#[derive(Clone, Copy)]
 enum WindowControl {
     Minimize,
     Maximize,
     Close,
-}
-
-fn decode_catalog_image(
-    bytes: &[u8],
-    key: &str,
-    allow_animation: bool,
-) -> std::result::Result<(egui::ColorImage, Option<AnimatedCatalogImage>), String> {
-    if image::guess_format(bytes).ok() == Some(image::ImageFormat::Gif) {
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-            .map_err(|error| error.to_string())?;
-        let (width, height) = decoder.dimensions();
-        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_GIF_PIXELS {
-            return Err("GIF dimensions are too large".into());
-        }
-
-        let frame_limit = if allow_animation { MAX_GIF_FRAMES } else { 1 };
-        let mut frames = Vec::with_capacity(frame_limit);
-        for decoded in decoder.into_frames().take(frame_limit) {
-            let frame = match decoded {
-                Ok(frame) => frame,
-                // If a later animation frame is malformed, keep the good
-                // frames already decoded instead of leaving the project icon blank.
-                Err(_) if !frames.is_empty() => break,
-                Err(error) => return Err(error.to_string()),
-            };
-            let (numerator, denominator) = frame.delay().numer_denom_ms();
-            let delay_ms = (numerator as u64 / denominator.max(1) as u64).clamp(60, 1000);
-            let rgba = prepare_catalog_rgba(
-                image::DynamicImage::ImageRgba8(frame.into_buffer()),
-                key,
-                true,
-            );
-            frames.push((rgba_to_color_image(rgba), Duration::from_millis(delay_ms)));
-        }
-        if frames.len() > 1 {
-            let initial = frames[0].0.clone();
-            let next_frame_at = Instant::now() + frames[0].1;
-            return Ok((
-                initial,
-                Some(AnimatedCatalogImage {
-                    frames,
-                    frame_index: 0,
-                    next_frame_at,
-                }),
-            ));
-        }
-        if let Some((image, _)) = frames.into_iter().next() {
-            return Ok((image, None));
-        }
-        return Err("GIF contains no frames".into());
-    }
-
-    let decoded = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    if decoded.width() == 0
-        || decoded.height() == 0
-        || u64::from(decoded.width()) * u64::from(decoded.height()) > MAX_GIF_PIXELS
-    {
-        return Err("image dimensions are too large".into());
-    }
-    let rgba = prepare_catalog_rgba(decoded, key, false);
-    Ok((rgba_to_color_image(rgba), None))
-}
-
-fn prepare_catalog_rgba(
-    image: image::DynamicImage,
-    key: &str,
-    animation_frame: bool,
-) -> image::RgbaImage {
-    let mut rgba = if key.starts_with("loader:") {
-        image.to_rgba8()
-    } else if key.starts_with("gallery:") && animation_frame {
-        // Keep animated screenshots light enough to update smoothly every frame.
-        image
-            .resize(480, 320, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    } else if key.starts_with("gallery:") {
-        image
-            .resize(1280, 960, image::imageops::FilterType::Lanczos3)
-            .to_rgba8()
-    } else {
-        image
-            .resize_to_fill(128, 128, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    };
-    if !key.starts_with("loader:") && !key.starts_with("gallery:") {
-        round_icon_corners(&mut rgba);
-    }
-    rgba
-}
-
-fn rgba_to_color_image(rgba: image::RgbaImage) -> egui::ColorImage {
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-}
-
-fn is_official_loader_asset(key: &str, url: &str) -> bool {
-    LOADER_BRAND_ASSETS
-        .iter()
-        .any(|(known_key, known_url)| *known_key == key && *known_url == url)
-}
-
-fn catalog_image_url_allowed(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || parsed.username() != "" || parsed.password().is_some() {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    host == "cdn.modrinth.com"
-        || host.ends_with(".modrinth.com")
-        || host == "forgecdn.net"
-        || host.ends_with(".forgecdn.net")
-        || host == "curseforge.com"
-        || host.ends_with(".curseforge.com")
-}
-
-fn round_icon_corners(image: &mut image::RgbaImage) {
-    let width = image.width() as f32;
-    let height = image.height() as f32;
-    let radius = width.min(height) * 0.18;
-
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let cx = px.clamp(radius, width - radius);
-            let cy = py.clamp(radius, height - radius);
-            let in_corner = (px < radius || px > width - radius)
-                && (py < radius || py > height - radius);
-
-            if in_corner {
-                let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
-                let pixel = image.get_pixel_mut(x, y);
-                pixel[3] = (pixel[3] as f32 * coverage) as u8;
-            }
-        }
-    }
 }
 
 fn paint_sidebar_glyph(
@@ -1011,26 +930,56 @@ fn sidebar_icon_button(
     label: &str,
     selected: bool,
     glyph: SidebarGlyph,
+    expanded: bool,
+    sidebar_width: f32,
 ) -> egui::Response {
-    let size = egui::vec2(SIDEBAR_ICON_SIZE, SIDEBAR_ICON_SIZE);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if selected {
-        theme::accent().gamma_multiply(0.22)
-    } else if response.hovered() {
-        theme::SURFACE_HI
+    // Always allocate the full rail width, but keep the icon in the fixed
+    // left-hand slot. Expanding the rail only reveals the label area; it must
+    // never change the icon's horizontal origin.
+    let row_width = sidebar_width.max(SIDEBAR_ICON_SIZE);
+    let (row_rect, response) = ui.allocate_exact_size(
+        egui::vec2(row_width, SIDEBAR_ICON_SIZE),
+        egui::Sense::click(),
+    );
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(row_rect.left(), row_rect.top()),
+        egui::vec2(SIDEBAR_ICON_SIZE, SIDEBAR_ICON_SIZE),
+    );
+    let hover_t = theme::anim_bool(ui.ctx(), response.id.with("hover"), response.hovered(), 0.14);
+    let sel_t = theme::anim_bool(ui.ctx(), response.id.with("sel"), selected, 0.16);
+    let fill = if sel_t > 0.01 {
+        theme::accent().gamma_multiply(0.22 * sel_t)
+    } else if hover_t > 0.01 {
+        theme::SURFACE_HI.gamma_multiply(hover_t)
     } else {
         egui::Color32::TRANSPARENT
     };
-    let color = if selected || response.hovered() {
-        theme::accent()
-    } else {
-        UI_MUTED
-    };
-
-    ui.painter()
-        .circle_filled(rect.center(), SIDEBAR_ICON_SIZE * 0.46, fill);
-    paint_sidebar_glyph(ui.painter(), rect, glyph, color);
-
+    let active_t = hover_t.max(sel_t);
+    let color = egui::Color32::from_rgb(
+        (UI_MUTED.r() as f32 + (theme::accent().r() as f32 - UI_MUTED.r() as f32) * active_t) as u8,
+        (UI_MUTED.g() as f32 + (theme::accent().g() as f32 - UI_MUTED.g() as f32) * active_t) as u8,
+        (UI_MUTED.b() as f32 + (theme::accent().b() as f32 - UI_MUTED.b() as f32) * active_t) as u8,
+    );
+    ui.painter().rect_filled(row_rect, egui::CornerRadius::same(9), fill);
+    if sel_t > 0.02 {
+        let bar_h = 20.0 * sel_t;
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(row_rect.left() + 1.5, row_rect.center().y),
+            egui::vec2(3.0, bar_h),
+        );
+        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), theme::accent());
+    }
+    ui.painter().circle_filled(icon_rect.center(), SIDEBAR_ICON_SIZE * 0.46, fill);
+    paint_sidebar_glyph(ui.painter(), icon_rect, glyph, color);
+    if expanded {
+        ui.painter().text(
+            egui::pos2(icon_rect.right() + 10.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            if selected { theme::accent() } else { UI_MUTED },
+        );
+    }
     response.on_hover_text(label)
 }
 
@@ -1159,7 +1108,7 @@ fn draw_sidebar_instance_placeholder(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().line_segment([center, bottom], stroke);
 }
 
-fn profile_avatar(
+pub(crate) fn profile_avatar(
     ui: &mut egui::Ui,
     skin: Option<&egui::TextureHandle>,
     size: f32,
@@ -1362,7 +1311,7 @@ fn handle_window_resize(ui: &mut egui::Ui) {
     ];
 
     for (index, (direction, handle_rect)) in handles.into_iter().enumerate() {
-        let handle_id = ui.scope_id().with(("stlauncher-window-resize", index));
+        let handle_id = ui.scope_id().with(("blaze-window-resize", index));
         let response = ui.interact(handle_rect, handle_id, egui::Sense::drag());
         if response.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx()
@@ -1371,48 +1320,9 @@ fn handle_window_resize(ui: &mut egui::Ui) {
     }
 }
 
-fn profile_control(
-    ui: &mut egui::Ui,
-    state: &State,
-    skin: Option<&egui::TextureHandle>,
-) -> Option<ProfileAction> {
+fn sidebar(ui: &mut egui::Ui, state: &State, sidebar_width: f32) -> Option<SidebarAction> {
     let mut action = None;
-    let russian = state.settings.language == "ru";
-    egui::Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-        .corner_radius(egui::CornerRadius::same(18))
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                profile_avatar(ui, skin, 34.0);
-
-                match &state.account {
-                    Account::SignedIn { name, .. } => {
-                        ui.menu_button(egui::RichText::new(name).strong(), |ui| {
-                            let sign_out_label = if russian { "Выйти" } else { "Sign out" };
-                            if ui.button(sign_out_label).clicked() {
-                                action = Some(ProfileAction::SignOut);
-                                ui.close();
-                            }
-                        });
-                    }
-                    _ => {
-                        let sign_in_label = if russian { "Войти" } else { "Sign in" };
-                        if ui.button(egui::RichText::new(sign_in_label).strong()).clicked() {
-                            action = Some(ProfileAction::SignIn);
-                        }
-                    }
-                }
-            });
-        });
-
-    action
-}
-
-fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
-    let mut action = None;
-    let sidebar_width = SIDEBAR_ICON_SIZE;
+    let expanded = sidebar_width >= 150.0;
     let sidebar_height = ui.available_height();
 
     ui.set_min_width(sidebar_width);
@@ -1420,7 +1330,7 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
 
     ui.allocate_ui_with_layout(
         egui::vec2(sidebar_width, sidebar_height),
-        egui::Layout::top_down(egui::Align::Center),
+        egui::Layout::top_down(egui::Align::Min),
         |rail| {
             rail.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
@@ -1435,6 +1345,8 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
                 home_label,
                 state.screen == Screen::Instances,
                 SidebarGlyph::Home,
+                expanded,
+                sidebar_width,
             )
             .clicked()
             {
@@ -1448,6 +1360,8 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
                 "Content",
                 state.screen == Screen::Content,
                 SidebarGlyph::Content,
+                expanded,
+                sidebar_width,
             )
             .clicked()
             {
@@ -1465,33 +1379,49 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
 
             rail.allocate_ui_with_layout(
                 egui::vec2(sidebar_width, instances_height),
-                egui::Layout::top_down(egui::Align::Center),
+                egui::Layout::top_down(egui::Align::Min),
                 |list_ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("sidebar-instance-icons")
                         .max_height(instances_height)
                         .auto_shrink([false, false])
                         .show(list_ui, |list_ui| {
-                            list_ui.vertical_centered(|list_ui| {
+                            // Keep the instance icon column anchored to the same
+                            // left edge as Home and Content while the rail grows.
+                            list_ui.vertical(|list_ui| {
                                 for instance in &state.instances {
                                     let selected = state.screen == Screen::InstanceDetails
                                         && state.selected_instance.as_deref()
                                             == Some(instance.id.as_str());
 
-                                    if sidebar_instance_icon(
-                                        list_ui,
-                                        instance,
-                                        SIDEBAR_ICON_SIZE,
-                                        selected,
-                                    )
-                                    .clicked()
-                                    {
-                                        action = Some(SidebarAction::SelectInstance(
-                                            instance.id.clone(),
-                                        ));
+                                    let mut clicked = false;
+                                    list_ui.horizontal(|item_row| {
+                                        item_row.spacing_mut().item_spacing.x = 10.0;
+                                        clicked = sidebar_instance_icon(
+                                            item_row,
+                                            instance,
+                                            SIDEBAR_ICON_SIZE,
+                                            selected,
+                                        ).clicked();
+                                        if expanded {
+                                            let name = item_row.add_sized(
+                                                [ (sidebar_width - SIDEBAR_ICON_SIZE - 10.0).max(40.0), SIDEBAR_ICON_SIZE ],
+                                                egui::Label::new(
+                                                    if selected {
+                                                        egui::RichText::new(&instance.name).color(theme::accent()).strong()
+                                                    } else {
+                                                        egui::RichText::new(&instance.name).color(UI_MUTED)
+                                                    }
+                                                ).truncate().sense(egui::Sense::click()),
+                                            );
+                                            clicked |= name.clicked();
+                                            name.on_hover_text(&instance.name);
+                                        }
+                                    });
+                                    if clicked {
+                                        action = Some(SidebarAction::SelectInstance(instance.id.clone()));
                                     }
-
-                                    list_ui.add_space(SIDEBAR_ITEM_GAP);
+                                    list_ui.add_space(SIDEBAR_ITEM_GAP + 3.0);
                                 }
 
                                 let add_label = if state.settings.language == "ru" {
@@ -1505,6 +1435,8 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
                                     add_label,
                                     false,
                                     SidebarGlyph::Add,
+                                    expanded,
+                                    sidebar_width,
                                 )
                                 .clicked()
                                 {
@@ -1528,6 +1460,8 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
                 settings_label,
                 state.settings_open,
                 SidebarGlyph::Settings,
+                expanded,
+                sidebar_width,
             )
             .clicked()
             {
@@ -1540,6 +1474,78 @@ fn sidebar(ui: &mut egui::Ui, state: &State) -> Option<SidebarAction> {
     );
 
     action
+}
+
+fn paint_blaze_mark(painter: &egui::Painter, rect: egui::Rect, accent: egui::Color32) {
+    let rounding = egui::CornerRadius::same((rect.width() * 0.24).round() as u8);
+    let gold = egui::Color32::from_rgb(255, 204, 64);
+    let deep_orange = egui::Color32::from_rgb(214, 88, 18);
+    let eye_glow = egui::Color32::from_rgb(255, 246, 173);
+
+    // Emblem backdrop with warm amber gradient border.
+    painter.rect_filled(rect, rounding, egui::Color32::from_rgb(36, 22, 12));
+    painter.rect_filled(rect, rounding, accent.gamma_multiply(0.18));
+    painter.rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new((rect.width() * 0.045).clamp(1.0, 2.2), accent.gamma_multiply(0.75)),
+        egui::StrokeKind::Inside,
+    );
+
+    let s = rect.width() / 32.0;
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+
+    // Outer floating Blaze rods (shorter, fiery deep orange).
+    for dir in [-1.0_f32, 1.0_f32] {
+        let rod = egui::Rect::from_center_size(
+            egui::pos2(cx + dir * 10.6 * s, cy + 2.2 * s),
+            egui::vec2(2.6 * s, 9.6 * s),
+        );
+        painter.rect_filled(rod, egui::CornerRadius::same((1.2 * s).max(1.0) as u8), deep_orange);
+    }
+
+    // Inner floating Blaze rods (taller, blazing gold-orange).
+    for dir in [-1.0_f32, 1.0_f32] {
+        let rod = egui::Rect::from_center_size(
+            egui::pos2(cx + dir * 7.2 * s, cy - 0.8 * s),
+            egui::vec2(2.6 * s, 13.0 * s),
+        );
+        painter.rect_filled(rod, egui::CornerRadius::same((1.2 * s).max(1.0) as u8), gold);
+    }
+
+    // Minimalist Minecraft Blaze (Ifrit) head core.
+    let head = egui::Rect::from_center_size(
+        egui::pos2(cx, cy - 0.2 * s),
+        egui::vec2(10.6 * s, 10.6 * s),
+    );
+    painter.rect_filled(head, egui::CornerRadius::same((2.0 * s).max(1.0) as u8), accent);
+
+    // Top golden highlight band on the Blaze head.
+    let crown = egui::Rect::from_min_size(head.min, egui::vec2(head.width(), 3.2 * s));
+    painter.rect_filled(crown, egui::CornerRadius::same((1.6 * s).max(1.0) as u8), gold);
+
+    // Subtle dark brow + glowing yellow Blaze eyes.
+    let brow = egui::Rect::from_center_size(
+        egui::pos2(cx, cy + 0.6 * s),
+        egui::vec2(head.width() - 1.4 * s, 2.8 * s),
+    );
+    painter.rect_filled(brow, egui::CornerRadius::ZERO, egui::Color32::from_rgb(48, 22, 8));
+    for dir in [-1.0_f32, 1.0_f32] {
+        let eye = egui::Rect::from_center_size(
+            egui::pos2(cx + dir * 2.5 * s, cy + 0.6 * s),
+            egui::vec2(2.7 * s, 2.0 * s),
+        );
+        painter.rect_filled(eye, egui::CornerRadius::same(1), eye_glow);
+    }
+
+    // Bottom ember chevron (subtle nod to "Blazing Fast").
+    let ember = vec![
+        egui::pos2(cx - 2.2 * s, head.bottom() + 2.0 * s),
+        egui::pos2(cx + 2.2 * s, head.bottom() + 2.0 * s),
+        egui::pos2(cx, head.bottom() + 5.2 * s),
+    ];
+    painter.add(egui::Shape::convex_polygon(ember, gold, egui::Stroke::NONE));
 }
 
 impl eframe::App for App {
@@ -1571,6 +1577,7 @@ impl eframe::App for App {
             };
             self.state.apply(event);
             theme::set_accent_rgb(self.state.settings.accent_color);
+            theme::set_animations_enabled(self.state.settings.animations_enabled);
             if let Some(instance_id) = saved_instance
                 && let Some(request) = self.state.catalog_pending_install.take()
             {
@@ -1592,8 +1599,11 @@ impl eframe::App for App {
         self.record_playtime(false);
         self.sync_skin(ctx);
         self.sync_catalog_search(ctx);
-        self.sync_catalog_icons(ctx);
-        self.advance_catalog_animations(ctx);
+        self.catalog_images.sync(ctx, &self.state);
+        self.catalog_images.advance_animations(ctx, &self.state);
+        if self.startup_screen_visible() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         if self.state.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.active_playtime.is_some() {
@@ -1605,21 +1615,30 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         handle_window_resize(ui);
 
-        // Apply the stock dark theme consistently on every frame.
-        let mut style = self.base_style.clone();
-        style.spacing.item_spacing = egui::vec2(12.0, 12.0);
-        style.spacing.button_padding = egui::vec2(15.0, 9.0);
-        style.spacing.interact_size.y = 36.0;
-        style.visuals.selection.bg_fill = theme::accent().gamma_multiply(0.50);
-        style.visuals.selection.stroke = egui::Stroke::new(1.0, theme::accent());
-        style.visuals.widgets.active.bg_fill = theme::accent().gamma_multiply(0.28);
-        ctx.set_style_of(egui::Theme::Dark, style);
+        // Rebuild the dark theme style only when the accent color changes.
+        let current_accent = theme::accent_rgb();
+        if self.applied_accent != Some(current_accent) {
+            let mut style = self.base_style.clone();
+            style.spacing.item_spacing = egui::vec2(12.0, 12.0);
+            style.spacing.button_padding = egui::vec2(15.0, 9.0);
+            style.spacing.interact_size.y = 36.0;
+            style.visuals.selection.bg_fill = theme::accent().gamma_multiply(0.50);
+            style.visuals.selection.stroke = egui::Stroke::new(1.0, theme::accent());
+            style.visuals.widgets.active.bg_fill = theme::accent().gamma_multiply(0.28);
+            ctx.set_style_of(egui::Theme::Dark, style);
+            self.applied_accent = Some(current_accent);
+        }
+
+        if self.startup_screen_visible() {
+            self.draw_startup_screen(ui);
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
 
         let available_width = ui.available_width();
         let available_height = ui.available_height();
-        let topbar_height = 54.0;
+        let topbar_height = 60.0;
         let body_height = (available_height - topbar_height - 1.0).max(0.0);
-        let mut profile_action = None;
 
         // The brand is a window header, not part of the navigation sidebar.
         ui.allocate_ui_with_layout(
@@ -1627,7 +1646,7 @@ impl eframe::App for App {
             egui::Layout::left_to_right(egui::Align::Center),
             |topbar| {
                 let drag_rect = topbar.max_rect().shrink2(egui::vec2(12.0, 12.0));
-                let drag_id = topbar.scope_id().with("stlauncher-window-titlebar");
+                let drag_id = topbar.scope_id().with("blaze-window-titlebar");
                 let drag_response = topbar.interact(
                     drag_rect,
                     drag_id,
@@ -1647,79 +1666,91 @@ impl eframe::App for App {
 
                 egui::Frame::new()
                     .fill(theme::SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(topbar, |topbar| {
                         topbar.horizontal(|header| {
+                            header.spacing_mut().item_spacing.x = 11.0;
                             let (logo_rect, _) = header.allocate_exact_size(
-                                egui::vec2(25.0, 25.0),
+                                egui::vec2(34.0, 34.0),
                                 egui::Sense::hover(),
                             );
-                            header.painter().rect_filled(
-                                logo_rect,
-                                egui::CornerRadius::same(7),
-                                theme::accent().gamma_multiply(0.22),
-                            );
-
-                            let stroke = egui::Stroke::new(1.8, theme::accent());
-                            header.painter().line_segment(
-                                [
-                                    egui::pos2(logo_rect.left() + 7.0, logo_rect.top() + 7.0),
-                                    egui::pos2(logo_rect.right() - 7.0, logo_rect.top() + 7.0),
-                                ],
-                                stroke,
-                            );
-                            header.painter().line_segment(
-                                [
-                                    egui::pos2(logo_rect.left() + 7.0, logo_rect.top() + 7.0),
-                                    egui::pos2(logo_rect.left() + 7.0, logo_rect.center().y),
-                                ],
-                                stroke,
-                            );
-                            header.painter().line_segment(
-                                [
-                                    egui::pos2(logo_rect.left() + 7.0, logo_rect.center().y),
-                                    egui::pos2(logo_rect.right() - 7.0, logo_rect.center().y),
-                                ],
-                                stroke,
-                            );
-                            header.painter().line_segment(
-                                [
-                                    egui::pos2(logo_rect.left() + 7.0, logo_rect.bottom() - 7.0),
-                                    egui::pos2(logo_rect.right() - 7.0, logo_rect.bottom() - 7.0),
-                                ],
-                                stroke,
-                            );
-                            header.label(
-                                egui::RichText::new("STLauncher")
-                                    .strong()
-                                    .size(16.0),
-                            );
+                            paint_blaze_mark(header.painter(), logo_rect, theme::accent());
+                            header.horizontal(|wordmark| {
+                                wordmark.spacing_mut().item_spacing.x = 6.0;
+                                wordmark.label(
+                                    egui::RichText::new("BLAZE")
+                                        .strong()
+                                        .size(21.0)
+                                        .color(egui::Color32::from_rgb(255, 246, 232)),
+                                );
+                                wordmark.label(
+                                    egui::RichText::new("LAUNCHER")
+                                        .strong()
+                                        .size(10.0)
+                                        .color(theme::accent()),
+                                );
+                                egui::Frame::new()
+                                    .fill(theme::SURFACE_HI.gamma_multiply(0.7))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(wordmark, |badge| {
+                                        badge.label(
+                                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                                .size(10.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                            });
 
                             header.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |header| {
                                     window_controls(header);
-                                    header.add_space(10.0);
-                                    profile_action = profile_control(
-                                        header,
-                                        &self.state,
-                                        self.skin_texture.as_ref().map(|(_, texture)| texture),
-                                    );
                                     header.add_space(12.0);
 
                                     if let Some(running) = &self.state.running {
-                                        header.label(
-                                            egui::RichText::new(format!(
-                                                "Running - {}",
-                                                self.state.instance_name(running)
+                                        egui::Frame::new()
+                                            .fill(theme::accent().gamma_multiply(0.14))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                theme::accent().gamma_multiply(0.35),
                                             ))
-                                            .color(theme::accent()),
-                                        );
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(10, 4))
+                                            .show(header, |pill| {
+                                                pill.label(
+                                                    egui::RichText::new(format!(
+                                                        "● Running · {}",
+                                                        self.state.instance_name(running)
+                                                    ))
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(theme::accent()),
+                                                );
+                                            });
                                     } else if self.state.busy() {
-                                        header.label(
-                                            egui::RichText::new("Installing...")
-                                                .color(theme::WARNING),
-                                        );
+                                        egui::Frame::new()
+                                            .fill(theme::WARNING.gamma_multiply(0.14))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                theme::WARNING.gamma_multiply(0.35),
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(10, 4))
+                                            .show(header, |pill| {
+                                                pill.label(
+                                                    egui::RichText::new(
+                                                        if self.state.settings.language == "ru" {
+                                                            "● Установка…"
+                                                        } else {
+                                                            "● Installing…"
+                                                        },
+                                                    )
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(theme::WARNING),
+                                                );
+                                            });
                                     }
                                 },
                             );
@@ -1728,12 +1759,6 @@ impl eframe::App for App {
             },
         );
 
-        match profile_action {
-            Some(ProfileAction::SignIn) => self.state.screen = Screen::SignIn,
-            Some(ProfileAction::SignOut) => self.core.send(Command::SignOut),
-            None => {}
-        }
-
         // The narrow icon rail starts below the brand header.
         ui.allocate_ui_with_layout(
             egui::vec2(available_width, body_height),
@@ -1741,23 +1766,77 @@ impl eframe::App for App {
             |root| {
                 root.spacing_mut().item_spacing.x = 0.0;
 
+                // `sidebar_width` is the complete visible rail width, including
+                // its 12 px inner margins. The workspace begins immediately after
+                // the resize grip, so no hidden width compensation is needed.
+                let max_sidebar_width = (available_width - 420.0).clamp(64.0, 320.0);
+                self.sidebar_width = self.sidebar_width.clamp(64.0, max_sidebar_width);
+                let sidebar_inner_width = (self.sidebar_width - 24.0).max(40.0);
                 let sidebar_response = root.allocate_ui_with_layout(
-                    egui::vec2(SIDEBAR_WIDTH, body_height),
+                    egui::vec2(self.sidebar_width, body_height),
                     egui::Layout::top_down(egui::Align::Center),
                     |sidebar_ui| {
                         egui::Frame::new()
                             .fill(theme::SIDEBAR)
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(sidebar_ui, |sidebar_content| {
-                                sidebar(sidebar_content, &self.state)
+                                sidebar(sidebar_content, &self.state, sidebar_inner_width)
                             })
                             .inner
                     },
                 );
 
+                // A wide, stable drag target with a thin visual separator. The
+                // initial pointer position is captured once, avoiding jumps while
+                // the handle itself moves as the rail grows or shrinks.
+                let (resize_rect, resize_response) = root.allocate_exact_size(
+                    egui::vec2(10.0, body_height),
+                    egui::Sense::click_and_drag(),
+                );
+                if resize_response.drag_started() {
+                    if let Some(pointer) = resize_response.interact_pointer_pos() {
+                        self.sidebar_drag_start = Some((self.sidebar_width, pointer.x));
+                    }
+                }
+                if resize_response.dragged() {
+                    if let (Some((start_width, start_x)), Some(pointer)) = (
+                        self.sidebar_drag_start,
+                        resize_response.interact_pointer_pos(),
+                    ) {
+                        self.sidebar_width =
+                            (start_width + pointer.x - start_x).clamp(64.0, max_sidebar_width);
+                        root.ctx().request_repaint();
+                    }
+                }
+                if resize_response.drag_stopped() {
+                    self.sidebar_drag_start = None;
+                }
+                root.painter().rect_filled(
+                    egui::Rect::from_center_size(
+                        resize_rect.center(),
+                        egui::vec2(1.5, (body_height - 16.0).max(0.0)),
+                    ),
+                    egui::CornerRadius::same(1),
+                    if resize_response.hovered() || resize_response.dragged() {
+                        theme::accent()
+                    } else {
+                        egui::Color32::from_rgb(43, 76, 59)
+                    },
+                );
+                resize_response
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text("Drag to resize sidebar");
+
                 if let Some(action) = sidebar_response.inner {
                     match action {
-                        SidebarAction::Screen(screen) => self.state.screen = screen,
+                        SidebarAction::Screen(screen) => {
+                            if self.state.catalog_return_screen.is_some() {
+                                self.state.catalog_return_screen = None;
+                                self.state.catalog_local_icon_path = None;
+                                self.state.catalog_selected_project = None;
+                            }
+                            self.state.screen = screen;
+                        }
                         SidebarAction::Settings => {
                             if !self.state.settings_open {
                                 self.state.settings_snapshot = Some(self.state.settings.clone());
@@ -1765,6 +1844,11 @@ impl eframe::App for App {
                             self.state.settings_open = true;
                         }
                         SidebarAction::SelectInstance(id) => {
+                            self.state.catalog_return_screen = None;
+                            self.state.catalog_local_icon_path = None;
+                            if self.state.catalog_selected_project.is_some() {
+                                self.state.catalog_selected_project = None;
+                            }
                             self.state.selected_instance = Some(id.clone());
                             self.state.selected_content_files.clear();
                             self.state.content_tab = "mods".into();
@@ -1779,25 +1863,57 @@ impl eframe::App for App {
                     }
                 }
 
-                // One thin divider separates the icon rail from the workspace.
-                let (divider_rect, _) = root.allocate_exact_size(
-                    egui::vec2(1.0, body_height),
-                    egui::Sense::hover(),
-                );
-                root.painter().rect_filled(
-                    divider_rect.shrink2(egui::vec2(0.0, 8.0)),
-                    egui::CornerRadius::same(1),
-                    egui::Color32::from_rgb(43, 76, 59),
-                );
-
                 let content_width = root.available_width();
                 root.allocate_ui_with_layout(
                     egui::vec2(content_width, body_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |content| {
+                        let prev_screen_id = egui::Id::unique("blaze-last-screen");
+                        let switch_time_id = egui::Id::unique("blaze-screen-switch-time");
+                        let screen_idx = match self.state.screen {
+                            Screen::Instances => 0_u8,
+                            Screen::InstanceDetails => 1,
+                            Screen::Content => 2,
+                            Screen::SignIn => 3,
+                            Screen::Editor => 4,
+                            Screen::Log => 5,
+                        };
+                        let now = content.ctx().input(|i| i.time);
+                        let (last_idx, start) = content.ctx().data(|d| {
+                            (
+                                d.get_temp::<u8>(prev_screen_id),
+                                d.get_temp::<f64>(switch_time_id).unwrap_or(now),
+                            )
+                        });
+                        let start = if last_idx != Some(screen_idx) {
+                            content.ctx().data_mut(|d| {
+                                d.insert_temp(prev_screen_id, screen_idx);
+                                d.insert_temp(switch_time_id, now);
+                            });
+                            now
+                        } else {
+                            start
+                        };
+                        let top_pad = if theme::animations_enabled() {
+                            let elapsed = (now - start) as f32;
+                            let t = (elapsed / 0.16).clamp(0.0, 1.0);
+                            if t < 1.0 {
+                                content.ctx().request_repaint();
+                            }
+                            let ease_out = 1.0 - (1.0 - t).powi(3);
+                            (1.0 - ease_out) * 8.0
+                        } else {
+                            0.0
+                        };
+
                         egui::Frame::new()
                             .fill(egui::Color32::TRANSPARENT)
-                            .inner_margin(egui::Margin::symmetric(22, 18))
+                            .inner_margin(egui::Margin {
+                                left: 22,
+                                right: 22,
+                                top: (18.0 + top_pad).round() as i8,
+                                bottom: 18,
+                            })
                             .show(content, |content| {
                                 let screen_has_own_header = matches!(
                                     self.state.screen,
@@ -1805,16 +1921,14 @@ impl eframe::App for App {
                                 );
                                 if !screen_has_own_header {
                                     content.heading(self.title());
-                                }
-                                self.notice(content);
-                                if !screen_has_own_header {
                                     content.separator();
                                 }
 
-                                let (state, core, catalog_icons) = (
+                                let (state, core, catalog_icons, description_blocks) = (
                                     &mut self.state,
                                     &self.core,
-                                    &self.catalog_icon_textures,
+                                    &self.catalog_images.textures,
+                                    &self.catalog_images.description_blocks,
                                 );
                                 match state.screen {
                                     Screen::SignIn => screens::sign_in::show(content, state, core),
@@ -1827,6 +1941,7 @@ impl eframe::App for App {
                                             state,
                                             core,
                                             catalog_icons,
+                                            description_blocks,
                                         )
                                     }
                                     Screen::InstanceDetails => {
@@ -1834,7 +1949,6 @@ impl eframe::App for App {
                                     }
                                     Screen::Editor => screens::editor::show(content, state, core),
                                     Screen::Log => screens::log::show(content, state, core),
-                                    Screen::Settings => {}
                                 }
                             });
                     },
@@ -1846,11 +1960,18 @@ impl eframe::App for App {
             &ctx,
             &mut self.state,
             &self.core,
-            &self.catalog_icon_textures,
+            &self.catalog_images.textures,
         );
-        screens::settings::show_modal(&ctx, &mut self.state, &self.core);
+        screens::settings::show_modal(
+            &ctx,
+            &mut self.state,
+            &self.core,
+            self.skin_texture.as_ref().map(|(_, texture)| texture),
+        );
 
         self.show_season_progress(&ctx);
+        self.show_download_progress(&ctx);
+        self.show_toast_notice(&ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1863,3 +1984,4 @@ impl eframe::App for App {
         self.core.send(Command::CancelJob);
     }
 }
+

@@ -1,13 +1,33 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
-const DEFAULT_ACCENT: u32 = (38 << 16) | (211 << 8) | 123;
+// Blaze signature yellow-orange (#FF9224).
+const DEFAULT_ACCENT: u32 = (255 << 16) | (146 << 8) | 36;
 static ACCENT_RGB: AtomicU32 = AtomicU32::new(DEFAULT_ACCENT);
+static ANIMATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_accent_rgb(rgb: [u8; 3]) {
     let packed = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32;
     ACCENT_RGB.store(packed, Ordering::Relaxed);
+}
+
+pub fn set_animations_enabled(enabled: bool) {
+    ANIMATIONS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn animations_enabled() -> bool {
+    ANIMATIONS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn anim_bool(ctx: &egui::Context, id: egui::Id, value: bool, duration_secs: f32) -> f32 {
+    if animations_enabled() {
+        ctx.animate_bool_with_time(id, value, duration_secs)
+    } else if value {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 pub fn accent_rgb() -> [u8; 3] {
@@ -62,6 +82,14 @@ pub fn primary(text: &str) -> egui::Button<'_> {
 }
 
 pub fn primary_with_opacity(text: &str, opacity: f32) -> egui::Button<'_> {
+    primary_sized_with_opacity(text, 14.0, opacity)
+}
+
+pub fn primary_sized(text: &str, font_size: f32) -> egui::Button<'_> {
+    primary_sized_with_opacity(text, font_size, 1.0)
+}
+
+pub fn primary_sized_with_opacity(text: &str, font_size: f32, opacity: f32) -> egui::Button<'_> {
     let color = accent();
     let [r, g, b, _] = color.to_array();
     let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
@@ -70,7 +98,44 @@ pub fn primary_with_opacity(text: &str, opacity: f32) -> egui::Button<'_> {
     } else {
         Color32::WHITE
     };
-    egui::Button::new(egui::RichText::new(text).color(text_color).strong())
-        .fill(color.gamma_multiply(opacity.clamp(0.15, 1.0)))
-        .corner_radius(CornerRadius::same(9))
+    egui::Button::new(
+        egui::RichText::new(text)
+            .color(text_color)
+            .strong()
+            .size(font_size),
+    )
+    .fill(color.gamma_multiply(opacity.clamp(0.15, 1.0)))
+    .corner_radius(CornerRadius::same(9))
+}
+
+/// A compact circular close control shared by modal windows.
+pub fn modal_close_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        SURFACE_HI.gamma_multiply(1.35)
+    } else if response.hovered() {
+        SURFACE_HI
+    } else {
+        SURFACE_HI.gamma_multiply(0.72)
+    };
+    ui.painter().circle_filled(rect.center(), rect.width() * 0.5, fill);
+    ui.painter().circle_stroke(
+        rect.center(),
+        rect.width() * 0.5,
+        Stroke::new(1.0, TEXT_MUTED.gamma_multiply(0.65)),
+    );
+    let half = 5.0;
+    let center = rect.center();
+    let color = if response.hovered() { Color32::WHITE } else { TEXT_MUTED };
+    ui.painter().line_segment(
+        [center + egui::vec2(-half, -half), center + egui::vec2(half, half)],
+        Stroke::new(1.8, color),
+    );
+    ui.painter().line_segment(
+        [center + egui::vec2(-half, half), center + egui::vec2(half, -half)],
+        Stroke::new(1.8, color),
+    );
+    let clicked = response.clicked();
+    response.on_hover_text(tooltip);
+    clicked
 }
