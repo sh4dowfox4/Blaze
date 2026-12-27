@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use stl_core::{
     Event, Instance, InstanceFile, JobKind, Loader, LoaderKind, LoaderVersion, SeasonManifest,
-    Settings, VersionEntry, VersionKind, CatalogAutoInstallRequest, CatalogProject,
+    Settings, UpdateInfo, VersionEntry, VersionKind, CatalogAutoInstallRequest, CatalogProject,
     CatalogProjectDetails, CatalogVersion,
 };
 
@@ -191,6 +191,12 @@ pub struct State {
     pub confirm_delete: Option<String>,
     pub confirm_delete_files: Option<(String, Vec<InstanceFile>)>,
     pub log_instance_id: Option<String>,
+    pub update_checking: bool,
+    pub update_available: Option<UpdateInfo>,
+    pub update_modal_open: bool,
+    pub update_installing: bool,
+    pub update_error: Option<String>,
+    pub update_should_exit: bool,
     #[cfg(feature = "test-launch")]
     pub nickname: String,
 }
@@ -507,6 +513,49 @@ impl State {
             Event::Error(text) => {
                 self.files_loading = false;
                 self.notice = error(text);
+            }
+            Event::UpdateCheckStarted => {
+                self.update_checking = true;
+            }
+            Event::UpdateAvailable(info) => {
+                self.update_checking = false;
+                self.update_available = Some(info);
+                self.update_modal_open = true;
+                self.update_error = None;
+            }
+            Event::UpdateUpToDate { manual } => {
+                self.update_checking = false;
+                if manual {
+                    let msg = if self.settings.language == "ru" {
+                        format!("Установлена последняя версия Blaze (v{}).", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        format!("You are running the latest Blaze (v{}).", env!("CARGO_PKG_VERSION"))
+                    };
+                    self.notice = Some(Notice::info(msg));
+                }
+            }
+            Event::UpdateCheckFailed { manual, error: err } => {
+                self.update_checking = false;
+                if manual {
+                    let msg = if self.settings.language == "ru" {
+                        format!("Не удалось проверить обновления: {err}")
+                    } else {
+                        format!("Failed to check for updates: {err}")
+                    };
+                    self.notice = Some(Notice::error(msg));
+                }
+            }
+            Event::UpdateDownloadStarted => {
+                self.update_installing = true;
+                self.update_error = None;
+            }
+            Event::UpdateInstallReadyToRestart => {
+                self.update_installing = false;
+                self.update_should_exit = true;
+            }
+            Event::UpdateInstallFailed(err) => {
+                self.update_installing = false;
+                self.update_error = Some(err);
             }
         }
     }

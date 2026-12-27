@@ -66,6 +66,7 @@ impl App {
                 SEASON_MANIFEST_URL.to_owned(),
             ));
         }
+        core.send(Command::CheckForUpdate { manual: false });
         #[cfg(feature = "test-launch")]
         {
             state.nickname = "Tester".into();
@@ -1968,6 +1969,7 @@ impl eframe::App for App {
             &self.core,
             self.skin_texture.as_ref().map(|(_, texture)| texture),
         );
+        self.show_update_modal(&ctx);
 
         self.show_season_progress(&ctx);
         self.show_download_progress(&ctx);
@@ -1982,6 +1984,227 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.record_playtime(true);
         self.core.send(Command::CancelJob);
+    }
+}
+
+impl App {
+    fn show_update_modal(&mut self, ctx: &egui::Context) {
+        if self.state.update_should_exit {
+            self.state.update_should_exit = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.state.update_modal_open || self.startup_screen_visible() {
+            return;
+        }
+        let Some(info) = self.state.update_available.clone() else {
+            self.state.update_modal_open = false;
+            return;
+        };
+
+        let russian = self.state.settings.language == "ru";
+        let installing = self.state.update_installing;
+        let error_text = self.state.update_error.clone();
+        let can_install = info.download_url.is_some();
+
+        let mut close_modal = false;
+        let mut start_install = false;
+        let mut open_release_page = false;
+
+        let progress = self.core.update_progress();
+        let bytes_done = progress.bytes_done.load(Ordering::Relaxed);
+        let bytes_total = progress.bytes_total.load(Ordering::Relaxed);
+        if installing {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
+        let modal = egui::Modal::new(egui::Id::unique("blaze-update-modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(190))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                ui.set_max_width(540.0);
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|title| {
+                        title.spacing_mut().item_spacing.y = 3.0;
+                        title.label(
+                            egui::RichText::new(if russian {
+                                "Доступно обновление Blaze"
+                            } else {
+                                "Blaze update available"
+                            })
+                            .strong()
+                            .size(19.0),
+                        );
+                        title.label(
+                            egui::RichText::new(format!(
+                                "v{}  →  v{}",
+                                info.current_version, info.latest_version
+                            ))
+                            .strong()
+                            .color(theme::accent())
+                            .size(13.5),
+                        );
+                    });
+                    if !installing {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::modal_close_button(
+                                ui,
+                                if russian { "Закрыть" } else { "Close" },
+                            ) {
+                                close_modal = true;
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                if let Some(asset_name) = info.asset_name.as_deref() {
+                    let size_suffix = info
+                        .asset_size
+                        .map(|s| format!("  ·  {:.1} MB", s as f64 / (1024.0 * 1024.0)))
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!("{asset_name}{size_suffix}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                } else {
+                    ui.label(
+                        egui::RichText::new(if russian {
+                            "Для этой платформы не найден автоматический пакет. Откройте страницу релиза на GitHub."
+                        } else {
+                            "No automatic package was found for this platform. Open the release page on GitHub."
+                        })
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                if !info.release_notes.trim().is_empty() {
+                    egui::Frame::new()
+                        .fill(theme::SURFACE)
+                        .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |box_ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("blaze-update-notes")
+                                .max_height(210.0)
+                                .auto_shrink([false, true])
+                                .show(box_ui, |notes_ui| {
+                                    notes_ui.label(
+                                        egui::RichText::new(info.release_notes.trim())
+                                            .size(12.5),
+                                    );
+                                });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if installing {
+                    let ratio = if bytes_total > 0 {
+                        (bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let text = if bytes_total > 0 {
+                        format!(
+                            "{} {:.1} / {:.1} MB ({:.0}%)",
+                            if russian { "Загрузка…" } else { "Downloading…" },
+                            bytes_done as f64 / (1024.0 * 1024.0),
+                            bytes_total as f64 / (1024.0 * 1024.0),
+                            ratio * 100.0
+                        )
+                    } else if russian {
+                        "Подготовка загрузки…".to_owned()
+                    } else {
+                        "Preparing download…".to_owned()
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(ratio)
+                            .fill(theme::accent())
+                            .text(text)
+                            .desired_height(20.0),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                if let Some(err) = error_text.as_deref() {
+                    ui.label(
+                        egui::RichText::new(if russian {
+                            format!("Ошибка обновления: {err}")
+                        } else {
+                            format!("Update error: {err}")
+                        })
+                        .size(12.0)
+                        .color(theme::ERROR),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.horizontal(|ui| {
+                    if !installing
+                        && ui
+                            .button(if russian { "Позже" } else { "Later" })
+                            .clicked()
+                    {
+                        close_modal = true;
+                    }
+                    if ui
+                        .button(if russian {
+                            "Открыть на GitHub"
+                        } else {
+                            "Open on GitHub"
+                        })
+                        .clicked()
+                    {
+                        open_release_page = true;
+                    }
+                    if can_install {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if installing {
+                                if russian { "Обновление…" } else { "Updating…" }
+                            } else if russian {
+                                "Обновить сейчас"
+                            } else {
+                                "Update now"
+                            };
+                            if ui
+                                .add_enabled(!installing, theme::primary(label))
+                                .clicked()
+                            {
+                                start_install = true;
+                            }
+                        });
+                    }
+                });
+            });
+
+        if modal.should_close() && !installing {
+            close_modal = true;
+        }
+        if open_release_page {
+            ctx.open_url(egui::OpenUrl::new_tab(&info.html_url));
+        }
+        if start_install {
+            self.core.send(Command::InstallUpdate(info));
+        } else if close_modal {
+            self.state.update_modal_open = false;
+        }
     }
 }
 

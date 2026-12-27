@@ -15,6 +15,7 @@ mod planner;
 mod player;
 mod service;
 mod season;
+mod updater;
 
 pub use config::{Config, Settings};
 pub use catalog::{
@@ -28,6 +29,7 @@ pub use season::{
     SeasonLoader, SeasonLoaderKind, SeasonManifest, SeasonMemory, SeasonMinecraft,
 };
 pub use service::{Command, Core, DownloadTaskInfo, Event, JobKind, LogBuffer};
+pub use updater::UpdateInfo;
 pub use stl_auth::{AuthEndpoints, TokenStore};
 pub use stl_fetch::Progress;
 pub use stl_meta::{Endpoints, VersionEntry, VersionKind};

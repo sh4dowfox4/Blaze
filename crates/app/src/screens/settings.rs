@@ -757,6 +757,40 @@ pub fn show_modal(
                                     .weak()
                                     .size(12.5),
                                 );
+                                row.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |right| {
+                                        if let Some(info) = state.update_available.as_ref() {
+                                            let label = if russian {
+                                                format!("Обновить до v{}", info.latest_version)
+                                            } else {
+                                                format!("Update to v{}", info.latest_version)
+                                            };
+                                            if right.add(theme::primary(&label)).clicked() {
+                                                state.settings_open = false;
+                                                state.update_modal_open = true;
+                                            }
+                                        } else if state.update_checking {
+                                            right.add_enabled(
+                                                false,
+                                                egui::Button::new(if russian {
+                                                    "Проверка…"
+                                                } else {
+                                                    "Checking…"
+                                                }),
+                                            );
+                                        } else if right
+                                            .button(if russian {
+                                                "Проверить обновления"
+                                            } else {
+                                                "Check for updates"
+                                            })
+                                            .clicked()
+                                        {
+                                            core.send(Command::CheckForUpdate { manual: true });
+                                        }
+                                    },
+                                );
                             });
                         },
                     );

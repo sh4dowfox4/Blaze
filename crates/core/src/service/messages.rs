@@ -6,6 +6,7 @@ use stl_meta::VersionEntry;
 use crate::config::Settings;
 use crate::instance::{ExternalInstanceImport, Instance, InstanceFile, LoaderKind, LoaderVersion};
 use crate::season::SeasonManifest;
+use crate::updater::UpdateInfo;
 use crate::catalog::{
     CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogInstallRequest,
     CatalogProject, CatalogProjectDetails, CatalogSearchRequest, CatalogVersion,
@@ -62,6 +63,8 @@ pub enum Command {
     },
     Repair(String),
     InstallDefaultJava,
+    CheckForUpdate { manual: bool },
+    InstallUpdate(UpdateInfo),
     CancelJob,
     StopGame,
 }
@@ -168,6 +171,13 @@ pub enum Event {
     GameExited(Option<i32>),
     Warning(String),
     Error(String),
+    UpdateCheckStarted,
+    UpdateAvailable(UpdateInfo),
+    UpdateUpToDate { manual: bool },
+    UpdateCheckFailed { manual: bool, error: String },
+    UpdateDownloadStarted,
+    UpdateInstallReadyToRestart,
+    UpdateInstallFailed(String),
 }
 
 const MAX_LINES: usize = 20_000;

@@ -41,6 +41,7 @@ struct Shared {
     instance_logs: Mutex<std::collections::HashMap<String, Arc<Mutex<LogBuffer>>>>,
     progress: Mutex<Arc<Progress>>,
     season_content_progress: Mutex<Arc<Progress>>,
+    update_progress: Mutex<Arc<Progress>>,
     download_tasks: Mutex<HashMap<u64, DownloadTaskInfo>>,
     next_download_task_id: AtomicU64,
     /// The running download or repair, with the instance it works on.
@@ -132,6 +133,7 @@ impl Core {
             instance_logs: Mutex::default(),
             progress: Mutex::default(),
             season_content_progress: Mutex::default(),
+            update_progress: Mutex::default(),
             download_tasks: Mutex::default(),
             next_download_task_id: AtomicU64::new(1),
             job: Mutex::default(),
@@ -188,6 +190,11 @@ impl Core {
     /// Download counters for the current server-season archives.
     pub fn season_content_progress(&self) -> Arc<Progress> {
         self.shared.season_content_progress.lock().unwrap().clone()
+    }
+
+    /// Download counters for the active launcher self-update.
+    pub fn update_progress(&self) -> Arc<Progress> {
+        self.shared.update_progress.lock().unwrap().clone()
     }
 
     /// Active background downloads and their live counters, for the global progress panel.
@@ -676,6 +683,60 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         }
         Command::Repair(id) => jobs::start(shared.clone(), id, JobKind::Repair, None),
         Command::InstallDefaultJava => jobs::install_default_java(shared.clone()),
+        Command::CheckForUpdate { manual } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                shared.emit(Event::UpdateCheckStarted);
+                match crate::updater::check_for_update(&shared.client).await {
+                    Ok(Some(info)) => {
+                        shared.logger.log(&format!(
+                            "update available: {} -> {}",
+                            info.current_version, info.latest_version
+                        ));
+                        shared.emit(Event::UpdateAvailable(info));
+                    }
+                    Ok(None) => shared.emit(Event::UpdateUpToDate { manual }),
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        shared.logger.log(&format!("update check failed: {message}"));
+                        shared.emit(Event::UpdateCheckFailed {
+                            manual,
+                            error: message,
+                        });
+                    }
+                }
+            });
+        }
+        Command::InstallUpdate(info) => {
+            let shared = shared.clone();
+            let progress = Arc::new(Progress::default());
+            *shared.update_progress.lock().unwrap() = progress.clone();
+            tokio::spawn(async move {
+                shared.emit(Event::UpdateDownloadStarted);
+                let updates_dir = shared.layout.root.join("updates");
+                match crate::updater::download_and_apply_update(
+                    &shared.client,
+                    &updates_dir,
+                    &info,
+                    progress,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        shared.logger.log(&format!(
+                            "update {} applied; restarting launcher",
+                            info.latest_version
+                        ));
+                        shared.emit(Event::UpdateInstallReadyToRestart);
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        shared.logger.log(&format!("update install failed: {message}"));
+                        shared.emit(Event::UpdateInstallFailed(message));
+                    }
+                }
+            });
+        }
         Command::CancelJob => {
             if let Some((_, token)) = shared.job.lock().unwrap().as_ref() {
                 token.cancel();
