@@ -16,6 +16,7 @@ use crate::catalog::{
 #[derive(Clone, Debug)]
 pub enum Command {
     SignIn,
+    SignInOffline(String),
     CancelSignIn,
     SignOut,
     LoadVersions,
@@ -32,8 +33,19 @@ pub enum Command {
         instance: String,
         request: CatalogInstallRequest,
     },
+    InstallCatalogModpack {
+        request_id: u64,
+        request: CatalogAutoInstallRequest,
+    },
+    InstallCatalogModpackVersion {
+        request_id: u64,
+        request: CatalogInstallRequest,
+        icon_url: Option<String>,
+    },
     /// Available versions for a mod loader and Minecraft version.
     LoadLoaders { game_version: String, loader: LoaderKind },
+    /// Supported Minecraft game versions for a given loader.
+    LoadLoaderGameVersions(LoaderKind),
     SaveSettings(Settings),
     RefreshInstanceFiles(String),
     ToggleInstanceFile { instance: String, file: String },
@@ -63,9 +75,15 @@ pub enum Command {
     },
     Repair(String),
     InstallDefaultJava,
+    InstallCustomJava {
+        distribution: String,
+        version: u8,
+        vm: String,
+    },
     CheckForUpdate { manual: bool },
     InstallUpdate(UpdateInfo),
     CancelJob,
+    CancelDownloadTask(u64),
     StopGame,
 }
 
@@ -147,11 +165,19 @@ pub enum Event {
         loader: LoaderKind,
         loaders: Result<Vec<LoaderVersion>, String>,
     },
+    LoaderGameVersions {
+        loader: LoaderKind,
+        versions: Result<Vec<String>, String>,
+    },
     SignInCode {
         code: String,
         url: String,
     },
     SignedIn {
+        name: String,
+        uuid: String,
+    },
+    SignedInOffline {
         name: String,
         uuid: String,
     },

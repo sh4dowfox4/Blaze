@@ -42,6 +42,9 @@ pub struct ComponentProfile {
     pub main_class: String,
     #[serde(default)]
     pub minecraft_arguments: Option<String>,
+    /// Prism metadata lists legacy LaunchWrapper tweak classes under `+tweakers`.
+    #[serde(default, rename = "+tweakers")]
+    pub tweakers: Vec<String>,
 }
 
 
@@ -87,6 +90,24 @@ mod tests {
 
         assert_eq!(profile.main_class, "io.github.zekerzhayard.forgewrapper.installer.Main");
         assert_eq!(profile.maven_files.len(), 1);
+        assert!(profile.tweakers.is_empty());
         assert!(profile.minecraft_arguments.as_deref().unwrap().contains("--launchTarget"));
+    }
+
+    #[test]
+    fn parses_legacy_forge_tweakers() {
+        let profile: ComponentProfile = serde_json::from_str(
+            r#"{
+                "mainClass": "net.minecraft.launchwrapper.Launch",
+                "+tweakers": ["cpw.mods.fml.common.launcher.FMLTweaker"]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(profile.main_class, "net.minecraft.launchwrapper.Launch");
+        assert_eq!(
+            profile.tweakers,
+            vec!["cpw.mods.fml.common.launcher.FMLTweaker"]
+        );
     }
 }

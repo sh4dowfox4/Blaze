@@ -39,9 +39,32 @@ pub(crate) async fn install(
     for link in &plan.links {
         make_link(link)?;
     }
+    if !plan.asset_copies.is_empty() {
+        let copies = plan.asset_copies.clone();
+        tokio::task::spawn_blocking(move || materialize_asset_copies(&copies)).await??;
+    }
     let (natives, dir) = (plan.natives.clone(), plan.natives_dir.clone());
     tokio::task::spawn_blocking(move || crate::natives::extract(&natives, &dir, repair)).await??;
     Ok(count)
+}
+
+fn materialize_asset_copies(copies: &[crate::plan::AssetCopy]) -> Result<()> {
+    for copy in copies {
+        let source_len = std::fs::metadata(&copy.source)
+            .with_context(|| format!("missing asset object {}", copy.source.display()))?
+            .len();
+        if std::fs::metadata(&copy.dest).is_ok_and(|meta| meta.len() == source_len) {
+            continue;
+        }
+        if let Some(parent) = copy.dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&copy.dest);
+        if std::fs::hard_link(&copy.source, &copy.dest).is_err() {
+            std::fs::copy(&copy.source, &copy.dest)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -69,26 +92,41 @@ pub(crate) fn launch_spec(
     instance: &Instance,
     player: &Player,
     platform: Platform,
+    default_wrapper: &str,
 ) -> Result<LaunchSpec> {
     let game_dir = layout.instance(&instance.id);
     std::fs::create_dir_all(&game_dir).context("cannot create the instance directory")?;
 
     let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let assets_root = layout.assets();
+    let game_assets = plan.game_assets.as_ref().unwrap_or(&assets_root);
     let classpath: Vec<String> = plan.classpath.iter().map(|p| path(p)).collect();
     let values = HashMap::from([
         ("auth_player_name", player.name.clone()),
         ("auth_uuid", player.uuid.clone()),
         ("auth_access_token", player.token.clone()),
+        (
+            "auth_session",
+            format!("token:{}:{}", player.token, player.uuid),
+        ),
+        ("user_properties", "{}".to_owned()),
+        ("profile_name", player.name.clone()),
         ("auth_xuid", String::new()),
         ("clientid", String::new()),
         (
             "user_type",
-            if player.demo { "legacy" } else { "msa" }.to_owned(),
+            if player.demo || player.offline {
+                "legacy"
+            } else {
+                "msa"
+            }
+            .to_owned(),
         ),
         ("version_name", instance.version.clone()),
         ("version_type", plan.version_type.clone()),
         ("game_directory", path(&game_dir)),
-        ("assets_root", path(&layout.assets())),
+        ("assets_root", path(&assets_root)),
+        ("game_assets", path(game_assets)),
         ("assets_index_name", plan.asset_index.clone()),
         ("natives_directory", path(&plan.natives_dir)),
         ("library_directory", path(&layout.store().join("maven"))),
@@ -110,12 +148,25 @@ pub(crate) fn launch_spec(
     let mut secrets = Vec::new();
     if player.demo {
         args.push("--demo".into());
-    } else {
+    } else if !player.offline {
         secrets.push(player.token.clone());
     }
 
+    let wrapper_raw = instance
+        .wrapper_command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_wrapper)
+        .trim();
+    let wrapper = if wrapper_raw.is_empty() {
+        Vec::new()
+    } else {
+        crate::args::split(wrapper_raw)?
+    };
+
     Ok(LaunchSpec {
         java: plan.java.clone(),
+        wrapper,
         args,
         cwd: game_dir,
         secrets,

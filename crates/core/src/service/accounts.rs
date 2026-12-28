@@ -4,7 +4,24 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Event, Shared};
 
-/// Signs in silently with the stored refresh token, if there is one.
+fn persist_offline_username(shared: &Shared, username: String) {
+    let saved = {
+        let mut settings = shared.settings.lock().unwrap();
+        if settings.offline_username == username {
+            return;
+        }
+        settings.offline_username = username;
+        settings.clone()
+    };
+    if let Err(e) = stl_fetch::write_json(&shared.layout.settings(), &saved) {
+        shared
+            .logger
+            .log(&format!("failed to persist offline username: {e:#}"));
+    }
+    shared.emit(Event::Settings(saved));
+}
+
+/// Signs in silently with the stored refresh token or offline nickname, if any.
 pub(super) async fn restore(shared: Arc<Shared>) {
     let result = shared.auth.lock().await.session().await;
     match result {
@@ -12,9 +29,49 @@ pub(super) async fn restore(shared: Arc<Shared>) {
             name: session.name().into(),
             uuid: session.uuid().into(),
         }),
-        Ok(None) => shared.emit(Event::SignedOut),
+        Ok(None) => {
+            let offline_nick = shared.settings.lock().unwrap().offline_username.clone();
+            if !offline_nick.trim().is_empty()
+                && let Ok(player) = crate::player::Player::offline(&offline_nick)
+            {
+                shared.emit(Event::SignedInOffline {
+                    name: player.name,
+                    uuid: player.uuid,
+                });
+            } else {
+                shared.emit(Event::SignedOut);
+            }
+        }
         Err(e) => {
             shared.logger.log(&format!("automatic sign-in: {e:#}"));
+            let offline_nick = shared.settings.lock().unwrap().offline_username.clone();
+            if !offline_nick.trim().is_empty()
+                && let Ok(player) = crate::player::Player::offline(&offline_nick)
+            {
+                shared.emit(Event::SignedInOffline {
+                    name: player.name,
+                    uuid: player.uuid,
+                });
+            } else {
+                shared.emit(Event::SignInFailed(format!("{e:#}")));
+            }
+        }
+    }
+}
+
+pub(super) async fn sign_in_offline(shared: Arc<Shared>, nickname: String) {
+    cancel(&shared);
+    match crate::player::Player::offline(&nickname) {
+        Ok(player) => {
+            // Clear any stored Microsoft session so offline login always takes precedence.
+            let _ = shared.auth.lock().await.sign_out().await;
+            persist_offline_username(&shared, player.name.clone());
+            shared.emit(Event::SignedInOffline {
+                name: player.name,
+                uuid: player.uuid,
+            });
+        }
+        Err(e) => {
             shared.emit(Event::SignInFailed(format!("{e:#}")));
         }
     }
@@ -45,6 +102,7 @@ pub(super) fn sign_in(shared: Arc<Shared>) {
         };
         match result {
             Ok((session, warning)) => {
+                persist_offline_username(&shared, String::new());
                 shared.emit(Event::SignedIn {
                     name: session.name().into(),
                     uuid: session.uuid().into(),
@@ -69,6 +127,7 @@ pub(super) fn cancel(shared: &Shared) {
 
 pub(super) async fn sign_out(shared: &Shared) {
     cancel(shared);
+    persist_offline_username(shared, String::new());
     let result = shared.auth.lock().await.sign_out().await;
     shared.emit(Event::SignedOut);
     if let Err(e) = result {

@@ -97,6 +97,7 @@ pub struct CatalogAutoInstallRequest {
     pub project_id: String,
     pub project_title: String,
     pub kind: String,
+    pub icon_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +185,7 @@ async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Res
     let mut facets: Vec<Vec<String>> = Vec::new();
     let project_type = match request.kind.as_str() {
         "mods" => Some("project_type:mod"),
+        "modpacks" => Some("project_type:modpack"),
         "resourcepacks" => Some("project_type:resourcepack"),
         "datapacks" => Some("all_project_types:datapack"),
         "shaders" => Some("project_type:shader"),
@@ -195,7 +197,7 @@ async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Res
     if !request.game_version.trim().is_empty() {
         facets.push(vec![format!("versions:{}", request.game_version.trim())]);
     }
-    if request.kind == "mods" {
+    if matches!(request.kind.as_str(), "mods" | "modpacks") {
         let loader = normalized_loader(&request.loader);
         if !loader.is_empty() {
             facets.push(vec![format!("categories:{loader}")]);
@@ -314,7 +316,7 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
         params.push(("gameVersion", request.game_version.trim().to_owned()));
     }
     // CurseForge only accepts modLoaderType when gameVersion is also supplied.
-    if request.kind == "mods"
+    if matches!(request.kind.as_str(), "mods" | "modpacks")
         && !request.game_version.trim().is_empty()
         && let Some(loader_id) = curseforge_loader_id(&request.loader)
     {
@@ -336,15 +338,11 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
         if let Some((_, index)) = page_params.iter_mut().find(|(key, _)| *key == "index") {
             *index = next_offset.to_string();
         }
-        let response = client
-            .get(&url)
-            .query(&page_params)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("could not connect to the CurseForge proxy")?;
-        let response = curseforge_json(
-            response,
+        let response = curseforge_get_json_with_retry(
+            client,
+            &url,
+            &page_params,
+            "could not connect to the CurseForge proxy",
             "CurseForge proxy rejected the search request",
             "CurseForge proxy returned invalid search data",
         )
@@ -511,26 +509,30 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
     // Project metadata and the full HTML description are separate proxy calls.
     // Fetch them concurrently so the page does not wait for one request before
     // starting the other (the description endpoint is often the slower one).
-    let metadata_request = client
-        .get(format!("{base}/mods/{}", request.project_id))
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send();
-    let description_request = client
-        .get(format!("{base}/mods/{}/description", request.project_id))
-        .query(&[("raw", "true")])
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send();
+    let metadata_url = format!("{base}/mods/{}", request.project_id);
+    let description_url = format!("{base}/mods/{}/description", request.project_id);
+    let empty_params: [(&str, &str); 0] = [];
+    let description_params = [("raw", "true")];
+    let metadata_request = curseforge_get_json_with_retry(
+        client,
+        &metadata_url,
+        &empty_params,
+        "could not load the CurseForge project page through the proxy",
+        "CurseForge proxy rejected the project details request",
+        "CurseForge proxy returned invalid project details",
+    );
+    let description_request = curseforge_get_json_with_retry(
+        client,
+        &description_url,
+        &description_params,
+        "could not load the CurseForge description through the proxy",
+        "CurseForge proxy rejected the mod description request",
+        "CurseForge proxy returned invalid mod description data",
+    );
     let (metadata_response, description_response) =
         tokio::join!(metadata_request, description_request);
 
-    let response = metadata_response
-        .context("could not load the CurseForge project page through the proxy")?;
-    let response = curseforge_json(
-        response,
-        "CurseForge proxy rejected the project details request",
-        "CurseForge proxy returned invalid project details",
-    )
-    .await?;
+    let response = metadata_response?;
     let data = response.get("data").unwrap_or(&response);
 
     let mut gallery = data
@@ -565,21 +567,12 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
     // The description endpoint is optional: a temporary proxy failure must not
     // make the metadata page or Versions tab unusable.
     let body = match description_response {
-        Ok(description_response) => match curseforge_json(
-            description_response,
-            "CurseForge proxy rejected the mod description request",
-            "CurseForge proxy returned invalid mod description data",
-        )
-        .await
-        {
-            Ok(payload) => payload
-                .get("data")
-                .and_then(Value::as_str)
-                .or_else(|| payload.as_str())
-                .unwrap_or_default()
-                .to_owned(),
-            Err(_) => String::new(),
-        },
+        Ok(payload) => payload
+            .get("data")
+            .and_then(Value::as_str)
+            .or_else(|| payload.as_str())
+            .unwrap_or_default()
+            .to_owned(),
         Err(_) => String::new(),
     };
     append_description_images(&mut gallery, &body, CatalogProvider::CurseForge);
@@ -679,6 +672,65 @@ async fn curseforge_json(
         .context(invalid_json_context.to_owned())
 }
 
+/// Sends a GET request to the CurseForge proxy and retries HTTP 429 (honoring
+/// `Retry-After`) and transient 502/503/504 responses up to 3 times.
+async fn curseforge_get_json_with_retry(
+    client: &Client,
+    url: &str,
+    params: &[(impl AsRef<str>, impl AsRef<str>)],
+    connect_context: &str,
+    rejected_context: &str,
+    invalid_json_context: &str,
+) -> Result<Value> {
+    let mut next_delay: Option<std::time::Duration> = None;
+    for attempt in 0..=3 {
+        if attempt > 0 {
+            let sleep_for = next_delay
+                .take()
+                .unwrap_or_else(|| std::time::Duration::from_millis(500 << attempt));
+            tokio::time::sleep(sleep_for).await;
+        }
+        let mut req = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if !params.is_empty() {
+            let pairs: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(k, v)| (k.as_ref(), v.as_ref()))
+                .collect();
+            req = req.query(&pairs);
+        }
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt == 3 {
+                    return Err(err).context(connect_context.to_owned());
+                }
+                continue;
+            }
+        };
+        let status = response.status();
+        if attempt < 3
+            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || matches!(
+                    status,
+                    reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                ))
+        {
+            next_delay = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                stl_fetch::parse_retry_after(response.headers())
+            } else {
+                None
+            };
+            continue;
+        }
+        return curseforge_json(response, rejected_context, invalid_json_context).await;
+    }
+    bail!("{rejected_context}: exhausted retries")
+}
+
 async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsRequest) -> Result<Vec<CatalogVersion>> {
     let base = CURSEFORGE_PROXY_API.trim_end_matches('/');
     let url = format!("{base}/mods/{}/files", request.project_id);
@@ -694,26 +746,22 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
     // files use a separate loader taxonomy (Iris/OptiFine/Canvas), not the
     // ModLoaderType enum, so fetch them once with Any and infer only from the
     // shader-loader tags actually present in the response.
-    let loader_queries: Vec<(&str, &str)> = if request.kind == "shaders" {
-        vec![("", "0")]
+    let loader_queries: Vec<(&str, &str)> = if matches!(request.kind.as_str(), "shaders" | "modpacks" | "resourcepacks" | "datapacks") {
+        // Do NOT pass modLoaderType=0 for non-mod projects; CurseForge treats
+        // modLoaderType=0 as a strict "Any" filter that excludes Fabric/Forge
+        // modpacks and returns an empty array.
+        vec![("", "")]
     } else if !requested_loader.is_empty() {
-        if request.game_version.trim().is_empty() {
-            vec![(requested_loader.as_str(), curseforge_loader_id(&requested_loader).unwrap_or("0"))]
-        } else {
-            vec![
-                (requested_loader.as_str(), curseforge_loader_id(&requested_loader).unwrap_or("0")),
-                ("any", "0"),
-            ]
-        }
+        vec![(requested_loader.as_str(), curseforge_loader_id(&requested_loader).unwrap_or("0"))]
     } else {
         vec![
-            ("any", "0"),
             ("forge", "1"),
             ("cauldron", "2"),
             ("liteloader", "3"),
             ("fabric", "4"),
             ("quilt", "5"),
             ("neoforge", "6"),
+            ("any", "0"),
         ]
     };
 
@@ -729,21 +777,19 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
             let mut params = vec![
                 ("pageSize", "50".to_owned()),
                 ("index", index.to_string()),
-                ("modLoaderType", loader_id.to_owned()),
             ];
+            if !loader_id.is_empty() {
+                params.push(("modLoaderType", loader_id.to_owned()));
+            }
             if !request.game_version.trim().is_empty() {
                 params.push(("gameVersion", request.game_version.trim().to_owned()));
             }
 
-            let response = client
-                .get(&url)
-                .query(&params)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send()
-                .await
-                .context("could not load CurseForge versions")?;
-            let response = curseforge_json(
-                response,
+            let response = curseforge_get_json_with_retry(
+                client,
+                &url,
+                &params,
+                "could not load CurseForge versions",
                 "CurseForge proxy rejected the versions request",
                 "CurseForge proxy returned invalid version data",
             )
@@ -778,6 +824,7 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
             }
 
             if page_len == 0
+                || request.request_key.starts_with("modpack:")
                 || query_file_count >= MAX_FILES
                 || total_count.is_some_and(|total| query_file_count >= total)
                 || (total_count.is_none() && page_len < 50)
@@ -857,6 +904,7 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
                     }
                 }
             }
+            strip_any_when_specific_loader_present(&mut detected_loaders);
         }
 
         let published = string(&file, &["fileDate", "datePublished"]).unwrap_or_default();
@@ -898,7 +946,13 @@ fn curseforge_mod_loader_name(value: u64) -> Option<&'static str> {
     }
 }
 
-fn release_channel_priority(value: &str) -> u8 {
+fn strip_any_when_specific_loader_present(loaders: &mut Vec<String>) {
+    if loaders.iter().any(|l| l != "any") {
+        loaders.retain(|l| l != "any");
+    }
+}
+
+pub(crate) fn release_channel_priority(value: &str) -> u8 {
     match value {
         "release" => 2,
         "beta" => 1,
@@ -1023,15 +1077,21 @@ pub async fn install_for_instance(
     instance_id: String,
     request: CatalogInstallRequest,
     progress: Arc<Progress>,
+    cancel: CancellationToken,
 ) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("cancelled");
+    }
     validate_project_id(&request.project_id)?;
     if !is_plain_name(&instance_id) {
         bail!("invalid instance id");
     }
-    let is_shaderpack = request.kind == "shaders";
-    if request.kind != "mods" && !is_shaderpack {
-        bail!("only mods and shaderpacks can currently be installed from this catalog");
-    }
+    let (content_directory, extension, requires_mod_loader) = match request.kind.as_str() {
+        "mods" => ("mods", "jar", true),
+        "shaders" => ("shaderpacks", "zip", false),
+        "resourcepacks" => ("resourcepacks", "zip", false),
+        _ => bail!("only mods, shaderpacks, and resource packs can currently be installed from this catalog"),
+    };
     let instance = crate::instance::load(layout, &instance_id)?;
     if instance.version.is_empty() {
         bail!("the selected instance has no Minecraft version");
@@ -1039,8 +1099,11 @@ pub async fn install_for_instance(
     if !request.version.game_versions.iter().any(|version| version == &instance.version) {
         bail!("could not verify that this catalog file supports Minecraft {}", instance.version);
     }
-    if !is_shaderpack {
+    if requires_mod_loader {
         let selected_loader = loader_for_instance(&instance.loader);
+        if matches!(selected_loader.as_str(), "minecraft" | "horizon") {
+            bail!("mod installation requires a Fabric, Forge, or NeoForge instance");
+        }
         if !request.version.loaders.iter().any(|loader| {
             let loader = normalized_loader(loader);
             loader == selected_loader || loader == "any"
@@ -1049,33 +1112,30 @@ pub async fn install_for_instance(
         }
     }
 
-    let extension = if is_shaderpack { "zip" } else { "jar" };
     let filename = safe_catalog_filename(&request.version.file_name, extension)?;
-    let content_directory = if is_shaderpack { "shaderpacks" } else { "mods" };
     let destination_directory = layout.instance(&instance.id).join(content_directory);
-    std::fs::create_dir_all(&destination_directory)
+    tokio::fs::create_dir_all(&destination_directory)
+        .await
         .with_context(|| format!("cannot create the {content_directory} folder"))?;
-    let destination = destination_directory.join(filename);
-    if destination.exists() {
-        bail!("{} is already installed in this instance", destination.file_name().and_then(|n| n.to_str()).unwrap_or("this file"));
+    let destination = destination_directory.join(&filename);
+    let destination_disabled = destination_directory.join(format!("{filename}.disabled"));
+    if destination.exists() || destination_disabled.exists() {
+        bail!("{filename} is already installed in this instance");
     }
     validate_download_url(request.provider, &request.version.download_url)?;
 
-    let item = Item {
-        url: request.version.download_url,
-        dest: destination,
-        sha1: request.version.sha1.filter(|hash| is_sha1(hash)),
-        size: request.version.size,
-        executable: false,
-    };
-    let downloader = stl_fetch::Downloader { client, concurrency: 1 };
-    downloader.ensure(
-        vec![item],
-        index,
+    let item = Item::new(
+        request.version.download_url,
+        destination,
+        request.version.sha1.filter(|hash| is_sha1(hash)),
+        request.version.size,
         false,
-        progress,
-        CancellationToken::new(),
-    ).await?;
+    );
+    let downloader = stl_fetch::Downloader { client, concurrency: 1 };
+    downloader
+        .ensure(vec![item], index.clone(), false, progress, cancel)
+        .await?;
+    let _ = tokio::task::spawn_blocking(move || index.save()).await;
     Ok(())
 }
 
@@ -1086,11 +1146,17 @@ pub async fn install_latest_for_instance(
     instance_id: String,
     request: CatalogAutoInstallRequest,
     progress: Arc<Progress>,
+    cancel: CancellationToken,
 ) -> Result<()> {
-    validate_project_id(&request.project_id)?;
-    if request.kind != "mods" {
-        bail!("only Minecraft mods can currently be installed from this catalog");
+    if cancel.is_cancelled() {
+        bail!("cancelled");
     }
+    validate_project_id(&request.project_id)?;
+    let requires_mod_loader = match request.kind.as_str() {
+        "mods" => true,
+        "shaders" | "resourcepacks" => false,
+        _ => bail!("only mods, shaderpacks, and resource packs can currently be installed from this catalog"),
+    };
     if !is_plain_name(&instance_id) {
         bail!("invalid instance id");
     }
@@ -1099,27 +1165,38 @@ pub async fn install_latest_for_instance(
         bail!("the selected instance has no Minecraft version");
     }
     let loader = loader_for_instance(&instance.loader);
-    if loader == "minecraft" {
+    if requires_mod_loader && matches!(loader.as_str(), "minecraft" | "horizon") {
         bail!("automatic mod installation requires a Fabric, Forge, or NeoForge instance");
     }
 
-    let available = versions(&client, &CatalogVersionsRequest {
+    let query_loader = if requires_mod_loader {
+        loader.clone()
+    } else {
+        String::new()
+    };
+    let versions_req = CatalogVersionsRequest {
         request_key: format!("auto:{}:{}", request.provider.as_str(), request.project_id),
         provider: request.provider,
         project_id: request.project_id.clone(),
         kind: request.kind.clone(),
         game_version: instance.version.clone(),
-        loader: loader.clone(),
-    }).await?;
+        loader: query_loader,
+    };
+    let available = tokio::select! {
+        _ = cancel.cancelled() => bail!("cancelled"),
+        res = versions(&client, &versions_req) => res?,
+    };
 
     let selected = available
         .into_iter()
         .filter(|version| {
-            version.game_versions.iter().any(|value| value == &instance.version)
-                && version.loaders.iter().any(|value| {
+            let game_ok = version.game_versions.iter().any(|value| value == &instance.version);
+            let loader_ok = !requires_mod_loader
+                || version.loaders.iter().any(|value| {
                     let value = normalized_loader(value);
                     value == loader || value == "any"
-                })
+                });
+            game_ok && loader_ok
         })
         // Prefer a stable release when one exists, then choose the most
         // recently updated file within that release channel.
@@ -1128,11 +1205,20 @@ pub async fn install_latest_for_instance(
                 .cmp(&release_channel_priority(&right.version_type))
                 .then_with(|| left.updated.cmp(&right.updated))
         })
-        .ok_or_else(|| anyhow!(
-            "no compatible version found for Minecraft {} with {}",
-            instance.version,
-            loader
-        ))?;
+        .ok_or_else(|| {
+            if requires_mod_loader {
+                anyhow!(
+                    "no compatible version found for Minecraft {} with {}",
+                    instance.version,
+                    loader
+                )
+            } else {
+                anyhow!(
+                    "no compatible version found for Minecraft {}",
+                    instance.version
+                )
+            }
+        })?;
 
     install_for_instance(
         layout,
@@ -1147,7 +1233,9 @@ pub async fn install_latest_for_instance(
             version: selected,
         },
         progress,
-    ).await
+        cancel,
+    )
+    .await
 }
 
 fn validate_project_id(value: &str) -> Result<()> {
@@ -1162,7 +1250,7 @@ fn validate_project_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_download_url(provider: CatalogProvider, value: &str) -> Result<()> {
+pub(crate) fn validate_download_url(provider: CatalogProvider, value: &str) -> Result<()> {
     let url = Url::parse(value).context("invalid catalog download URL")?;
     if url.scheme() != "https" {
         bail!("catalog download URL must use HTTPS");
@@ -1174,6 +1262,28 @@ fn validate_download_url(provider: CatalogProvider, value: &str) -> Result<()> {
     };
     if !allowed {
         bail!("download URL is not from the trusted {} host", provider.as_str());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_url(value: &str) -> Result<()> {
+    let url = Url::parse(value).context("invalid image URL")?;
+    if url.scheme() != "https" {
+        bail!("image URL must use HTTPS");
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "cdn.modrinth.com"
+            | "media.forgecdn.net"
+            | "mediafilez.forgecdn.net"
+            | "mediafiles.forgecdn.net"
+            | "raw.githubusercontent.com"
+            | "avatars.githubusercontent.com"
+            | "static-beta.curseforge.com"
+    );
+    if !allowed {
+        bail!("image URL host is not allowed: {host}");
     }
     Ok(())
 }
@@ -1207,6 +1317,7 @@ fn loader_for_instance(loader: &crate::instance::Loader) -> String {
         crate::instance::Loader::Fabric { .. } => "fabric".into(),
         crate::instance::Loader::Forge { .. } => "forge".into(),
         crate::instance::Loader::NeoForge { .. } => "neoforge".into(),
+        crate::instance::Loader::Horizon => "horizon".into(),
     }
 }
 
@@ -1274,6 +1385,7 @@ fn environment_label(value: &str) -> String {
 
 fn curseforge_class_id(kind: &str) -> &'static str {
     match kind {
+        "modpacks" => "4471",
         "resourcepacks" => "12",
         "datapacks" => "6945",
         "shaders" => "6552",
@@ -1330,6 +1442,7 @@ mod tests {
     #[test]
     fn maps_curseforge_minecraft_categories_and_loaders() {
         assert_eq!(curseforge_class_id("mods"), "6");
+        assert_eq!(curseforge_class_id("modpacks"), "4471");
         assert_eq!(curseforge_class_id("resourcepacks"), "12");
         assert_eq!(curseforge_loader_id("Forge"), Some("1"));
         assert_eq!(curseforge_loader_id("NeoForge"), Some("6"));
@@ -1390,5 +1503,26 @@ mod tests {
     fn curseforge_download_must_stay_on_the_server_proxy() {
         assert!(validate_download_url(CatalogProvider::CurseForge, "https://api.stserver.ru/v1/mods/1/files/2/download").is_ok());
         assert!(validate_download_url(CatalogProvider::CurseForge, "https://edge.forgecdn.net/file.jar").is_err());
+    }
+
+    #[test]
+    fn strips_any_when_specific_loader_is_present() {
+        let mut mixed = vec!["any".to_owned(), "forge".to_owned()];
+        super::strip_any_when_specific_loader_present(&mut mixed);
+        assert_eq!(mixed, vec!["forge".to_owned()]);
+
+        let mut only_any = vec!["any".to_owned()];
+        super::strip_any_when_specific_loader_present(&mut only_any);
+        assert_eq!(only_any, vec!["any".to_owned()]);
+    }
+
+    #[test]
+    fn validates_image_urls_and_resourcepack_filenames() {
+        assert!(super::validate_image_url("https://cdn.modrinth.com/data/abc/icon.png").is_ok());
+        assert!(super::validate_image_url("https://media.forgecdn.net/avatars/1.png").is_ok());
+        assert!(super::validate_image_url("http://cdn.modrinth.com/data/abc/icon.png").is_err());
+        assert!(super::validate_image_url("https://evil.example/icon.png").is_err());
+        assert!(safe_catalog_filename("faithful.zip", "zip").is_ok());
+        assert!(safe_catalog_filename("../faithful.zip", "zip").is_err());
     }
 }

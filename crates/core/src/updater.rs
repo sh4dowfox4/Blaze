@@ -308,6 +308,45 @@ pub async fn download_and_apply_update(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn resolved_update_target(old_target: &Path, asset_name: Option<&str>) -> PathBuf {
+    let Some(raw) = asset_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return old_target.to_path_buf();
+    };
+    if raw.contains("..") || raw.contains('\0') {
+        return old_target.to_path_buf();
+    }
+    let Some(name) = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    else {
+        return old_target.to_path_buf();
+    };
+    match old_target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => old_target.to_path_buf(),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_windows_batch_path(path: &Path) -> Result<String> {
+    let s = path.display().to_string();
+    if s.chars()
+        .any(|c| matches!(c, '"' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '!' | '\0'))
+    {
+        bail!("update path contains characters unsafe for the Windows update script");
+    }
+    Ok(s.replace('%', "%%"))
+}
+
 #[cfg(target_os = "linux")]
 async fn apply_linux_update(
     client: &HttpClient,
@@ -322,8 +361,9 @@ async fn apply_linux_update(
     let pid = std::process::id();
 
     if let Some(appimage_path) = appimage_env {
-        let target = PathBuf::from(appimage_path);
-        let parent = target
+        let old_target = PathBuf::from(appimage_path);
+        let new_target = resolved_update_target(&old_target, info.asset_name.as_deref());
+        let parent = old_target
             .parent()
             .ok_or_else(|| anyhow!("APPIMAGE path has no parent directory"))?;
         let tmp = parent.join(format!(".blaze-update-{pid}.tmp"));
@@ -333,15 +373,18 @@ async fn apply_linux_update(
         }
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("failed to make {} executable", tmp.display()))?;
-        std::fs::rename(&tmp, &target).with_context(|| {
+        std::fs::rename(&tmp, &new_target).with_context(|| {
             let _ = std::fs::remove_file(&tmp);
             format!(
                 "failed to replace AppImage at {} with {}",
-                target.display(),
+                new_target.display(),
                 tmp.display()
             )
         })?;
-        std::process::Command::new(&target)
+        if new_target != old_target {
+            let _ = std::fs::remove_file(&old_target);
+        }
+        std::process::Command::new(&new_target)
             .env_remove("APPIMAGE")
             .env_remove("APPDIR")
             .env_remove("OWD")
@@ -349,7 +392,12 @@ async fn apply_linux_update(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .with_context(|| format!("updated AppImage, but failed to relaunch {}", target.display()))?;
+            .with_context(|| {
+                format!(
+                    "updated AppImage, but failed to relaunch {}",
+                    new_target.display()
+                )
+            })?;
         Ok(())
     } else {
         let file_name = info
@@ -392,36 +440,59 @@ async fn apply_windows_update(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let target = std::env::current_exe().context("cannot determine current executable path")?;
-    let mut new_os = target.as_os_str().to_os_string();
-    new_os.push(".new");
-    let new_path = PathBuf::from(new_os);
+    let old_target = std::env::current_exe().context("cannot determine current executable path")?;
+    let new_target = resolved_update_target(&old_target, info.asset_name.as_deref());
+    let pid = std::process::id();
+    let parent = old_target
+        .parent()
+        .ok_or_else(|| anyhow!("current executable path has no parent directory"))?;
+    let new_path = parent.join(format!(".blaze-update-{pid}.exe.new"));
 
     if let Err(err) = stream_download(client, url, &new_path, info.asset_size, progress).await {
         let _ = tokio::fs::remove_file(&new_path).await;
         return Err(err);
     }
 
-    let pid = std::process::id();
     let script_path = std::env::temp_dir().join(format!("blaze-update-{pid}.cmd"));
-    let target_s = target.display().to_string();
-    let new_s = new_path.display().to_string();
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set /a tries=0\r\n\
-         :retry\r\n\
-         move /Y \"{new_s}\" \"{target_s}\" >nul 2>&1\r\n\
-         if not errorlevel 1 goto launch\r\n\
-         set /a tries+=1\r\n\
-         if %tries% GEQ 60 goto end\r\n\
-         ping -n 2 127.0.0.1 >nul\r\n\
-         goto retry\r\n\
-         :launch\r\n\
-         start \"\" \"{target_s}\"\r\n\
-         :end\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
-    );
+    let old_s = escape_windows_batch_path(&old_target)?;
+    let new_target_s = escape_windows_batch_path(&new_target)?;
+    let new_s = escape_windows_batch_path(&new_path)?;
+    let script = if new_target == old_target {
+        format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             set /a tries=0\r\n\
+             :retry\r\n\
+             move /Y \"{new_s}\" \"{old_s}\" >nul 2>&1\r\n\
+             if not errorlevel 1 goto launch\r\n\
+             set /a tries+=1\r\n\
+             if %tries% GEQ 60 goto end\r\n\
+             ping -n 2 127.0.0.1 >nul\r\n\
+             goto retry\r\n\
+             :launch\r\n\
+             start \"\" \"{old_s}\"\r\n\
+             :end\r\n\
+             del \"%~f0\" >nul 2>&1\r\n"
+        )
+    } else {
+        format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             move /Y \"{new_s}\" \"{new_target_s}\" >nul 2>&1\r\n\
+             if errorlevel 1 goto end\r\n\
+             start \"\" \"{new_target_s}\"\r\n\
+             set /a tries=0\r\n\
+             :cleanup\r\n\
+             del /F /Q \"{old_s}\" >nul 2>&1\r\n\
+             if not exist \"{old_s}\" goto end\r\n\
+             set /a tries+=1\r\n\
+             if %tries% GEQ 60 goto end\r\n\
+             ping -n 2 127.0.0.1 >nul\r\n\
+             goto cleanup\r\n\
+             :end\r\n\
+             del \"%~f0\" >nul 2>&1\r\n"
+        )
+    };
     std::fs::write(&script_path, script)
         .with_context(|| format!("failed to write update helper script {}", script_path.display()))?;
 
@@ -475,6 +546,54 @@ mod tests {
         ));
         assert!(!is_allowed_github_download_url("https://evil.example/blaze.exe"));
         assert!(!is_allowed_github_download_url("https://notgithub.com/blaze.exe"));
+    }
+
+    #[test]
+    fn resolves_versioned_update_target_filename() {
+        let old_linux = Path::new("/home/user/apps/Blaze-0.7.14-x86_64.AppImage");
+        assert_eq!(
+            resolved_update_target(old_linux, Some("Blaze-0.8.0-x86_64.AppImage")),
+            PathBuf::from("/home/user/apps/Blaze-0.8.0-x86_64.AppImage")
+        );
+        assert_eq!(
+            resolved_update_target(old_linux, Some("../evil.AppImage")),
+            old_linux.to_path_buf()
+        );
+        assert_eq!(
+            resolved_update_target(old_linux, None),
+            old_linux.to_path_buf()
+        );
+        assert_eq!(
+            resolved_update_target(
+                Path::new("/apps/Blaze-0.7.14-x86_64.exe"),
+                Some("sub/Blaze-0.8.0-x86_64.exe")
+            ),
+            PathBuf::from("/apps/Blaze-0.8.0-x86_64.exe")
+        );
+        assert_eq!(
+            resolved_update_target(
+                old_linux,
+                Some("Blaze&calc.exe.AppImage")
+            ),
+            old_linux.to_path_buf()
+        );
+    }
+
+    #[test]
+    fn escapes_and_rejects_unsafe_windows_batch_paths() {
+        assert_eq!(
+            escape_windows_batch_path(Path::new(r"C:\Apps\100%Blaze\blaze.exe")).unwrap(),
+            r"C:\Apps\100%%Blaze\blaze.exe"
+        );
+        for bad in [
+            r#"C:\Apps\bad"quote.exe"#,
+            r"C:\Apps\bad&calc.exe",
+            r"C:\Apps\bad|calc.exe",
+            r"C:\Apps\bad^calc.exe",
+            r"C:\Apps\bad!var!.exe",
+        ] {
+            assert!(escape_windows_batch_path(Path::new(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

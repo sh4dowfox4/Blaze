@@ -18,6 +18,7 @@ use stl_core::{
 use crate::screens::editor;
 use crate::state::{Screen, State};
 use crate::theme;
+use crate::ui;
 
 use details::draw_project_page;
 pub(crate) use parser::{
@@ -25,8 +26,9 @@ pub(crate) use parser::{
 };
 use versions::{loader_category_name, loader_display, normalized_loader};
 
-pub(super) const TYPE_FILTERS: [(&str, &str); 4] = [
+pub(super) const TYPE_FILTERS: [(&str, &str); 5] = [
     ("mods", "Mods"),
+    ("modpacks", "Modpacks"),
     ("resourcepacks", "Resource Packs"),
     ("datapacks", "Data Packs"),
     ("shaders", "Shaders"),
@@ -65,14 +67,18 @@ pub fn show(
         draw_header(ui, russian);
 
         let available = ui.available_size();
-        let filters_width = 248.0_f32.min((available.x * 0.36).max(210.0));
-        let column_gap = 18.0;
-        let results_width = (available.x - filters_width - column_gap).max(240.0);
+        let filters_width = 248.0_f32.min((available.x * 0.34).max(200.0));
+        let column_gap = 16.0;
+        let right_pad = 6.0;
+        let results_width = (available.x - filters_width - column_gap - right_pad).max(240.0);
 
         ui.allocate_ui_with_layout(
             egui::vec2(available.x, available.y),
             Layout::left_to_right(Align::Min),
             |content| {
+                // Zero horizontal item spacing so global 12px spacing doesn't push
+                // the right-hand Filters panel off-screen on Windows DPI scaling.
+                content.spacing_mut().item_spacing.x = 0.0;
                 content.allocate_ui_with_layout(
                     egui::vec2(results_width, available.y),
                     Layout::top_down(Align::Min),
@@ -109,9 +115,9 @@ fn draw_header(ui: &mut egui::Ui, russian: bool) {
         );
         ui.label(
             RichText::new(if russian {
-                "Находи моды, ресурспаки, датапаки и шейдеры для своих инстансов."
+                "Находи моды, сборки, ресурспаки, датапаки и шейдеры для своих инстансов."
             } else {
-                "Discover mods, resource packs, data packs and shaders for your instances."
+                "Discover mods, modpacks, resource packs, data packs and shaders for your instances."
             })
             .weak()
             .size(13.0),
@@ -131,7 +137,7 @@ fn draw_catalog_toolbar(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                 egui::Frame::new()
                     .fill(theme::SURFACE)
                     .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                    .corner_radius(egui::CornerRadius::same(10))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_PANEL))
                     .inner_margin(egui::Margin::symmetric(5, 4))
                     .show(row, |group| {
                         group.spacing_mut().item_spacing.x = 4.0;
@@ -145,7 +151,7 @@ fn draw_catalog_toolbar(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                 egui::Frame::new()
                     .fill(theme::SURFACE)
                     .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                    .corner_radius(egui::CornerRadius::same(10))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_PANEL))
                     .inner_margin(egui::Margin::symmetric(5, 4))
                     .show(row, |group| {
                         group.spacing_mut().item_spacing.x = 4.0;
@@ -153,6 +159,7 @@ fn draw_catalog_toolbar(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                             let label = if russian {
                                 match key {
                                     "mods" => "Моды",
+                                    "modpacks" => "Сборки",
                                     "resourcepacks" => "Ресурспаки",
                                     "datapacks" => "Датапаки",
                                     "shaders" => "Шейдеры",
@@ -182,24 +189,47 @@ fn toolbar_pill(
     active: bool,
     accent: egui::Color32,
 ) -> egui::Response {
-    let fill = if active {
-        accent.gamma_multiply(0.18)
+    // Custom fixed-size pill (like sidebar Home/Content): hover and active states
+    // never alter widget expansion or stroke geometry, so labels never shift.
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT_MUTED);
+    let size = egui::vec2((galley.size().x + 24.0).ceil(), 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hover_t = theme::anim_bool(ui.ctx(), response.id.with("hover"), response.hovered(), 0.14);
+    let sel_t = theme::anim_bool(ui.ctx(), response.id.with("sel"), active, 0.16);
+    let fill = if sel_t > 0.01 {
+        accent.gamma_multiply(0.18 * sel_t)
+    } else if hover_t > 0.01 {
+        theme::SURFACE_HI.gamma_multiply(hover_t)
     } else {
         egui::Color32::TRANSPARENT
     };
-    let stroke = if active {
-        egui::Stroke::new(1.0, accent.gamma_multiply(0.55))
-    } else {
-        egui::Stroke::NONE
-    };
-    let text_color = if active { accent } else { theme::TEXT_MUTED };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(13.0).strong().color(text_color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(7))
-            .min_size(egui::vec2(0.0, 28.0)),
-    )
+    let active_t = hover_t.max(sel_t);
+    let text_color = egui::Color32::from_rgb(
+        (theme::TEXT_MUTED.r() as f32 + (accent.r() as f32 - theme::TEXT_MUTED.r() as f32) * active_t) as u8,
+        (theme::TEXT_MUTED.g() as f32 + (accent.g() as f32 - theme::TEXT_MUTED.g() as f32) * active_t) as u8,
+        (theme::TEXT_MUTED.b() as f32 + (accent.b() as f32 - theme::TEXT_MUTED.b() as f32) * active_t) as u8,
+    );
+    let rounding = egui::CornerRadius::same(theme::RADIUS_CONTROL);
+    ui.painter().rect_filled(rect, rounding, fill);
+    if sel_t > 0.01 {
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, accent.gamma_multiply(0.55 * sel_t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn draw_filter_panel(
@@ -209,7 +239,8 @@ fn draw_filter_panel(
     width: f32,
     icons: &HashMap<String, egui::TextureHandle>,
 ) {
-    let any_active = !state.catalog_game_version.trim().is_empty()
+    let any_active = state.catalog_target_instance.is_some()
+        || !state.catalog_game_version.trim().is_empty()
         || !state.catalog_loader.is_empty()
         || !state.catalog_environment.is_empty();
 
@@ -217,15 +248,15 @@ fn draw_filter_panel(
         .fill(theme::SURFACE)
         .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
         .inner_margin(egui::Margin::symmetric(16, 16))
-        .corner_radius(egui::CornerRadius::same(12))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_PANEL))
         .show(ui, |panel| {
-            let inner_width = (width - 32.0).max(160.0);
+            let inner_width = (width - 32.0).max(140.0);
             panel.set_min_width(inner_width);
             panel.set_max_width(inner_width);
 
             panel.horizontal(|header| {
                 header.label(
-                    RichText::new(if russian { "Фильтры" } else { "Filters" })
+                    RichText::new(crate::i18n::tr("content.filters"))
                         .strong()
                         .size(16.0),
                 );
@@ -233,7 +264,7 @@ fn draw_filter_panel(
                     header.with_layout(Layout::right_to_left(Align::Center), |right| {
                         draw_tag(
                             right,
-                            if russian { "Активны" } else { "Active" },
+                            &crate::i18n::tr("content.active"),
                             theme::accent(),
                         );
                     });
@@ -243,9 +274,95 @@ fn draw_filter_panel(
             panel.separator();
             panel.add_space(12.0);
 
-            // 1. Game Version — manual text input + dropdown picker
+            // 0. Target Instance dropdown (icon · name · loader · version)
             panel.label(
-                RichText::new(if russian { "Версия игры" } else { "Game version" })
+                RichText::new(crate::i18n::tr("content.target_instance"))
+                    .strong()
+                    .size(13.0),
+            );
+            panel.add_space(4.0);
+            let target_summary = state
+                .catalog_target_instance
+                .as_deref()
+                .and_then(|tid| state.instances.iter().find(|i| i.id == tid))
+                .map(|inst| {
+                    let loader = loader_kind_label(inst.loader.kind());
+                    format!("{}  ·  {}  ·  {}", inst.name, loader, inst.version)
+                })
+                .unwrap_or_else(|| crate::i18n::tr("content.any_instance"));
+            let inst_btn = panel.add_sized(
+                [inner_width, 30.0],
+                theme::outline("")
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+            );
+            let ir = inst_btn.rect;
+            let fg = panel.visuals().text_color();
+            let galley = panel.painter().layout_no_wrap(
+                target_summary,
+                egui::FontId::proportional(12.5),
+                fg,
+            );
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(ir.left() + 10.0, ir.top()),
+                egui::pos2(ir.right() - 24.0, ir.bottom()),
+            );
+            panel.painter().with_clip_rect(clip).galley(
+                egui::pos2(ir.left() + 12.0, ir.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+            let icx = ir.right() - 14.0;
+            let icy = ir.center().y;
+            let chev = egui::Stroke::new(1.5, theme::TEXT_MUTED);
+            panel.painter().line_segment(
+                [egui::pos2(icx - 4.0, icy - 2.0), egui::pos2(icx, icy + 2.5)],
+                chev,
+            );
+            panel.painter().line_segment(
+                [egui::pos2(icx, icy + 2.5), egui::pos2(icx + 4.0, icy - 2.0)],
+                chev,
+            );
+            egui::Popup::menu(&inst_btn).show(|menu| {
+                menu.set_min_width(inner_width.max(240.0));
+                if menu
+                    .selectable_label(
+                        state.catalog_target_instance.is_none(),
+                        crate::i18n::tr("content.any_instance"),
+                    )
+                    .clicked()
+                {
+                    state.catalog_target_instance = None;
+                    state.catalog_page = 0;
+                    menu.close();
+                }
+                if !state.instances.is_empty() {
+                    menu.separator();
+                    let instances = state.instances.clone();
+                    for inst in &instances {
+                        let loader = loader_kind_label(inst.loader.kind());
+                        let is_selected =
+                            state.catalog_target_instance.as_deref() == Some(inst.id.as_str());
+                        if draw_instance_picker_row(menu, inst, loader, is_selected, true).clicked()
+                        {
+                            state.catalog_target_instance = Some(inst.id.clone());
+                            state.catalog_game_version = inst.version.clone();
+                            state.catalog_loader = match inst.loader.kind() {
+                                LoaderKind::Fabric => "Fabric".to_owned(),
+                                LoaderKind::Forge => "Forge".to_owned(),
+                                LoaderKind::NeoForge => "NeoForge".to_owned(),
+                                _ => String::new(),
+                            };
+                            state.catalog_page = 0;
+                            menu.close();
+                        }
+                    }
+                }
+            });
+            panel.add_space(14.0);
+
+            // 1. Game Version — bordered input + compact dropdown arrow
+            panel.label(
+                RichText::new(crate::i18n::tr("content.game_version"))
                     .strong()
                     .size(13.0),
             );
@@ -258,20 +375,26 @@ fn draw_filter_panel(
                 - dropdown_width
                 - clear_width
                 - if clear_width > 0.0 { input_gap * 2.0 } else { input_gap })
-                .max(80.0);
+                .max(60.0);
 
             panel.horizontal(|row| {
                 row.spacing_mut().item_spacing.x = input_gap;
+                row.spacing_mut().interact_size.y = 30.0;
                 row.add_sized(
-                    [text_width, 34.0],
+                    [text_width, 30.0],
                     egui::TextEdit::singleline(&mut state.catalog_game_version)
-                        .hint_text(if russian { "Любая (1.21.1)" } else { "Any (1.21.1)" })
-                        .margin(egui::vec2(10.0, 7.0)),
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(egui::Margin::symmetric(10, 4))
+                        .hint_text(if russian { "Любая (1.21.1)" } else { "Any (1.21.1)" }),
                 );
 
                 if !typed_version.is_empty()
                     && row
-                        .add_sized([28.0, 34.0], egui::Button::new("×"))
+                        .add_sized(
+                            [28.0, 30.0],
+                            theme::soft(egui::RichText::new("×"))
+                                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+                        )
                         .on_hover_text(if russian { "Очистить версию" } else { "Clear version" })
                         .clicked()
                 {
@@ -279,63 +402,79 @@ fn draw_filter_panel(
                     state.catalog_page = 0;
                 }
 
-                egui::ComboBox::from_id_salt("catalog-game-version-dropdown")
-                    .selected_text("")
-                    .width(dropdown_width)
-                    .show_ui(row, |menu| {
-                        menu.set_min_width(160.0);
-                        if menu
-                            .selectable_label(
-                                state.catalog_game_version.trim().is_empty(),
-                                if russian { "Любая версия" } else { "Any version" },
-                            )
-                            .clicked()
-                        {
-                            state.catalog_game_version.clear();
-                            state.catalog_page = 0;
-                        }
-                        menu.separator();
-                        let releases: Vec<String> = state
-                            .versions
-                            .iter()
-                            .filter(|v| {
-                                v.kind == stl_core::VersionKind::Release
-                                    && (typed_version.is_empty()
-                                        || v.id.to_ascii_lowercase().contains(&typed_version))
+                let arrow_resp = row.add_sized(
+                    [dropdown_width, 30.0],
+                    theme::soft("")
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+                );
+                let ar = arrow_resp.rect;
+                let tri = vec![
+                    egui::pos2(ar.center().x - 4.5, ar.center().y - 2.0),
+                    egui::pos2(ar.center().x + 4.5, ar.center().y - 2.0),
+                    egui::pos2(ar.center().x, ar.center().y + 3.0),
+                ];
+                row.painter().add(egui::Shape::convex_polygon(
+                    tri,
+                    if arrow_resp.hovered() { egui::Color32::WHITE } else { theme::TEXT_MUTED },
+                    egui::Stroke::NONE,
+                ));
+                let menu_width = 180.0;
+                egui::Popup::menu(&arrow_resp).show(|menu| {
+                    menu.set_min_width(menu_width);
+                    menu.set_max_width(menu_width);
+                    if draw_filter_menu_row(
+                        menu,
+                        state.catalog_game_version.trim().is_empty(),
+                        if russian { "Любая версия" } else { "Any version" },
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.catalog_game_version.clear();
+                        state.catalog_page = 0;
+                        menu.close();
+                    }
+                    menu.separator();
+                    let releases: Vec<String> = state
+                        .versions
+                        .iter()
+                        .filter(|v| {
+                            v.kind == stl_core::VersionKind::Release
+                                && (typed_version.is_empty()
+                                    || v.id.to_ascii_lowercase().contains(&typed_version))
+                        })
+                        .map(|v| v.id.clone())
+                        .collect();
+                    if releases.is_empty() {
+                        menu.label(
+                            RichText::new(if russian {
+                                "Совпадений нет"
+                            } else {
+                                "No matches"
                             })
-                            .take(40)
-                            .map(|v| v.id.clone())
-                            .collect();
-                        if releases.is_empty() {
-                            menu.label(
-                                RichText::new(if russian {
-                                    "Совпадений нет"
-                                } else {
-                                    "No matches"
-                                })
-                                .weak()
-                                .size(12.0),
-                            );
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(240.0)
-                                .show(menu, |scroll| {
-                                    for ver in releases {
-                                        let selected = state.catalog_game_version.trim() == ver;
-                                        if scroll.selectable_label(selected, &ver).clicked() {
-                                            state.catalog_game_version = ver;
-                                            state.catalog_page = 0;
-                                        }
+                            .weak()
+                            .size(12.0),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(menu, |scroll| {
+                                for ver in releases {
+                                    let selected = state.catalog_game_version.trim() == ver;
+                                    if draw_filter_menu_row(scroll, selected, &ver, None).clicked() {
+                                        state.catalog_game_version = ver;
+                                        state.catalog_page = 0;
+                                        scroll.close();
                                     }
-                                });
-                        }
-                    });
+                                }
+                            });
+                    }
+                });
             });
 
             // 2. Loader dropdown
             match state.catalog_kind.as_str() {
-                "mods" => {
-                    // 2. Loader dropdown (icon drawn INSIDE the button next to label)
+                "mods" | "modpacks" => {
                     panel.add_space(14.0);
                     panel.label(
                         RichText::new(if russian { "Загрузчик модов" } else { "Mod loader" })
@@ -365,44 +504,36 @@ fn draw_filter_panel(
                         icons,
                     );
 
-                    // 3. Environment dropdown (replaces radio buttons)
-                    panel.add_space(14.0);
-                    panel.label(
-                        RichText::new(if russian { "Среда (Environment)" } else { "Environment" })
-                            .strong()
-                            .size(13.0),
-                    );
-                    panel.add_space(4.0);
-                    let env_label = match state.catalog_environment.as_str() {
-                        "Client" => if russian { "Только клиент" } else { "Client only" },
-                        "Server" => if russian { "Только сервер" } else { "Server only" },
-                        "Client and Server" => {
-                            if russian { "Клиент и сервер" } else { "Client and Server" }
+                    if state.catalog_kind == "mods" {
+                        panel.add_space(14.0);
+                        panel.label(
+                            RichText::new(if russian { "Среда (Environment)" } else { "Environment" })
+                                .strong()
+                                .size(13.0),
+                        );
+                        panel.add_space(4.0);
+                        let env_options = [
+                            ("", if russian { "Любая" } else { "Any" }),
+                            ("Client", if russian { "Только клиент" } else { "Client only" }),
+                            ("Server", if russian { "Только сервер" } else { "Server only" }),
+                            (
+                                "Client and Server",
+                                if russian { "Клиент и сервер" } else { "Client and Server" },
+                            ),
+                        ];
+                        let before_env = state.catalog_environment.clone();
+                        draw_simple_dropdown(
+                            panel,
+                            "catalog-environment-filter",
+                            &mut state.catalog_environment,
+                            &env_options,
+                            if russian { "Любая" } else { "Any" },
+                            inner_width,
+                        );
+                        if state.catalog_environment != before_env {
+                            state.catalog_page = 0;
                         }
-                        _ => if russian { "Любая" } else { "Any" },
-                    };
-                    egui::ComboBox::from_id_salt("catalog-environment-filter")
-                        .selected_text(env_label)
-                        .width(inner_width)
-                        .show_ui(panel, |menu| {
-                            for (value, label_en, label_ru) in [
-                                ("", "Any", "Любая"),
-                                ("Client", "Client only", "Только клиент"),
-                                ("Server", "Server only", "Только сервер"),
-                                ("Client and Server", "Client and Server", "Клиент и сервер"),
-                            ] {
-                                if menu
-                                    .selectable_label(
-                                        state.catalog_environment == value,
-                                        if russian { label_ru } else { label_en },
-                                    )
-                                    .clicked()
-                                {
-                                    state.catalog_environment = value.to_owned();
-                                    state.catalog_page = 0;
-                                }
-                            }
-                        });
+                    }
                 }
                 "shaders" => {
                     panel.add_space(14.0);
@@ -438,7 +569,6 @@ fn draw_filter_panel(
                         icons,
                     );
                 }
-                // Resource packs and data packs are not tied to a mod loader.
                 "resourcepacks" | "datapacks" => {}
                 _ => {}
             }
@@ -446,7 +576,7 @@ fn draw_filter_panel(
             panel.add_space(16.0);
             panel.separator();
             panel.add_space(12.0);
-            let clear_btn = egui::Button::new(
+            let clear_btn = theme::tonal(
                 RichText::new(if russian { "Сбросить фильтры" } else { "Clear filters" })
                     .strong()
                     .color(if any_active {
@@ -454,23 +584,21 @@ fn draw_filter_panel(
                     } else {
                         theme::TEXT_MUTED
                     }),
+                any_active,
+                theme::BG,
+                theme::accent(),
             )
-            .fill(if any_active {
-                theme::accent().gamma_multiply(0.14)
-            } else {
-                theme::BG
-            })
-            .stroke(egui::Stroke::new(
-                1.0,
-                if any_active {
-                    theme::accent().gamma_multiply(0.5)
-                } else {
-                    theme::SURFACE_HI
-                },
-            ))
-            .corner_radius(egui::CornerRadius::same(8))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(egui::vec2(inner_width, 34.0));
-            if panel.add_enabled(any_active, clear_btn).clicked() {
+            let clear_clicked = panel
+                .allocate_ui_with_layout(
+                    egui::vec2(inner_width, 34.0),
+                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |slot| slot.add_enabled(any_active, clear_btn).clicked(),
+                )
+                .inner;
+            if clear_clicked {
+                state.catalog_target_instance = None;
                 state.catalog_game_version.clear();
                 state.catalog_loader.clear();
                 state.catalog_environment.clear();
@@ -484,7 +612,7 @@ fn provider_button(ui: &mut egui::Ui, state: &mut State, provider: &str, label: 
     let accent = if provider == "curseforge" {
         egui::Color32::from_rgb(241, 134, 64)
     } else {
-        theme::accent()
+        egui::Color32::from_rgb(27, 217, 106)
     };
     if toolbar_pill(ui, label, selected, accent).clicked() {
         state.catalog_provider = provider.to_owned();
@@ -496,56 +624,64 @@ fn draw_search(ui: &mut egui::Ui, state: &mut State, russian: bool) {
     let previous_size = state.catalog_page_size;
     let previous_sort = state.catalog_sort.clone();
     let previous_query = state.catalog_search.clone();
-    ui.horizontal(|bar| {
-        bar.spacing_mut().item_spacing.x = 8.0;
-        let available = bar.available_width();
-        let control_width = 110.0 + 200.0 + 24.0;
-        let search_width = (available - control_width).max(170.0);
-        bar.add_sized(
-            [search_width, 36.0],
-            egui::TextEdit::singleline(&mut state.catalog_search)
-                .font(egui::TextStyle::Body)
-                .margin(egui::vec2(12.0, 8.0))
-                .hint_text(if russian {
-                    "Поиск по названию, автору или категории..."
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 32.0),
+        Layout::left_to_right(Align::Center),
+        |bar| {
+            bar.spacing_mut().item_spacing.x = 8.0;
+            bar.spacing_mut().interact_size.y = 30.0;
+            let available = bar.available_width();
+            let control_width = 112.0 + 224.0 + 24.0;
+            let search_width = (available - control_width).max(140.0);
+            bar.add_sized(
+                [search_width, 30.0],
+                egui::TextEdit::singleline(&mut state.catalog_search)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .font(egui::TextStyle::Body)
+                    .margin(egui::Margin::symmetric(10, 4))
+                    .hint_text(if russian {
+                        "Поиск по названию, автору или категории..."
+                    } else {
+                        "Search mods, authors or categories..."
+                    }),
+            );
+
+            egui::ComboBox::from_id_salt("catalog-page-size")
+                .selected_text(format!("{} / {}", if russian { "На стр." } else { "Per page" }, state.catalog_page_size))
+                .width(112.0)
+                .truncate()
+                .show_ui(bar, |menu| {
+                    for amount in [5_usize, 10, 15, 20, 50, 100] {
+                        menu.selectable_value(&mut state.catalog_page_size, amount, amount.to_string());
+                    }
+                });
+
+            if state.catalog_sort == "published" {
+                state.catalog_sort = "relevance".into();
+            }
+            egui::ComboBox::from_id_salt("catalog-sort")
+                .selected_text(if russian {
+                    format!("Сортировка: {}", match state.catalog_sort.as_str() {
+                        "downloads" => "По загрузкам",
+                        "updated" => "Дата обновления",
+                        _ => "По релевантности",
+                    })
                 } else {
-                    "Search mods, authors or categories..."
-                }),
-        );
-
-        egui::ComboBox::from_id_salt("catalog-page-size")
-            .selected_text(format!("{} / {}", if russian { "На стр." } else { "Per page" }, state.catalog_page_size))
-            .width(106.0)
-            .show_ui(bar, |menu| {
-                for amount in [5_usize, 10, 15, 20, 50, 100] {
-                    menu.selectable_value(&mut state.catalog_page_size, amount, amount.to_string());
-                }
-            });
-
-        if state.catalog_sort == "published" {
-            state.catalog_sort = "relevance".into();
-        }
-        egui::ComboBox::from_id_salt("catalog-sort")
-            .selected_text(if russian {
-                format!("Сортировка: {}", match state.catalog_sort.as_str() {
-                    "downloads" => "По загрузкам",
-                    "updated" => "Дата обновления",
-                    _ => "По релевантности",
+                    format!("Sort by: {}", match state.catalog_sort.as_str() {
+                        "downloads" => "Downloads",
+                        "updated" => "Date updated",
+                        _ => "Relevance",
+                    })
                 })
-            } else {
-                format!("Sort by: {}", match state.catalog_sort.as_str() {
-                    "downloads" => "Downloads",
-                    "updated" => "Date updated",
-                    _ => "Relevance",
-                })
-            })
-            .width(196.0)
-            .show_ui(bar, |menu| {
-                menu.selectable_value(&mut state.catalog_sort, "relevance".into(), if russian { "По релевантности" } else { "Relevance" });
-                menu.selectable_value(&mut state.catalog_sort, "downloads".into(), if russian { "По загрузкам" } else { "Downloads" });
-                menu.selectable_value(&mut state.catalog_sort, "updated".into(), if russian { "Дата обновления" } else { "Date updated" });
-            });
-    });
+                .width(224.0)
+                .truncate()
+                .show_ui(bar, |menu| {
+                    menu.selectable_value(&mut state.catalog_sort, "relevance".into(), if russian { "По релевантности" } else { "Relevance" });
+                    menu.selectable_value(&mut state.catalog_sort, "downloads".into(), if russian { "По загрузкам" } else { "Downloads" });
+                    menu.selectable_value(&mut state.catalog_sort, "updated".into(), if russian { "Дата обновления" } else { "Date updated" });
+                });
+        },
+    );
     if previous_size != state.catalog_page_size
         || previous_sort != state.catalog_sort
         || previous_query != state.catalog_search
@@ -629,7 +765,7 @@ fn draw_results(
                     .layout(Layout::top_down(Align::Min)),
                 |list_ui| {
                     list_ui.set_min_size(list_rect.size());
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
                         .id_salt("content-catalog-list")
                         .auto_shrink([false, false])
                         .max_height(list_rect.height().max(1.0))
@@ -676,7 +812,7 @@ fn draw_catalog_pagination(ui: &mut egui::Ui, state: &mut State, russian: bool) 
     egui::Frame::new()
         .fill(theme::SURFACE_HI)
         .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI.gamma_multiply(1.8)))
-        .corner_radius(egui::CornerRadius::same(9))
+        .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |footer| {
             footer.set_min_width(footer.available_width());
@@ -707,19 +843,21 @@ fn draw_chevron_button(ui: &mut egui::Ui, left: bool, enabled: bool) -> egui::Re
     let fill = if !enabled {
         theme::SURFACE
     } else if response.hovered() {
-        theme::accent().gamma_multiply(0.32)
+        theme::SURFACE_HI
     } else {
         theme::SURFACE
     };
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(7), fill);
-    let border = if enabled {
-        theme::TEXT_MUTED.gamma_multiply(0.72)
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(8), fill);
+    let border = if !enabled {
+        theme::TEXT_MUTED.gamma_multiply(0.30)
+    } else if response.hovered() {
+        theme::SURFACE_HI
     } else {
-        theme::TEXT_MUTED.gamma_multiply(0.42)
+        theme::TEXT_MUTED.gamma_multiply(0.45)
     };
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(7),
+        egui::CornerRadius::same(8),
         egui::Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
@@ -753,7 +891,7 @@ fn draw_item(
     russian: bool,
 ) {
     const AVATAR_SIZE: f32 = 92.0;
-    const CARD_HEIGHT: f32 = 112.0;
+    const CARD_HEIGHT: f32 = MOD_CARD_HEIGHT;
     const ACTIONS_WIDTH: f32 = 198.0;
     const ROW_GAP: f32 = 16.0;
 
@@ -803,10 +941,9 @@ fn draw_item(
                         });
                     open_clicked = tile_response.clicked();
                     let hovered_now = tile_response.hovered()
-                        || row
-                            .ctx()
-                            .pointer_latest_pos()
-                            .is_some_and(|pos| row_rect.contains(pos));
+                        || row.ctx().pointer_latest_pos().is_some_and(|pos| {
+                            row_rect.contains(pos) && row.clip_rect().contains(pos)
+                        });
                     row.ctx()
                         .data_mut(|data| data.insert_temp(card_id, hovered_now));
 
@@ -833,6 +970,7 @@ fn draw_item(
                             .layout(Layout::top_down(Align::Min)),
                         |avatar| draw_item_avatar(avatar, item, icons, AVATAR_SIZE),
                     );
+                    let mut tags_top = 79.0;
                     row.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(info_rect)
@@ -840,7 +978,8 @@ fn draw_item(
                         |info| {
                             info.set_min_width(info_width);
                             info.set_max_width(info_width);
-                            draw_item_info(info, item, russian, icons);
+                            info.shrink_clip_rect(info_rect);
+                            tags_top = draw_item_info(info, item, russian, icons);
                         },
                     );
                     row.scope_builder(
@@ -873,10 +1012,12 @@ fn draw_item(
                             );
 
                             const STATS_HEIGHT: f32 = 22.0;
+                            // Align the metrics row with the category chips on the
+                            // left side of the card.
                             let stats_rect = egui::Rect::from_min_size(
                                 egui::pos2(
                                     action_rect.right() - ACTIONS_WIDTH,
-                                    action_rect.bottom() - STATS_HEIGHT,
+                                    action_rect.top() + tags_top,
                                 ),
                                 egui::vec2(ACTIONS_WIDTH, STATS_HEIGHT),
                             );
@@ -897,94 +1038,114 @@ fn draw_item(
     }
 }
 
+const MOD_CARD_HEIGHT: f32 = 112.0;
+
+/// Draws title, author, description and tags. Returns the top offset of the
+/// category chip row (relative to the start of the info column) so the action
+/// column can align its metrics row with it.
 fn draw_item_info(
     ui: &mut egui::Ui,
     item: &CatalogProject,
     russian: bool,
     icons: &HashMap<String, egui::TextureHandle>,
-) {
+) -> f32 {
+    let start_top = ui.cursor().top();
     ui.spacing_mut().item_spacing.y = 3.0;
-    ui.horizontal(|title_row| {
-        title_row.spacing_mut().item_spacing.x = 8.0;
-        title_row.add(
-            egui::Label::new(
-                RichText::new(&item.title)
-                    .strong()
-                    .size(16.5)
-                    .color(egui::Color32::from_rgb(245, 247, 250)),
-            )
-            .truncate(),
-        );
-    });
-    ui.label(
-        RichText::new(format!(
-            "{} {}",
-            if russian { "от" } else { "by" },
-            item.author
-        ))
-        .weak()
-        .size(12.0),
+    let meta_width = ui.available_width();
+    ui::truncated_label(
+        ui,
+        &item.title,
+        16.5,
+        true,
+        Some(egui::Color32::from_rgb(245, 247, 250)),
+        meta_width,
     );
-    if !item.description.is_empty() {
-        let summary = truncate_card_description(&item.description, 145);
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(summary)
-                    .color(egui::Color32::from_rgb(190, 196, 206))
-                    .size(12.8),
-            )
-            .wrap(),
-        );
-    }
+    let author = format!(
+        "{} {}",
+        if russian { "от" } else { "by" },
+        item.author
+    );
+    ui::truncated_label(
+        ui,
+        &author,
+        12.0,
+        false,
+        Some(theme::TEXT_MUTED),
+        meta_width,
+    );
+    // Reserve a fixed two-line description slot so the category chips keep a
+    // consistent vertical position across cards regardless of summary length.
+    ui.add_space(2.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(meta_width, 30.0),
+        Layout::top_down(Align::Min),
+        |description| {
+            description.set_min_size(egui::vec2(meta_width, 30.0));
+            if !item.description.is_empty() {
+                ui::wrap_elided_label(
+                    description,
+                    &item.description,
+                    12.8,
+                    false,
+                    Some(egui::Color32::from_rgb(190, 196, 206)),
+                    meta_width,
+                    2,
+                );
+            }
+        },
+    );
     ui.add_space(4.0);
 
-    ui.allocate_ui_with_layout(
+    let tags = ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), 24.0),
         Layout::left_to_right(Align::Center),
         |tags_row| {
+            tags_row.shrink_clip_rect(tags_row.max_rect());
             tags_row.spacing_mut().item_spacing.x = 6.0;
-            tags_row.horizontal(|tags| {
-                let environment = if item.environment == "Client" {
-                    if russian { "Клиент" } else { "Client" }
-                } else if item.environment == "Server" {
-                    if russian { "Сервер" } else { "Server" }
-                } else if item.environment == "Client and Server" {
-                    if russian { "Клиент и сервер" } else { "Client & Server" }
-                } else {
-                    "—"
-                };
-                if environment != "—" {
-                    draw_tag(tags, environment, theme::accent());
-                }
+            // Add tag widgets directly to this row. A nested `horizontal()` would
+            // impose the default 36 px row height inside a 24 px row and push
+            // the chips below the clip rect, cutting off their bottom edge.
+            let environment = if item.environment == "Client" {
+                if russian { "Клиент" } else { "Client" }
+            } else if item.environment == "Server" {
+                if russian { "Сервер" } else { "Server" }
+            } else if item.environment == "Client and Server" {
+                if russian { "Клиент и сервер" } else { "Client & Server" }
+            } else {
+                "—"
+            };
+            if environment != "—" {
+                draw_tag(tags_row, environment, theme::accent());
+            }
 
-                let mut shown_loaders = Vec::new();
-                let mut shown_categories = 0usize;
-                for category in &item.categories {
-                    if let Some(loader) = loader_category_name(category) {
-                        if loader != "quilt" && !shown_loaders.contains(&loader) && shown_loaders.len() < 3 {
-                            draw_loader_tag(tags, &loader, icons);
-                            shown_loaders.push(loader);
-                        }
-                    } else if shown_categories < 2 {
-                        let pretty = format_category_label(category);
-                        draw_tag(tags, &pretty, theme::TEXT_MUTED);
-                        shown_categories += 1;
+            let mut shown_loaders = Vec::new();
+            let mut shown_categories = 0usize;
+            for category in &item.categories {
+                if let Some(loader) = loader_category_name(category) {
+                    if loader != "quilt" && !shown_loaders.contains(&loader) && shown_loaders.len() < 3 {
+                        draw_loader_tag(tags_row, &loader, icons);
+                        shown_loaders.push(loader);
                     }
+                } else if shown_categories < 2 {
+                    let pretty = format_category_label(category);
+                    draw_tag(tags_row, &pretty, theme::TEXT_MUTED);
+                    shown_categories += 1;
                 }
-                for loader in &item.loaders {
-                    let normalized = normalized_loader(loader);
-                    if normalized != "quilt"
-                        && !shown_loaders.contains(&normalized)
-                        && shown_loaders.len() < 3
-                    {
-                        draw_loader_tag(tags, &normalized, icons);
-                        shown_loaders.push(normalized);
-                    }
+            }
+            for loader in &item.loaders {
+                let normalized = normalized_loader(loader);
+                if normalized != "quilt"
+                    && !shown_loaders.contains(&normalized)
+                    && shown_loaders.len() < 3
+                {
+                    draw_loader_tag(tags_row, &normalized, icons);
+                    shown_loaders.push(normalized);
                 }
-            });
+            }
         },
     );
+    // Chips are 22 px tall and centered in the 24 px row.
+    tags.response.rect.top() - start_top + 1.0
 }
 
 pub(super) fn format_category_label(raw: &str) -> String {
@@ -1006,19 +1167,6 @@ pub(super) fn format_category_label(raw: &str) -> String {
     }
 }
 
-fn truncate_card_description(text: &str, max_chars: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_none() {
-        return single_line;
-    }
-    let cut = collected
-        .rfind(' ')
-        .filter(|idx| *idx > max_chars / 2)
-        .unwrap_or(collected.len());
-    format!("{}…", collected[..cut].trim_end())
-}
 
 pub(super) fn draw_item_avatar(
     ui: &mut egui::Ui,
@@ -1291,25 +1439,61 @@ pub(super) fn draw_add_to_instance_button(
     } else {
         "+ Add to instance"
     };
-    if project.kind != "mods" {
+    if project.kind == "modpacks" {
+        let install_label = if russian {
+            "+ Установить сборку"
+        } else {
+            "+ Install modpack"
+        };
+        let installing = state.is_catalog_installing(&project.title);
+        let clicked = ui
+            .allocate_ui_with_layout(
+                egui::vec2(min_width, height),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |slot| {
+                    slot.add_enabled(
+                        !installing,
+                        theme::primary_sized(install_label, 13.5)
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                            .min_size(egui::vec2(min_width, height))
+                            .truncate(),
+                    )
+                    .clicked()
+                },
+            )
+            .inner;
+        if clicked {
+            state.catalog_next_install_request_id =
+                state.catalog_next_install_request_id.wrapping_add(1).max(1);
+            core.send(Command::InstallCatalogModpack {
+                request_id: state.catalog_next_install_request_id,
+                request: CatalogAutoInstallRequest {
+                    provider: project.provider,
+                    project_id: project.project_id.clone(),
+                    project_title: project.title.clone(),
+                    kind: project.kind.clone(),
+                    icon_url: project.icon_url.clone(),
+                },
+            });
+        }
+        return;
+    }
+    if !matches!(project.kind.as_str(), "mods" | "shaders" | "resourcepacks") {
         ui.add_enabled(
             false,
-            egui::Button::new(label_text)
+            theme::neutral(label_text)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
                 .min_size(egui::vec2(min_width, height))
-                .corner_radius(egui::CornerRadius::same(8)),
+                .truncate(),
         );
         return;
     }
 
-    let installing = state.catalog_installing.contains(&project.title);
-    let accent = theme::accent();
-    let [r, g, b, _] = accent.to_array();
-    let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-    let fg_color = if luminance > 155.0 {
-        egui::Color32::from_rgb(16, 18, 22)
-    } else {
-        egui::Color32::WHITE
-    };
+    let installing = state.is_catalog_installing(&project.title);
+    let target_instance = state
+        .catalog_target_instance
+        .as_deref()
+        .and_then(|tid| state.instances.iter().find(|i| i.id == tid).cloned());
     let response = ui
         .allocate_ui_with_layout(
             egui::vec2(min_width, height),
@@ -1317,40 +1501,44 @@ pub(super) fn draw_add_to_instance_button(
             |slot| {
                 slot.add_enabled(
                     !installing,
-                    egui::Button::new(
-                        RichText::new(label_text)
-                            .strong()
-                            .size(13.5)
-                            .color(fg_color),
-                    )
-                    .fill(accent)
-                    .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.75)))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(min_width, height)),
+                    theme::primary_sized(label_text, 13.5)
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                        .min_size(egui::vec2(min_width, height))
+                        .truncate(),
                 )
             },
         )
         .inner;
+    if let Some(target) = target_instance {
+        if response
+            .on_hover_text(format!("→ {}", target.name))
+            .clicked()
+        {
+            send_auto_install(state, core, project, &target.id);
+        }
+        return;
+    }
     egui::Popup::menu(&response).show(|menu| {
-        menu.set_min_width(min_width.max(240.0));
-        menu.label(RichText::new(if russian { "Выбери инстанс" } else { "Choose an instance" }).strong());
+        let menu_width = min_width.max(300.0).min(380.0);
+        menu.set_min_width(menu_width);
+        menu.set_max_width(menu_width);
+        menu.label(RichText::new(crate::i18n::tr("content.choose_instance")).strong());
         let instances = state.instances.clone();
         if instances.is_empty() {
-            menu.label(if russian { "Пока нет созданных инстансов." } else { "You have no instances yet." });
+            menu.label(crate::i18n::tr("content.no_instances"));
         }
         for instance in &instances {
             let loader = loader_kind_label(instance.loader.kind());
-            let supported_loader = instance.loader.kind() != LoaderKind::Vanilla;
+            let requires_mod_loader = project.kind == "mods";
+            let supported_loader = !requires_mod_loader
+                || !matches!(instance.loader.kind(), LoaderKind::Vanilla | LoaderKind::Horizon);
             let metadata_suggests_compatible = (project.game_versions.is_empty()
                 || project.game_versions.iter().any(|version| version == &instance.version))
-                && (project.loaders.is_empty()
+                && (!requires_mod_loader
+                    || project.loaders.is_empty()
                     || project.loaders.iter().any(|loader| loader_matches(loader, instance.loader.kind())));
             let enabled = supported_loader && !instance.version.is_empty();
-            let item_resp = menu.add_enabled(
-                enabled,
-                egui::Button::new(format!("{}  ·  {} / {}", instance.name, instance.version, loader)),
-            );
-            if item_resp.clicked() {
+            if draw_instance_picker_row(menu, instance, loader, false, enabled).clicked() {
                 send_auto_install(state, core, project, &instance.id);
                 menu.close();
             }
@@ -1361,20 +1549,41 @@ pub(super) fn draw_add_to_instance_button(
                     "Mods require Fabric, Forge, or NeoForge."
                 }).weak().small());
             } else if !metadata_suggests_compatible {
-                menu.label(RichText::new(if russian {
+                let note = if russian {
                     format!("{}: совместимость будет проверена перед загрузкой", instance.name)
                 } else {
                     format!("{}: compatibility will be verified before download", instance.name)
-                }).weak().small());
+                };
+                ui::wrap_elided_label(
+                    menu,
+                    &note,
+                    10.5,
+                    false,
+                    Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
+                    menu.available_width(),
+                    2,
+                );
             }
         }
         menu.separator();
-        if menu.button(if russian { "Создать новый инстанс и добавить" } else { "Create new instance and add" }).clicked() {
+        if menu
+            .add(
+                theme::neutral(if russian {
+                    "Создать новый инстанс и добавить"
+                } else {
+                    "Create new instance and add"
+                })
+                .truncate()
+                .min_size(egui::vec2(menu.available_width(), 30.0)),
+            )
+            .clicked()
+        {
             state.catalog_pending_install = Some(CatalogAutoInstallRequest {
                 provider: project.provider,
                 project_id: project.project_id.clone(),
                 project_title: project.title.clone(),
                 kind: project.kind.clone(),
+                icon_url: project.icon_url.clone(),
             });
             let mut draft = Instance::default();
             draft.name = format!("{} Instance", project.title);
@@ -1604,6 +1813,7 @@ pub(super) fn send_auto_install(state: &mut State, core: &Core, project: &Catalo
             project_id: project.project_id.clone(),
             project_title: project.title.clone(),
             kind: project.kind.clone(),
+            icon_url: project.icon_url.clone(),
         },
     });
 }
@@ -1646,7 +1856,7 @@ pub(super) fn draw_tag(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let width = galley.size().x + 16.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, TAG_HEIGHT), egui::Sense::hover());
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(6), color.gamma_multiply(0.16));
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_BADGE), color.gamma_multiply(0.16));
     ui.painter().galley(
         egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -1679,6 +1889,121 @@ pub(super) fn draw_loader_tag(ui: &mut egui::Ui, loader: &str, icons: &HashMap<S
     );
 }
 
+/// Renders one instance choice as: `[icon]  Name   Loader   Version`.
+fn draw_instance_picker_row(
+    ui: &mut egui::Ui,
+    instance: &Instance,
+    loader: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(220.0);
+    let height = 30.0;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let hover = enabled && response.hovered();
+    let fill = if selected {
+        theme::accent().gamma_multiply(0.20)
+    } else if hover {
+        theme::SURFACE_HI
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_BADGE), fill);
+
+    // Compact rounded icon square with instance initial (or loader color)
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(20.0, 20.0),
+    );
+    let badge_color = match instance.loader.kind() {
+        LoaderKind::Fabric => egui::Color32::from_rgb(189, 169, 134),
+        LoaderKind::Forge => egui::Color32::from_rgb(112, 130, 178),
+        LoaderKind::NeoForge => egui::Color32::from_rgb(222, 128, 60),
+        LoaderKind::Horizon => egui::Color32::from_rgb(76, 175, 255),
+        LoaderKind::Vanilla => egui::Color32::from_rgb(92, 172, 92),
+    };
+    ui.painter().rect_filled(
+        icon_rect,
+        egui::CornerRadius::same(5),
+        badge_color.gamma_multiply(if enabled { 0.28 } else { 0.14 }),
+    );
+    let initial = instance
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "M".to_owned());
+    ui.painter().text(
+        icon_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(11.0),
+        if enabled { badge_color } else { theme::TEXT_MUTED },
+    );
+
+    let name_color = if !enabled {
+        theme::TEXT_MUTED.gamma_multiply(0.55)
+    } else if selected {
+        theme::accent()
+    } else {
+        egui::Color32::WHITE
+    };
+    let meta_color = if enabled {
+        theme::TEXT_MUTED
+    } else {
+        theme::TEXT_MUTED.gamma_multiply(0.5)
+    };
+    let text_x = icon_rect.right() + 8.0;
+    let ver_galley = ui.painter().layout_no_wrap(
+        instance.version.clone(),
+        egui::FontId::proportional(11.5),
+        meta_color,
+    );
+    let loader_galley = ui.painter().layout_no_wrap(
+        loader.to_owned(),
+        egui::FontId::proportional(11.5),
+        meta_color,
+    );
+    let ver_x = rect.right() - 8.0 - ver_galley.size().x;
+    let loader_x = ver_x - 8.0 - loader_galley.size().x;
+    let name_clip = egui::Rect::from_min_max(
+        egui::pos2(text_x, rect.top()),
+        egui::pos2((loader_x - 8.0).max(text_x), rect.bottom()),
+    );
+    let name_galley = ui.painter().layout_no_wrap(
+        instance.name.clone(),
+        egui::FontId::proportional(12.5),
+        name_color,
+    );
+    ui.painter().with_clip_rect(name_clip).galley(
+        egui::pos2(text_x, rect.center().y - name_galley.size().y * 0.5),
+        name_galley,
+        name_color,
+    );
+    ui.painter().galley(
+        egui::pos2(loader_x, rect.center().y - loader_galley.size().y * 0.5),
+        loader_galley,
+        meta_color,
+    );
+    ui.painter().galley(
+        egui::pos2(ver_x, rect.center().y - ver_galley.size().y * 0.5),
+        ver_galley,
+        meta_color,
+    );
+
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// Renders a full-width dropdown button with the selected loader's icon drawn
 /// directly INSIDE the trigger box right next to the loader name.
 pub(super) fn draw_loader_dropdown(
@@ -1706,16 +2031,18 @@ pub(super) fn draw_loader_dropdown(
     } else {
         selected.clone()
     };
-    let height = 34.0;
+    let height = 30.0;
     let response = ui.add_sized(
         [width, height],
-        egui::Button::new("")
-            .fill(theme::BG)
-            .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-            .corner_radius(egui::CornerRadius::same(8)),
+        theme::outline("")
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
     );
     let r = response.rect;
-    let fg = ui.visuals().text_color();
+    let fg = if response.hovered() {
+        egui::Color32::from_rgb(245, 247, 250)
+    } else {
+        ui.visuals().text_color()
+    };
     let has_icon = !current_key.is_empty() && current_key != "any";
     let text_left = if has_icon {
         let icon_rect = egui::Rect::from_center_size(
@@ -1744,16 +2071,97 @@ pub(super) fn draw_loader_dropdown(
     // Small chevron indicator on the right edge inside the dropdown button.
     let cx = r.right() - 14.0;
     let cy = r.center().y;
-    let chev = egui::Stroke::new(1.5, theme::TEXT_MUTED);
+    let chev = egui::Stroke::new(
+        1.5,
+        if response.hovered() {
+            egui::Color32::from_rgb(245, 247, 250)
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
     ui.painter().line_segment([egui::pos2(cx - 4.0, cy - 2.0), egui::pos2(cx, cy + 2.5)], chev);
     ui.painter().line_segment([egui::pos2(cx, cy + 2.5), egui::pos2(cx + 4.0, cy - 2.0)], chev);
 
+    let menu_width = width.max(170.0);
     egui::Popup::menu(&response).show(|menu| {
-        menu.set_min_width(width.max(170.0));
+        menu.set_min_width(menu_width);
+        menu.set_max_width(menu_width);
         for (val, lbl) in options {
             let before = selected.clone();
             draw_loader_filter_option(menu, selected, val, lbl, icons);
             if *selected != before {
+                menu.close();
+            }
+        }
+    });
+}
+
+fn draw_simple_dropdown(
+    ui: &mut egui::Ui,
+    _id_salt: &str,
+    selected: &mut String,
+    options: &[(&str, &str)],
+    any_label: &str,
+    width: f32,
+) {
+    let current_label = options
+        .iter()
+        .find(|(val, _)| *val == selected.as_str())
+        .map(|(_, lbl)| *lbl)
+        .unwrap_or(if selected.is_empty() { any_label } else { selected.as_str() });
+    let height = 30.0;
+    let response = ui.add_sized(
+        [width, height],
+        theme::outline("")
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+    );
+    let r = response.rect;
+    let fg = if response.hovered() {
+        egui::Color32::from_rgb(245, 247, 250)
+    } else {
+        ui.visuals().text_color()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(current_label.to_owned(), egui::FontId::proportional(13.0), fg);
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 10.0, r.top()),
+        egui::pos2(r.right() - 24.0, r.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).galley(
+        egui::pos2(r.left() + 12.0, r.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    let cx = r.right() - 14.0;
+    let cy = r.center().y;
+    let chev = egui::Stroke::new(
+        1.5,
+        if response.hovered() {
+            egui::Color32::from_rgb(245, 247, 250)
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+    ui.painter()
+        .line_segment([egui::pos2(cx - 4.0, cy - 2.0), egui::pos2(cx, cy + 2.5)], chev);
+    ui.painter()
+        .line_segment([egui::pos2(cx, cy + 2.5), egui::pos2(cx + 4.0, cy - 2.0)], chev);
+
+    let menu_width = width.max(170.0);
+    egui::Popup::menu(&response).show(|menu| {
+        menu.set_min_width(menu_width);
+        menu.set_max_width(menu_width);
+        for (val, lbl) in options {
+            if draw_filter_menu_row(
+                menu,
+                selected.as_str() == *val,
+                lbl,
+                None,
+            )
+            .clicked()
+            {
+                *selected = (*val).to_owned();
                 menu.close();
             }
         }
@@ -1810,17 +2218,83 @@ pub(super) fn draw_loader_filter_option(
     label: &str,
     icons: &HashMap<String, egui::TextureHandle>,
 ) {
-    let clicked = if value.is_empty() {
-        ui.selectable_label(selected.as_str() == value, label).clicked()
+    let leading = if value.is_empty() {
+        None
     } else {
-        ui.horizontal(|row| {
-            draw_loader_icon(row, value, 17.0, icons);
-            row.selectable_label(selected.as_str() == value, label).clicked()
-        }).inner
+        Some((value, icons))
     };
-    if clicked {
+    if draw_filter_menu_row(
+        ui,
+        selected.as_str() == value,
+        label,
+        leading,
+    )
+    .clicked()
+    {
         *selected = value.to_owned();
     }
+}
+
+/// Full-width clickable row used by the filter dropdown menus. The whole row
+/// (including the loader icon gutter) reacts to hover and clicks.
+fn draw_filter_menu_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    leading_loader: Option<(&str, &HashMap<String, egui::TextureHandle>)>,
+) -> egui::Response {
+    const ROW_HEIGHT: f32 = 30.0;
+    const ICON_SIZE: f32 = 17.0;
+    let width = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    let hovered = response.hovered();
+    let fill = if selected {
+        theme::accent().gamma_multiply(0.20)
+    } else if hovered {
+        theme::SURFACE_HI
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS_BADGE),
+        fill,
+    );
+    let text_left = if let Some((loader, icons)) = leading_loader {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            egui::vec2(ICON_SIZE, ICON_SIZE),
+        );
+        paint_loader_icon_at(ui, icon_rect, loader, icons);
+        icon_rect.right() + 8.0
+    } else {
+        rect.left() + 10.0
+    };
+    let color = if selected {
+        theme::accent()
+    } else if hovered {
+        egui::Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2((rect.right() - 8.0).max(text_left), rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).galley(
+        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Draws the loader's official project mark when available, with a compact
@@ -1880,6 +2354,7 @@ pub(super) fn loader_kind_label(loader: LoaderKind) -> &'static str {
         LoaderKind::Fabric => "Fabric",
         LoaderKind::Forge => "Forge",
         LoaderKind::NeoForge => "NeoForge",
+        LoaderKind::Horizon => "Horizon",
     }
 }
 
@@ -1892,6 +2367,7 @@ pub(super) fn loader_matches(name: &str, loader: LoaderKind) -> bool {
         LoaderKind::Fabric => name.eq_ignore_ascii_case("fabric"),
         LoaderKind::Forge => name.eq_ignore_ascii_case("forge"),
         LoaderKind::NeoForge => name.eq_ignore_ascii_case("neoforge"),
+        LoaderKind::Horizon => name.eq_ignore_ascii_case("horizon"),
     }
 }
 
@@ -1943,6 +2419,71 @@ mod tests {
     use super::versions::loader_category_name;
 
     #[test]
+    fn mod_card_info_fits_and_category_tags_are_not_clipped() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(crate::theme::configure);
+        let item = CatalogProject {
+            provider: CatalogProvider::Modrinth,
+            project_id: "test".into(),
+            kind: "mods".into(),
+            title: "Very long mod title that wraps to lines".into(),
+            author: "Some Author".into(),
+            description: "This is a fairly long description that should wrap into two lines inside the card.".into(),
+            icon_url: None,
+            downloads: 1234,
+            follows: 12,
+            published: "2025-01-01".into(),
+            updated: "2025-01-02".into(),
+            categories: vec!["fabric".into(), "adventure".into(), "magic".into()],
+            game_versions: vec![],
+            loaders: vec!["fabric".into()],
+            environment: "Client and Server".into(),
+        };
+        let mut empty_description = item.clone();
+        empty_description.description.clear();
+        let icons = HashMap::new();
+        let mut offsets = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (project, width) in [
+                (&item, 300.0_f32),
+                (&empty_description, 300.0),
+                (&item, 220.0),
+            ] {
+                let mut tags_top = 0.0_f32;
+                let resp = ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |info| {
+                        info.set_min_width(width);
+                        info.set_max_width(width);
+                        tags_top = draw_item_info(info, project, false, &icons);
+                    },
+                );
+                assert!(
+                    resp.response.rect.height() <= MOD_CARD_HEIGHT,
+                    "card info height {} exceeds {MOD_CARD_HEIGHT} at width {width}",
+                    resp.response.rect.height()
+                );
+                offsets.push(tags_top);
+            }
+        });
+        output.textures_delta.clear();
+        assert!((offsets[0] - offsets[1]).abs() < 0.5, "description height must not move tags");
+        let mut saw_tag = false;
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(rect) = &clipped.shape
+                && (rect.rect.height() - 22.0).abs() < 0.5
+                && rect.rect.top() > 60.0
+            {
+                saw_tag = true;
+                assert!(clipped.clip_rect.top() <= rect.rect.top() + 0.01);
+                assert!(clipped.clip_rect.bottom() >= rect.rect.bottom() - 0.01);
+            }
+        }
+        assert!(saw_tag, "expected category chip rectangles");
+    }
+
+    #[test]
     fn formats_download_counts_for_cards() {
         assert_eq!(format_count(950), "950");
         assert_eq!(format_count(12_500), "12.5k");
@@ -1974,19 +2515,10 @@ mod tests {
     }
 
     #[test]
-    fn prettifies_category_slugs_and_truncates_card_summaries() {
+    fn prettifies_category_slugs() {
         assert_eq!(format_category_label("game-mechanics"), "Game Mechanics");
         assert_eq!(format_category_label("world_gen"), "World Gen");
         assert_eq!(format_category_label("optimization"), "Optimization");
-
-        assert_eq!(
-            truncate_card_description("Short   summary\ntext", 50),
-            "Short summary text"
-        );
-        let long = "This is a much longer mod description that should be cleanly shortened at a word boundary for card layout readability.";
-        let cut = truncate_card_description(long, 50);
-        assert!(cut.ends_with('…'));
-        assert!(cut.chars().count() <= 51);
     }
 
 }

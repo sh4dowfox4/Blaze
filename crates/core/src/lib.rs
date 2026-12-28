@@ -5,6 +5,7 @@ mod args;
 mod catalog;
 mod config;
 mod engine;
+mod gc;
 mod instance;
 mod layout;
 mod logger;
@@ -18,6 +19,10 @@ mod season;
 mod updater;
 
 pub use config::{Config, Settings};
+pub use gc::{
+    GC_OPTIONS, JavaProbe, check_gc_compatibility, format_java_runtime_name, gc_jvm_args,
+    infer_java_major_from_path, parse_java_version_output,
+};
 pub use catalog::{
     CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogGalleryImage, CatalogInstallRequest,
     CatalogProject, CatalogProjectDetails, CatalogProvider, CatalogSearchRequest, CatalogSearchResult,

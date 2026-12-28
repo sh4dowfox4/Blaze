@@ -9,6 +9,7 @@ use stl_core::{
 
 use crate::state::State;
 use crate::theme;
+use crate::ui;
 
 use super::{
     draw_loader_dropdown, draw_loader_icon, format_count, loader_matches, send_manual_install,
@@ -83,6 +84,7 @@ pub(super) fn draw_project_versions(
     );
     ui.horizontal(|toolbar| {
         egui::ComboBox::from_id_salt("catalog-version-sort")
+            .truncate()
             .selected_text(match state.catalog_versions_sort.as_str() {
                 "downloads" => if russian { "По загрузкам" } else { "Downloads" },
                 "name" => if russian { "По имени" } else { "Name" },
@@ -97,10 +99,7 @@ pub(super) fn draw_project_versions(
         toolbar.add_space(10.0);
         let response = toolbar.add_sized(
             [36.0, 34.0],
-            egui::Button::new("")
-                .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                .corner_radius(egui::CornerRadius::same(8)),
+            theme::neutral("").corner_radius(egui::CornerRadius::same(8)),
         );
         let refresh_rect = response.rect;
         let refresh_hovered = response.hovered();
@@ -128,9 +127,10 @@ pub(super) fn draw_project_versions(
         egui::ComboBox::from_id_salt("catalog-version-game-filter")
             .selected_text(game_filter_label)
             .width(230.0)
+            .truncate()
             .show_ui(filters, |menu| {
                 menu.add(
-                    egui::TextEdit::singleline(&mut state.catalog_versions_game_filter)
+                    egui::TextEdit::singleline(&mut state.catalog_versions_game_filter).align(egui::Align2::LEFT_CENTER)
                         .hint_text(if russian { "Найти или ввести версию…" } else { "Search or enter a version…" })
                         .desired_width(210.0),
                 );
@@ -216,7 +216,16 @@ pub(super) fn draw_project_versions(
             format!("Showing {}–{} of {} versions", if total == 0 { 0 } else { start + 1 }, end, total)
         }).weak().size(13.0));
         summary.with_layout(Layout::right_to_left(Align::Center), |right| {
-            if right.add_enabled(page + 1 < page_count, egui::Button::new("›")).clicked() {
+            let arrow_radius = egui::CornerRadius::same(theme::RADIUS_CONTROL);
+            if right
+                .add_enabled(
+                    page + 1 < page_count,
+                    theme::neutral("›")
+                        .corner_radius(arrow_radius)
+                        .min_size(egui::vec2(30.0, 28.0)),
+                )
+                .clicked()
+            {
                 state.catalog_versions_page += 1;
             }
             let mut page_targets = Vec::new();
@@ -240,18 +249,45 @@ pub(super) fn draw_project_versions(
                     right.label("…");
                     continue;
                 }
-                if right.selectable_label(target == page, (target + 1).to_string()).clicked() {
+                let number = (target + 1).to_string();
+                if right
+                    .add(
+                        theme::tonal(
+                            RichText::new(number)
+                                .strong()
+                                .color(if target == page {
+                                    theme::accent()
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                            target == page,
+                            theme::SURFACE,
+                            theme::accent(),
+                        )
+                        .corner_radius(arrow_radius)
+                        .min_size(egui::vec2(30.0, 28.0)),
+                    )
+                    .clicked()
+                {
                     state.catalog_versions_page = target;
                 }
             }
-            if right.add_enabled(page > 0, egui::Button::new("‹")).clicked() {
+            if right
+                .add_enabled(
+                    page > 0,
+                    theme::neutral("‹")
+                        .corner_radius(arrow_radius)
+                        .min_size(egui::vec2(30.0, 28.0)),
+                )
+                .clicked()
+            {
                 state.catalog_versions_page -= 1;
             }
         });
     });
 
     let instances = state.instances.clone();
-    let installing = state.catalog_installing.contains(&project.title);
+    let installing = state.is_catalog_installing(&project.title);
     if project.kind == "shaders" {
         if total == 0 {
             ui.label(RichText::new(if russian { "По этим фильтрам ничего не найдено." } else { "No versions match these filters." }).weak());
@@ -322,7 +358,15 @@ pub(super) fn draw_project_versions(
                                 .max_rect(rect)
                                 .layout(Layout::left_to_right(Align::Center)),
                             |cell| {
-                                cell.label(RichText::new(headings[index]).strong().size(14.5));
+                                let width = cell.available_width();
+                                ui::truncated_label(
+                                    cell,
+                                    headings[index],
+                                    14.5,
+                                    true,
+                                    None,
+                                    width,
+                                );
                             },
                         );
                     }
@@ -354,11 +398,15 @@ pub(super) fn draw_project_versions(
                                     |cell| {
                                         cell.spacing_mut().item_spacing.x = 4.0;
                                         draw_version_channel(cell, &version.version_type);
-                                        cell.add_sized(
-                                            [widths[0] - 40.0, 48.0],
-                                            egui::Label::new(
-                                                RichText::new(&version.name).strong().size(16.0),
-                                            ).wrap(),
+                                        let name_width = (widths[0] - 40.0).max(40.0);
+                                        ui::wrap_elided_label(
+                                            cell,
+                                            &version.name,
+                                            16.0,
+                                            true,
+                                            None,
+                                            name_width,
+                                            2,
                                         );
                                     },
                                 );
@@ -375,10 +423,14 @@ pub(super) fn draw_project_versions(
                                         } else {
                                             version.game_versions.join(", ")
                                         };
-                                        cell.add(
-                                            egui::Label::new(
-                                                RichText::new(game_versions).size(15.0),
-                                            ).wrap(),
+                                        let width = cell.available_width();
+                                        ui::truncated_label(
+                                            cell,
+                                            &game_versions,
+                                            15.0,
+                                            false,
+                                            None,
+                                            width,
                                         );
                                     },
                                 );
@@ -398,10 +450,17 @@ pub(super) fn draw_project_versions(
                                             if visible_loaders.is_empty() {
                                                 badges.label(RichText::new("—").size(14.5));
                                             } else {
-                                                for loader in visible_loaders {
+                                                for loader in visible_loaders.iter().take(2) {
                                                     draw_loader_icon(badges, loader, 17.0, icons);
                                                     badges.label(
                                                         RichText::new(loader_display(loader)).size(14.0),
+                                                    );
+                                                }
+                                                if visible_loaders.len() > 2 {
+                                                    badges.label(
+                                                        RichText::new(format!("+{}", visible_loaders.len() - 2))
+                                                            .weak()
+                                                            .size(13.0),
                                                     );
                                                 }
                                             }
@@ -416,16 +475,19 @@ pub(super) fn draw_project_versions(
                                         .max_rect(rect)
                                         .layout(Layout::left_to_right(Align::Center)),
                                     |cell| {
-                                        cell.add(
-                                            egui::Label::new(
-                                                RichText::new(format_publish_date(
-                                                    &version.published,
-                                                    &version.updated,
-                                                    russian,
-                                                ))
-                                                .weak()
-                                                .size(14.5),
-                                            ).wrap(),
+                                        let width = cell.available_width();
+                                        ui::wrap_elided_label(
+                                            cell,
+                                            &format_publish_date(
+                                                &version.published,
+                                                &version.updated,
+                                                russian,
+                                            ),
+                                            14.5,
+                                            false,
+                                            Some(theme::TEXT_MUTED),
+                                            width,
+                                            2,
                                         );
                                     },
                                 );
@@ -505,38 +567,85 @@ pub(super) fn draw_project_versions(
                                                 egui::Stroke::new(1.0, border),
                                             );
                                             paint_download_icon(cell.painter(), button_rect, fg);
-                                            egui::Popup::menu(&response).show(|menu| {
-                                                if instances.is_empty() {
-                                                    menu.label(if russian { "Нет инстансов." } else { "No instances." });
+                                            if project.kind == "modpacks" {
+                                                let resp = response
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(if russian {
+                                                        "Установить эту версию сборки"
+                                                    } else {
+                                                        "Install this modpack version"
+                                                    });
+                                                if resp.clicked() && !installing {
+                                                    state.catalog_next_install_request_id = state
+                                                        .catalog_next_install_request_id
+                                                        .wrapping_add(1)
+                                                        .max(1);
+                                                    core.send(Command::InstallCatalogModpackVersion {
+                                                        request_id: state.catalog_next_install_request_id,
+                                                        request: stl_core::CatalogInstallRequest {
+                                                            provider: project.provider,
+                                                            project_id: project.project_id.clone(),
+                                                            project_title: project.title.clone(),
+                                                            kind: project.kind.clone(),
+                                                            version: (*version).clone(),
+                                                        },
+                                                        icon_url: project.icon_url.clone(),
+                                                    });
                                                 }
-                                                for instance in &instances {
-                                                    let compatible = version.game_versions.iter().any(|value| value == &instance.version)
-                                                        && version.loaders.iter().any(|value| loader_matches(value, instance.loader.kind()));
-                                                    let enabled = compatible && !installing && instance.loader.kind() != LoaderKind::Vanilla;
-                                                    let item_resp = menu.add_enabled(
-                                                        enabled,
-                                                        egui::Button::new(format!("{}  ·  {}", instance.name, instance.version)),
-                                                    );
-                                                    if item_resp.clicked() {
-                                                        send_manual_install(state, core, project, version, &instance.id);
-                                                        menu.close();
+                                            } else {
+                                                let requires_mod_loader = project.kind == "mods";
+                                                egui::Popup::menu(&response).show(|menu| {
+                                                    let menu_width = 320.0;
+                                                    menu.set_min_width(menu_width);
+                                                    menu.set_max_width(menu_width);
+                                                    if instances.is_empty() {
+                                                        menu.label(if russian { "Нет инстансов." } else { "No instances." });
                                                     }
-                                                    if !compatible {
-                                                        menu.label(RichText::new(if russian {
-                                                            format!("{}: несовместимо", instance.name)
-                                                        } else {
-                                                            format!("{}: incompatible", instance.name)
-                                                        }).weak().small());
+                                                    for instance in &instances {
+                                                        let game_ok = version.game_versions.iter().any(|value| value == &instance.version);
+                                                        let loader_ok = !requires_mod_loader
+                                                            || (!matches!(instance.loader.kind(), LoaderKind::Vanilla | LoaderKind::Horizon)
+                                                                && version.loaders.iter().any(|value| loader_matches(value, instance.loader.kind())));
+                                                        let compatible = game_ok && loader_ok;
+                                                        let enabled = compatible && !installing;
+                                                        let item_resp = menu.add_enabled(
+                                                            enabled,
+                                                            theme::neutral(format!("{}  ·  {}", instance.name, instance.version))
+                                                                .truncate()
+                                                                .min_size(egui::vec2(menu.available_width(), 30.0)),
+                                                        );
+                                                        let clicked = item_resp.clicked();
+                                                        item_resp.on_hover_text(&instance.name);
+                                                        if clicked {
+                                                            send_manual_install(state, core, project, version, &instance.id);
+                                                            menu.close();
+                                                        }
+                                                        if !compatible {
+                                                            let note = if russian {
+                                                                format!("{}: несовместимо", instance.name)
+                                                            } else {
+                                                                format!("{}: incompatible", instance.name)
+                                                            };
+                                                            ui::wrap_elided_label(
+                                                                menu,
+                                                                &note,
+                                                                10.5,
+                                                                false,
+                                                                Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
+                                                                menu.available_width(),
+                                                                2,
+                                                            );
+                                                        }
                                                     }
-                                                }
-                                            });
-                                            response
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(if russian {
-                                                    "Установить эту версию"
-                                                } else {
-                                                    "Install this version"
                                                 });
+                                                response
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(if russian {
+                                                        "Установить эту версию"
+                                                    } else {
+                                                        "Install this version"
+                                                    });
+                                            }
                                         }
                                     },
                                 );
@@ -604,7 +713,15 @@ fn draw_shader_versions_table(
                                 .max_rect(cell_rect)
                                 .layout(Layout::left_to_right(Align::Center)),
                             |cell| {
-                                cell.label(RichText::new(headings[index]).strong().size(13.5));
+                                let width = cell.available_width();
+                                ui::truncated_label(
+                                    cell,
+                                    headings[index],
+                                    13.5,
+                                    true,
+                                    None,
+                                    width,
+                                );
                             },
                         );
                     }
@@ -666,7 +783,7 @@ fn draw_shader_versions_table(
                                         } else {
                                             cell.horizontal_wrapped(|chips| {
                                                 chips.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                                                let visible = version.game_versions.len().min(6);
+                                                let visible = version.game_versions.len().min(4);
                                                 for game_version in version.game_versions.iter().take(visible) {
                                                     egui::Frame::new()
                                                         .fill(theme::SURFACE_HI)
@@ -745,22 +862,47 @@ fn draw_shader_versions_table(
                                         .layout(Layout::right_to_left(Align::Center)),
                                     |cell| {
                                         if installing {
-                                            cell.add_enabled(false, egui::Button::new(if russian { "Загрузка…" } else { "Installing…" }));
+                                            cell.add_enabled(
+                                                false,
+                                                theme::neutral(if russian {
+                                                    "Загрузка…"
+                                                } else {
+                                                    "Installing…"
+                                                }),
+                                            );
                                         } else {
                                             let menu_response = cell.menu_button(
                                                 if russian { "Установить" } else { "Install" },
                                                 |menu| {
-                                                    menu.set_min_width(250.0);
-                                                    menu.label(RichText::new(if russian {
-                                                        "Выбери инстанс с подходящей версией Minecraft"
-                                                    } else {
-                                                        "Choose an instance with a matching Minecraft version"
-                                                    }).strong().small());
-                                                    menu.label(RichText::new(if russian {
-                                                        "Для работы шейдеров нужен Iris, OptiFine или Canvas."
-                                                    } else {
-                                                        "A compatible Iris, OptiFine, or Canvas renderer is required."
-                                                    }).weak().small());
+                                                    let menu_width = 320.0;
+                                                    menu.set_min_width(menu_width);
+                                                    menu.set_max_width(menu_width);
+                                                    ui::wrap_elided_label(
+                                                        menu,
+                                                        if russian {
+                                                            "Выбери инстанс с подходящей версией Minecraft"
+                                                        } else {
+                                                            "Choose an instance with a matching Minecraft version"
+                                                        },
+                                                        11.5,
+                                                        true,
+                                                        None,
+                                                        menu.available_width(),
+                                                        2,
+                                                    );
+                                                    ui::wrap_elided_label(
+                                                        menu,
+                                                        if russian {
+                                                            "Для работы шейдеров нужен Iris, OptiFine или Canvas."
+                                                        } else {
+                                                            "A compatible Iris, OptiFine, or Canvas renderer is required."
+                                                        },
+                                                        10.5,
+                                                        false,
+                                                        Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
+                                                        menu.available_width(),
+                                                        2,
+                                                    );
                                                     menu.separator();
                                                     if instances.is_empty() {
                                                         menu.label(if russian { "Нет созданных инстансов." } else { "No instances available." });
@@ -770,18 +912,31 @@ fn draw_shader_versions_table(
                                                             .any(|game| game == &instance.version);
                                                         let response = menu.add_enabled(
                                                             compatible,
-                                                            egui::Button::new(format!("{}  ·  {}", instance.name, instance.version)),
+                                                            theme::neutral(format!("{}  ·  {}", instance.name, instance.version))
+                                                                .truncate()
+                                                                .min_size(egui::vec2(menu.available_width(), 30.0)),
                                                         );
-                                                        if response.clicked() {
+                                                        let clicked = response.clicked();
+                                                        response.on_hover_text(&instance.name);
+                                                        if clicked {
                                                             send_manual_install(state, core, project, version, &instance.id);
                                                             menu.close();
                                                         }
                                                         if !compatible {
-                                                            menu.label(RichText::new(if russian {
+                                                            let note = if russian {
                                                                 format!("{}: другая версия Minecraft", instance.name)
                                                             } else {
                                                                 format!("{}: different Minecraft version", instance.name)
-                                                            }).weak().small());
+                                                            };
+                                                            ui::wrap_elided_label(
+                                                                menu,
+                                                                &note,
+                                                                10.5,
+                                                                false,
+                                                                Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
+                                                                menu.available_width(),
+                                                                2,
+                                                            );
                                                         }
                                                     }
                                                 },

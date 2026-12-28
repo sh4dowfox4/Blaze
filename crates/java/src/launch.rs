@@ -14,6 +14,7 @@ use crate::logfmt::LogFormatter;
 
 pub struct LaunchSpec {
     pub java: PathBuf,
+    pub wrapper: Vec<String>,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     /// Strings that are masked in every log line.
@@ -52,7 +53,13 @@ pub async fn run(
     sink: impl for<'a> Fn(&'a str) + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<Option<i32>> {
-    let mut command = Command::new(&spec.java);
+    let mut command = if let Some((program, rest)) = spec.wrapper.split_first() {
+        let mut cmd = Command::new(program);
+        cmd.args(rest).arg(&spec.java);
+        cmd
+    } else {
+        Command::new(&spec.java)
+    };
     command
         .args(&spec.args)
         .current_dir(&spec.cwd)
@@ -62,9 +69,30 @@ pub async fn run(
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start Java at {}", spec.java.display()))?;
+    let mut child = command.spawn().with_context(|| {
+        let java_exists = spec.java.exists();
+        let wrapper_desc = if spec.wrapper.is_empty() {
+            "none".to_owned()
+        } else {
+            spec.wrapper.join(" ")
+        };
+        let joined_args = spec.args.join(" ");
+        let redacted_args = redact(&joined_args, &spec.secrets);
+        let headline = if let Some((program, _)) = spec.wrapper.split_first() {
+            format!("cannot start runner '{program}' (Java: {})", spec.java.display())
+        } else {
+            format!("cannot start Java at {}", spec.java.display())
+        };
+        format!(
+            "{headline}\n\
+             Java: {} (exists: {java_exists})\n\
+             Wrapper: {wrapper_desc}\n\
+             Working dir: {}\n\
+             Args: {redacted_args}",
+            spec.java.display(),
+            spec.cwd.display(),
+        )
+    })?;
     
     let secrets: Arc<[String]> = spec.secrets.into();
     let sink: Sink = Arc::new(sink);

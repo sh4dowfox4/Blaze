@@ -12,9 +12,10 @@ use stl_core::{
 };
 
 use crate::state::{
-    CreateFlow, CreateModalStage, Editor, ExternalInstanceCandidate, Screen, State,
+    CreateFlow, CreateModalStage, Editor, EditorTab, ExternalInstanceCandidate, Screen, State,
 };
 use crate::theme;
+use crate::ui;
 
 pub fn open(state: &mut State, core: &Core, draft: Instance) {
     open_custom(state, core, draft);
@@ -47,12 +48,21 @@ fn prepare(state: &mut State, core: &Core, mut draft: Instance, stage: CreateMod
     if state.versions.is_empty() && !state.versions_loading {
         load_versions(state, core);
     }
+    let initial_kind = draft.loader.kind();
+    if initial_kind != LoaderKind::Vanilla
+        && !state.loader_game_versions.contains_key(&initial_kind)
+        && !state.loader_game_versions_loading.contains(&initial_kind)
+    {
+        state.loader_game_versions_loading.insert(initial_kind);
+        core.send(Command::LoadLoaderGameVersions(initial_kind));
+    }
     state.loaders.retain(|_, result| result.is_ok());
     let version_input = draft.version.clone();
     let memory_input = draft.memory_mb.to_string();
     let width_input = draft.window_width.to_string();
     let height_input = draft.window_height.to_string();
     state.editor = Editor {
+        tab: EditorTab::General,
         draft,
         version_input,
         version_filter: String::new(),
@@ -87,7 +97,7 @@ pub fn show_create_modal(
     };
 
     let preferred_size = match stage {
-        CreateModalStage::ChooseMethod => egui::vec2(560.0, 390.0),
+        CreateModalStage::ChooseMethod => egui::vec2(560.0, 450.0),
         CreateModalStage::CustomSetup => egui::vec2(650.0, 710.0),
         CreateModalStage::UploadModpack => egui::vec2(560.0, 360.0),
         CreateModalStage::ImportInstances => egui::vec2(680.0, 570.0),
@@ -115,7 +125,7 @@ pub fn show_create_modal(
             egui::Frame::new()
                 .fill(theme::SURFACE)
                 .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                .corner_radius(egui::CornerRadius::same(16))
+                .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(18)),
         )
         .show(ctx, |ui| {
@@ -126,15 +136,15 @@ pub fn show_create_modal(
 
             ui.horizontal(|ui| {
                 ui.heading(match stage {
-                    CreateModalStage::ChooseMethod => "Create instance",
-                    CreateModalStage::CustomSetup => "Custom setup",
-                    CreateModalStage::UploadModpack => "Upload a modpack",
-                    CreateModalStage::ImportInstances => "Import instances",
+                    CreateModalStage::ChooseMethod => crate::i18n::tr("create.title"),
+                    CreateModalStage::CustomSetup => crate::i18n::tr("create.custom_title"),
+                    CreateModalStage::UploadModpack => crate::i18n::tr("create.modpack_title"),
+                    CreateModalStage::ImportInstances => crate::i18n::tr("create.import_title"),
                 });
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        if theme::modal_close_button(ui, "Close") {
+                        if theme::modal_close_button(ui, &crate::i18n::tr("common.close")) {
                             close = true;
                         }
                     },
@@ -186,7 +196,7 @@ pub fn show_create_modal(
 
 fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     ui.label(
-        egui::RichText::new("Choose how you want to create your Minecraft instance.")
+        egui::RichText::new(crate::i18n::tr("create.subtitle"))
             .weak()
             .size(13.5),
     );
@@ -194,19 +204,24 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
 
     let methods = [
         (
-            "Custom Setup",
-            "Choose Minecraft version, loader, memory and Java settings.",
-            CreateModalStage::CustomSetup,
+            crate::i18n::tr("create.custom_setup"),
+            crate::i18n::tr("create.custom_desc"),
+            Some(CreateModalStage::CustomSetup),
         ),
         (
-            "Upload a modpack",
-            "Create an instance from a Modrinth .mrpack archive.",
-            CreateModalStage::UploadModpack,
+            crate::i18n::tr("create.upload_modpack"),
+            crate::i18n::tr("create.upload_desc"),
+            Some(CreateModalStage::UploadModpack),
         ),
         (
-            "Import instance",
-            "Find and copy instances from Prism Launcher or Modrinth App.",
-            CreateModalStage::ImportInstances,
+            crate::i18n::tr("create.download_modpack"),
+            crate::i18n::tr("create.download_desc"),
+            None,
+        ),
+        (
+            crate::i18n::tr("create.import_instance"),
+            crate::i18n::tr("create.import_desc"),
+            Some(CreateModalStage::ImportInstances),
         ),
     ];
 
@@ -237,10 +252,11 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         );
 
         let marker = match next_stage {
-            CreateModalStage::CustomSetup => "1",
-            CreateModalStage::UploadModpack => "2",
-            CreateModalStage::ImportInstances => "3",
-            CreateModalStage::ChooseMethod => "•",
+            Some(CreateModalStage::CustomSetup) => "1",
+            Some(CreateModalStage::UploadModpack) => "2",
+            None => "3",
+            Some(CreateModalStage::ImportInstances) => "4",
+            Some(CreateModalStage::ChooseMethod) => "•",
         };
         let inner_rect = rect.shrink2(egui::vec2(14.0, 8.0));
         ui.scope_builder(
@@ -271,8 +287,17 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                     egui::vec2(text_width, 48.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |text| {
-                        text.label(egui::RichText::new(title).strong().size(15.0));
-                        text.label(egui::RichText::new(description).weak().size(12.5));
+                        text.spacing_mut().item_spacing.y = 2.0;
+                        ui::wrap_elided_label(text, &title, 15.0, true, None, text_width, 1);
+                        ui::wrap_elided_label(
+                            text,
+                            &description,
+                            12.5,
+                            false,
+                            Some(theme::TEXT_MUTED),
+                            text_width,
+                            2,
+                        );
                     },
                 );
             },
@@ -298,12 +323,12 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         );
         if response.clicked() {
             match next_stage {
-                CreateModalStage::CustomSetup => {
+                Some(CreateModalStage::CustomSetup) => {
                     if let Some(flow) = &mut state.create_flow {
                         flow.stage = CreateModalStage::CustomSetup;
                     }
                 }
-                CreateModalStage::ImportInstances => {
+                Some(CreateModalStage::ImportInstances) => {
                     let (candidates, error) = discover_external_instances();
                     if let Some(flow) = &mut state.create_flow {
                         flow.stage = CreateModalStage::ImportInstances;
@@ -313,23 +338,41 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         flow.import_selected.clear();
                     }
                 }
-                CreateModalStage::UploadModpack => {
+                Some(CreateModalStage::UploadModpack) => {
                     if let Some(flow) = &mut state.create_flow {
                         flow.stage = CreateModalStage::UploadModpack;
                     }
                 }
-                CreateModalStage::ChooseMethod => {}
+                Some(CreateModalStage::ChooseMethod) => {}
+                None => {
+                    state.create_flow = None;
+                    state.catalog_selected_project = None;
+                    state.catalog_local_icon_path = None;
+                    state.catalog_return_screen = None;
+                    state.catalog_kind = "modpacks".to_owned();
+                    state.catalog_loader.clear();
+                    state.catalog_environment.clear();
+                    state.catalog_game_version.clear();
+                    state.catalog_target_instance = None;
+                    state.catalog_search.clear();
+                    state.catalog_page = 0;
+                    state.screen = Screen::Content;
+                }
             }
         }
         ui.add_space(8.0);
     }
 
     ui.add_space(2.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui.button("Cancel").clicked() {
-            state.create_flow = None;
-        }
-    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 36.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if ui.button(crate::i18n::tr("common.cancel")).clicked() {
+                state.create_flow = None;
+            }
+        },
+    );
     let _ = core;
 }
 
@@ -344,7 +387,7 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
     ui.horizontal(|ui| {
         ui.add_sized(
             egui::vec2(ui.available_width() - 108.0, 38.0),
-            egui::TextEdit::singleline(&mut state.create_flow.as_mut().unwrap().modpack_path)
+            egui::TextEdit::singleline(&mut state.create_flow.as_mut().unwrap().modpack_path).align(egui::Align2::LEFT_CENTER)
                 .hint_text("Path to .mrpack file"),
         );
         if ui.button("Browse…").clicked()
@@ -358,7 +401,15 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
         }
     });
     if !current.is_empty() {
-        ui.label(egui::RichText::new(current).weak().small());
+        let width = ui.available_width();
+        ui::truncated_label(
+            ui,
+            &current,
+            11.5,
+            false,
+            Some(theme::TEXT_MUTED),
+            width,
+        );
     }
     ui.add_space(12.0);
     ui.label(
@@ -382,7 +433,7 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
                 let path = state.create_flow.as_ref().unwrap().modpack_path.trim().to_owned();
                 let path = PathBuf::from(path);
                 if !path.is_file() {
-                    state.notice = Some(crate::state::Notice::error(
+                    state.push_notice(crate::state::Notice::error(
                         "Select an existing .mrpack file.".into(),
                     ));
                     return;
@@ -410,14 +461,20 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
         ui.colored_label(theme::WARNING, error);
     }
     ui.horizontal(|ui| {
-        ui.label("Search instances");
+        ui.label(crate::i18n::tr("import.search_label"));
         ui.add(
-            egui::TextEdit::singleline(&mut flow.import_search)
-                .hint_text("Instance name or launcher")
+            egui::TextEdit::singleline(&mut flow.import_search).align(egui::Align2::LEFT_CENTER)
+                .hint_text(crate::i18n::tr("import.search_hint"))
                 .desired_width(260.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_sized(egui::vec2(78.0, 32.0), egui::Button::new("Rescan")).clicked() {
+            if ui
+                .add(
+                    theme::neutral(crate::i18n::tr("import.rescan"))
+                        .min_size(egui::vec2(104.0, 32.0)),
+                )
+                .clicked()
+            {
                 let (candidates, error) = discover_external_instances();
                 flow.import_candidates = candidates;
                 flow.import_error = error;
@@ -509,19 +566,40 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                             row.add_space(8.0);
                             draw_external_import_icon(row, candidate.icon_path.as_deref(), 48.0);
                             row.add_space(10.0);
+                            let details_width = (inner.width() - 20.0 - 8.0 - 48.0 - 10.0 - 24.0).max(120.0);
                             row.vertical(|details| {
-                                details.label(egui::RichText::new(&candidate.name).strong());
-                                details.label(
-                                    egui::RichText::new(format!(
+                                details.set_max_width(details_width);
+                                details.spacing_mut().item_spacing.y = 2.0;
+                                ui::wrap_elided_label(
+                                    details,
+                                    &candidate.name,
+                                    14.0,
+                                    true,
+                                    None,
+                                    details_width,
+                                    2,
+                                );
+                                ui::truncated_label(
+                                    details,
+                                    &format!(
                                         "{} · Minecraft {} · {}",
                                         candidate.platform,
                                         candidate.game_version,
                                         loader_description(&candidate.loader),
-                                    ))
-                                    .weak()
-                                    .size(12.0),
+                                    ),
+                                    12.0,
+                                    false,
+                                    Some(theme::TEXT_MUTED),
+                                    details_width,
                                 );
-                                details.add(egui::Label::new(egui::RichText::new(candidate.source_path.display().to_string()).weak().small()).wrap());
+                                ui::truncated_label(
+                                    details,
+                                    &candidate.source_path.display().to_string(),
+                                    11.0,
+                                    false,
+                                    Some(theme::TEXT_MUTED),
+                                    details_width,
+                                );
                             });
                         },
                     );
@@ -547,13 +625,19 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
     let selected_count = flow.import_selected.len();
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if ui.button("Back").clicked() {
+        if ui.button(crate::i18n::tr("import.back")).clicked() {
             *back = true;
         }
-        ui.label(egui::RichText::new(format!("Selected: {selected_count}")).weak());
+        ui.label(
+            egui::RichText::new(format!(
+                "{}: {selected_count}",
+                crate::i18n::tr("import.selected")
+            ))
+            .weak(),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can_import = selected_count > 0 && !flow.importing;
-            if ui.add_enabled(can_import, theme::primary_with_opacity("Import selected", 1.0)).clicked() {
+            if ui.add_enabled(can_import, theme::primary_with_opacity(&crate::i18n::tr("import.import_selected"), 1.0)).clicked() {
                 let imports = flow
                     .import_candidates
                     .iter()
@@ -678,66 +762,131 @@ fn draw_custom_setup(
     loader_icons: &std::collections::HashMap<String, egui::TextureHandle>,
     back: &mut bool,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt("create-instance-custom-setup")
-        .auto_shrink(false)
-        .max_height(560.0)
-        .show(ui, |body| {
-            let draft = &mut state.editor.draft;
-            body.horizontal(|row| {
-                // Keep the upload action directly under the preview and exactly
-                // the same width as the icon. The instance name stays to its right.
-                let icon_size = 84.0;
-                row.vertical(|icon_column| {
-                    crate::screens::instances::instance_tile(icon_column, icon_size, Some(draft));
-                    let upload = icon_column.add_sized(
-                        [icon_size, 28.0],
-                        egui::Button::new(egui::RichText::new("Upload Icon").size(11.5)),
-                    );
-                    if upload.clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                            .pick_file()
-                    {
-                        draft.icon_path = Some(path);
-                    }
-                    upload.on_hover_text(
-                        draft.icon_path.as_ref()
-                            .and_then(|path| path.file_name())
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Choose an instance icon"),
-                    );
-                });
-
-                row.add_space(14.0);
-                row.vertical(|name_column| {
-                    name_column.label(egui::RichText::new("Name").strong());
-                    name_column.add_sized(
-                        egui::vec2(220.0, 30.0),
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .hint_text("My Minecraft instance"),
-                    );
-                });
-            });
-
-            let modpack_import = state.editor.modpack_path.is_some();
-            if modpack_import {
-                body.add_space(10.0);
-                body.label(egui::RichText::new("Modpack settings").strong());
-                body.label(egui::RichText::new("Minecraft version and loader are defined by the selected .mrpack archive.").weak().size(12.5));
+    let russian = state.settings.language == "ru";
+    let is_horizon = state.editor.draft.loader.kind() == LoaderKind::Horizon;
+    if is_horizon && state.editor.tab == EditorTab::Java {
+        state.editor.tab = EditorTab::General;
+    }
+    ui.horizontal(|tabs| {
+        tabs.spacing_mut().item_spacing.x = 8.0;
+        for (tab, label) in [
+            (
+                EditorTab::General,
+                if russian { "Основные" } else { "General" },
+            ),
+            (EditorTab::Java, "Java"),
+        ] {
+            let disabled = tab == EditorTab::Java && is_horizon;
+            let active = state.editor.tab == tab && !disabled;
+            let color = if disabled {
+                theme::TEXT_MUTED.gamma_multiply(0.45)
+            } else if active {
+                theme::accent()
             } else {
-                body.add_space(10.0);
-                draw_loader_picker(body, state, loader_icons, core);
-                body.add_space(12.0);
-                versions(body, state, core);
-                body.add_space(12.0);
-                loader_version(body, state, core);
+                theme::TEXT_MUTED
+            };
+            let resp = tabs.add_enabled(
+                !disabled,
+                theme::tonal(
+                    egui::RichText::new(label).color(color).strong().size(13.0),
+                    active,
+                    theme::BG,
+                    theme::accent(),
+                )
+                .corner_radius(egui::CornerRadius::same(8))
+                .min_size(egui::vec2(104.0, 32.0)),
+            );
+            if disabled {
+                resp.on_disabled_hover_text(if russian {
+                    "Horizon написан на Rust и не использует Java"
+                } else {
+                    "Horizon is written in Rust and does not use Java"
+                });
+            } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                state.editor.tab = tab;
             }
+        }
+    });
+    ui.add_space(8.0);
 
-            body.add_space(14.0);
-            runtime(body, state);
-            body.add_space(14.0);
-            window_settings(body, state);
+    egui::ScrollArea::vertical()
+        .id_salt(("create-instance-custom-setup", state.editor.tab as u8))
+        .auto_shrink(false)
+        .max_height(520.0)
+        .show(ui, |body| match state.editor.tab {
+            EditorTab::General => {
+                let draft = &mut state.editor.draft;
+                body.horizontal(|row| {
+                    // Keep the upload action directly under the preview and exactly
+                    // the same width as the icon. The instance name stays to its right.
+                    let icon_size = 84.0;
+                    row.vertical(|icon_column| {
+                        crate::screens::instances::instance_tile(icon_column, icon_size, Some(draft));
+                        let upload = icon_column.add_sized(
+                            [icon_size, 28.0],
+                            theme::soft(
+                                egui::RichText::new(if russian { "Загрузить" } else { "Upload" })
+                                    .size(11.5),
+                            )
+                            .truncate()
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_BADGE)),
+                        );
+                        if upload.clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                .pick_file()
+                        {
+                            draft.icon_path = Some(path);
+                        }
+                        upload.on_hover_text(
+                            draft
+                                .icon_path
+                                .as_ref()
+                                .and_then(|path| path.file_name())
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("Choose an instance icon"),
+                        );
+                    });
+
+                    row.add_space(14.0);
+                    row.vertical(|name_column| {
+                        name_column.label(egui::RichText::new("Name").strong());
+                        name_column.add_sized(
+                            egui::vec2(220.0, 30.0),
+                            egui::TextEdit::singleline(&mut draft.name).align(egui::Align2::LEFT_CENTER)
+                                .hint_text("My Minecraft instance"),
+                        );
+                    });
+                });
+
+                let modpack_import = state.editor.modpack_path.is_some();
+                if modpack_import {
+                    body.add_space(10.0);
+                    body.label(egui::RichText::new("Modpack settings").strong());
+                    body.label(
+                        egui::RichText::new(
+                            "Minecraft version and loader are defined by the selected .mrpack archive.",
+                        )
+                        .weak()
+                        .size(12.5),
+                    );
+                } else {
+                    body.add_space(10.0);
+                    draw_loader_picker(body, state, loader_icons, core);
+                    body.add_space(12.0);
+                    versions(body, state, core);
+                    body.add_space(12.0);
+                    loader_version(body, state, core);
+                }
+
+                body.add_space(14.0);
+                memory_settings(body, state);
+                body.add_space(14.0);
+                window_settings(body, state);
+            }
+            EditorTab::Java => {
+                java_settings(body, state, core);
+            }
         });
 
     ui.separator();
@@ -754,13 +903,31 @@ fn draw_custom_setup(
         }
         if state.busy() && state.job.as_ref().is_some_and(|job| job.kind == stl_core::JobKind::ModpackInstall) {
             ui.spinner();
-            ui.label(state.job.as_ref().map(|job| job.stage).unwrap_or("Installing modpack"));
+            let stage = state
+                .job
+                .as_ref()
+                .map(|job| job.stage)
+                .unwrap_or("Installing modpack");
+            let stage_width = (ui.available_width() - 170.0).max(100.0);
+            ui::truncated_label(ui, stage, 14.0, false, None, stage_width);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if state.editor.draft.id.is_empty() { "Create instance" } else { "Save changes" };
+            let loader_kind = state.editor.draft.loader.kind();
+            let version_supported = if state.editor.modpack_path.is_some() || loader_kind == LoaderKind::Vanilla {
+                true
+            } else if let Some(Ok(supported)) = state.loader_game_versions.get(&loader_kind) {
+                !supported.is_empty()
+                    && supported
+                        .iter()
+                        .any(|v| v == state.editor.draft.version.trim())
+            } else {
+                true
+            };
             let enabled = !state.busy()
                 && !state.editor.draft.name.trim().is_empty()
-                && (state.editor.modpack_path.is_some() || !state.editor.draft.version.trim().is_empty());
+                && (state.editor.modpack_path.is_some()
+                    || (!state.editor.draft.version.trim().is_empty() && version_supported));
             if ui.add_enabled(enabled, theme::primary_with_opacity(label, 1.0)).clicked() {
                 if let Some(archive) = state.editor.modpack_path.clone() {
                     core.send(Command::InstallMrpack {
@@ -776,6 +943,16 @@ fn draw_custom_setup(
 }
 
 fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
+    let ru = state.settings.language == "ru";
+    let loader_kind = state.editor.draft.loader.kind();
+    if loader_kind != LoaderKind::Vanilla
+        && !state.loader_game_versions.contains_key(&loader_kind)
+        && !state.loader_game_versions_loading.contains(&loader_kind)
+    {
+        state.loader_game_versions_loading.insert(loader_kind);
+        core.send(Command::LoadLoaderGameVersions(loader_kind));
+    }
+
     if state.versions_loading {
         ui.spinner();
     }
@@ -789,7 +966,38 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         ui.colored_label(theme::WARNING, "Offline: showing the saved version list.");
     }
 
-    ui.label(egui::RichText::new("Game version").strong());
+    ui.label(egui::RichText::new(if ru { "Версия игры" } else { "Game version" }).strong());
+    if loader_kind != LoaderKind::Vanilla && state.loader_game_versions_loading.contains(&loader_kind) {
+        ui.horizontal(|row| {
+            row.spinner();
+            row.label(
+                egui::RichText::new(if ru {
+                    "Проверка поддерживаемых версий для загрузчика…"
+                } else {
+                    "Checking supported Minecraft versions for this loader…"
+                })
+                .weak()
+                .size(11.5),
+            );
+        });
+    }
+    if let Some(Err(err)) = state.loader_game_versions.get(&loader_kind).cloned() {
+        ui.horizontal(|row| {
+            row.colored_label(
+                theme::ERROR,
+                if ru {
+                    format!("Не удалось загрузить версии для загрузчика: {err}")
+                } else {
+                    format!("Could not fetch loader game versions: {err}")
+                },
+            );
+            if row.button(if ru { "Повторить" } else { "Retry" }).clicked() {
+                state.loader_game_versions.remove(&loader_kind);
+                state.loader_game_versions_loading.insert(loader_kind);
+                core.send(Command::LoadLoaderGameVersions(loader_kind));
+            }
+        });
+    }
 
     // Keep the same compact width as the previous selector. The text input and
     // the suggestions panel share this exact width, so the dropdown never jumps
@@ -807,7 +1015,7 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     egui::Frame::new()
         .fill(theme::SURFACE_HI.gamma_multiply(0.55))
         .stroke(egui::Stroke::new(1.0, field_stroke))
-        .corner_radius(egui::CornerRadius::same(9))
+        .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(8, 1))
         .show(ui, |field| {
             let content_width = (picker_width - 18.0).max(80.0);
@@ -820,7 +1028,7 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 let text_width = (row.available_width() - arrow_width).max(50.0);
                 let response = row.add_sized(
                     egui::vec2(text_width, 36.0),
-                    egui::TextEdit::singleline(&mut state.editor.version_input)
+                    egui::TextEdit::singleline(&mut state.editor.version_input).align(egui::Align2::LEFT_CENTER)
                         .frame(egui::Frame::NONE)
                         // Explicit inner alignment keeps both the selected version and
                         // the placeholder centered vertically inside the 36px field.
@@ -890,29 +1098,57 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 menu.set_max_width(menu_width);
 
                 let query = state.editor.version_filter.trim().to_lowercase();
-                let versions: Vec<(String, VersionKind)> = state
-                    .versions
-                    .iter()
-                    .filter(|version| {
-                        (version.kind == VersionKind::Release || state.editor.snapshots)
-                            && (query.is_empty() || version.id.to_lowercase().contains(&query))
-                    })
-                    .map(|version| (version.id.clone(), version.kind))
-                    .collect();
+                let supported_set: Option<HashSet<&str>> = match loader_kind {
+                    LoaderKind::Vanilla => None,
+                    _ => state
+                        .loader_game_versions
+                        .get(&loader_kind)
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|list| list.iter().map(String::as_str).collect()),
+                };
+                let versions: Vec<(String, VersionKind)> = if loader_kind == LoaderKind::Horizon {
+                    state
+                        .loader_game_versions
+                        .get(&LoaderKind::Horizon)
+                        .and_then(|r| r.as_ref().ok())
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| query.is_empty() || id.to_lowercase().contains(&query))
+                        .map(|id| (id.clone(), VersionKind::Release))
+                        .collect()
+                } else {
+                    state
+                        .versions
+                        .iter()
+                        .filter(|version| {
+                            (version.kind == VersionKind::Release || state.editor.snapshots)
+                                && supported_set
+                                    .as_ref()
+                                    .is_none_or(|set| set.contains(version.id.as_str()))
+                                && (query.is_empty() || version.id.to_lowercase().contains(&query))
+                        })
+                        .map(|version| (version.id.clone(), version.kind))
+                        .collect()
+                };
 
+                menu.set_min_height(220.0);
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
+                    .min_scrolled_height(220.0)
                     .auto_shrink([false, false])
                     .show(menu, |list| {
+                        list.set_min_width(menu_width);
+                        list.set_min_height(220.0);
                         if versions.is_empty() {
                             list.label(egui::RichText::new("No matching versions").weak());
                         }
                         for (version_id, kind) in versions {
                             let is_selected = state.editor.draft.version == version_id;
-                            let label = if kind == VersionKind::Release {
-                                version_id.clone()
-                            } else {
-                                format!("{version_id}  ·  snapshot")
+                            let label = match kind {
+                                VersionKind::Release => version_id.clone(),
+                                VersionKind::Snapshot => format!("{version_id}  ·  snapshot"),
+                                VersionKind::OldBeta => format!("{version_id}  ·  old beta"),
+                                VersionKind::OldAlpha => format!("{version_id}  ·  old alpha"),
                             };
                             if list.selectable_label(is_selected, label).clicked() {
                                 state.editor.draft.version = version_id.clone();
@@ -923,9 +1159,46 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         }
                     });
 
-                menu.separator();
-                menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
+                if loader_kind != LoaderKind::Horizon {
+                    menu.separator();
+                    menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
+                }
             });
+    }
+
+    if loader_kind != LoaderKind::Vanilla
+        && let Some(Ok(supported)) = state.loader_game_versions.get(&loader_kind)
+    {
+        let current = state.editor.draft.version.trim().to_owned();
+        if !current.is_empty() && !supported.iter().any(|v| v == &current) {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|warn| {
+                warn.colored_label(
+                    theme::WARNING,
+                    if ru {
+                        format!(
+                            "⚠ Версия Minecraft {current} не поддерживается выбранным загрузчиком."
+                        )
+                    } else {
+                        format!(
+                            "⚠ Minecraft {current} is not supported by the selected loader."
+                        )
+                    },
+                );
+                if let Some(first) = supported.first().cloned()
+                    && warn
+                        .small_button(if ru {
+                            format!("Выбрать {first}")
+                        } else {
+                            format!("Use {first}")
+                        })
+                        .clicked()
+                {
+                    state.editor.draft.version = first.clone();
+                    state.editor.version_input = first;
+                }
+            });
+        }
     }
 
     // Enter accepts a manually typed version; Escape collapses the suggestions.
@@ -950,8 +1223,9 @@ fn draw_loader_picker(
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
     _core: &Core,
 ) {
+    let russian = state.settings.language == "ru";
     let current = state.editor.draft.loader.kind();
-    ui.label(egui::RichText::new("Loader").strong());
+    ui.label(egui::RichText::new(if russian { "Загрузчик" } else { "Loader" }).strong());
     ui.horizontal_wrapped(|row| {
         row.spacing_mut().item_spacing.x = 8.0;
         for (kind, name) in [
@@ -959,6 +1233,7 @@ fn draw_loader_picker(
             (LoaderKind::Fabric, "Fabric"),
             (LoaderKind::NeoForge, "NeoForge"),
             (LoaderKind::Forge, "Forge"),
+            (LoaderKind::Horizon, "Horizon (Rust)"),
         ] {
             draw_loader_choice(row, name, loader_brand_key(name), current == kind, icons, || {
                 state.editor.draft.loader = match kind {
@@ -966,12 +1241,85 @@ fn draw_loader_picker(
                     LoaderKind::Fabric => Loader::Fabric { version: String::new() },
                     LoaderKind::Forge => Loader::Forge { version: String::new() },
                     LoaderKind::NeoForge => Loader::NeoForge { version: String::new() },
+                    LoaderKind::Horizon => Loader::Horizon,
                 };
+                if kind == LoaderKind::Horizon {
+                    state.editor.tab = EditorTab::General;
+                }
+                if kind != LoaderKind::Vanilla
+                    && !state.loader_game_versions.contains_key(&kind)
+                    && !state.loader_game_versions_loading.contains(&kind)
+                {
+                    state.loader_game_versions_loading.insert(kind);
+                    _core.send(Command::LoadLoaderGameVersions(kind));
+                }
             });
         }
     });
-    if current == LoaderKind::Vanilla {
-        return;
+    if current == LoaderKind::Horizon {
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(theme::BG)
+            .stroke(egui::Stroke::new(1.0, theme::accent().gamma_multiply(0.45)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |box_ui| {
+                box_ui.set_min_width(box_ui.available_width());
+                box_ui.label(
+                    egui::RichText::new(if russian {
+                        "Minecraft Horizon написан на Rust и запускается нативно без Java."
+                    } else {
+                        "Minecraft Horizon is written in Rust and runs natively without Java."
+                    })
+                    .size(12.5)
+                    .color(theme::accent()),
+                );
+                box_ui.add_space(4.0);
+                box_ui.label(
+                    egui::RichText::new(if russian {
+                        "Путь к бинарнику Horizon (необязательно — если пусто, скачается с GitHub автоматически):"
+                    } else {
+                        "Custom Horizon executable path (optional — leave empty to auto-download from GitHub):"
+                    })
+                    .weak()
+                    .size(11.5),
+                );
+                box_ui.add_space(4.0);
+                box_ui.horizontal(|row| {
+                    let mut path_buf = state
+                        .editor
+                        .draft
+                        .horizon_binary_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let w = (row.available_width() - 96.0).max(160.0);
+                    if row
+                        .add_sized(
+                            [w, 32.0],
+                            egui::TextEdit::singleline(&mut path_buf).align(egui::Align2::LEFT_CENTER).hint_text(if russian {
+                                "Автоматически (horizon-rust/horizon)"
+                            } else {
+                                "Automatic (horizon-rust/horizon)"
+                            }),
+                        )
+                        .changed()
+                    {
+                        state.editor.draft.horizon_binary_path = if path_buf.trim().is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(path_buf.trim()))
+                        };
+                    }
+                    if row
+                        .button(if russian { "Обзор…" } else { "Browse…" })
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_file()
+                    {
+                        state.editor.draft.horizon_binary_path = Some(path);
+                    }
+                });
+            });
     }
 }
 
@@ -983,39 +1331,75 @@ fn draw_loader_choice(
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
     on_click: impl FnOnce(),
 ) {
-    let frame = egui::Frame::new()
-        .fill(if selected { theme::accent().gamma_multiply(0.18) } else { theme::SURFACE_HI })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if selected { theme::accent() } else { theme::SURFACE_HI },
-        ))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 6));
-    let response = frame.show(ui, |inner| {
-        inner.horizontal(|row| {
-            draw_loader_icon(row, icon_key, 17.0, icons);
-            row.label(egui::RichText::new(name).strong().size(13.0));
-        });
-    });
-    let hit = ui.interact(
-        response.response.rect,
-        ui.scope_id().with(("create-loader-choice", name)),
-        egui::Sense::click(),
+    let label = egui::WidgetText::from(egui::RichText::new(name).strong().size(13.0))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            220.0,
+            egui::TextStyle::Button,
+        );
+    let height = 34.0;
+    let width = (20.0 + 17.0 + 8.0 + label.size().x).ceil();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let hover_t = theme::anim_bool(ui.ctx(), response.id.with("hover"), response.hovered(), 0.12);
+    let base_fill = if selected {
+        theme::accent().gamma_multiply(0.18)
+    } else {
+        theme::SURFACE_HI
+    };
+    let hover_fill = theme::darken(base_fill, 0.82);
+    let fill = theme::mix(base_fill, hover_fill, hover_t);
+    let base_stroke = if selected {
+        theme::accent()
+    } else {
+        theme::SURFACE_HI
+    };
+    let hover_stroke = if selected {
+        theme::accent()
+    } else {
+        theme::accent().gamma_multiply(0.55)
+    };
+    let stroke = theme::mix(base_stroke, hover_stroke, hover_t);
+    let rounding = egui::CornerRadius::same(8);
+    ui.painter().rect_filled(rect, rounding, fill);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
     );
-    if hit.clicked() {
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 10.0, rect.center().y - 8.5),
+        egui::vec2(17.0, 17.0),
+    );
+    paint_loader_icon_at(ui, icon_rect, icon_key, icons);
+    let text_color = if selected {
+        theme::accent()
+    } else {
+        egui::Color32::from_rgb(245, 247, 250)
+    };
+    ui.painter().galley(
+        egui::pos2(
+            icon_rect.right() + 8.0,
+            rect.center().y - label.size().y * 0.5,
+        ),
+        label,
+        text_color,
+    );
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         on_click();
     }
 }
 
 fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let kind = state.editor.draft.loader.kind();
-    if kind == LoaderKind::Vanilla || state.editor.draft.version.is_empty() {
+    if matches!(kind, LoaderKind::Vanilla | LoaderKind::Horizon) || state.editor.draft.version.is_empty() {
         return;
     }
     let game_version = state.editor.draft.version.clone();
     let loader_version = match &mut state.editor.draft.loader {
         Loader::Fabric { version } | Loader::Forge { version } | Loader::NeoForge { version } => version,
-        Loader::Vanilla => return,
+        Loader::Vanilla | Loader::Horizon => return,
     };
     let key = (kind, game_version.clone());
     match state.loaders.get(&key) {
@@ -1057,6 +1441,8 @@ fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 .unwrap_or_else(|| loader_version.clone());
             egui::ComboBox::from_id_salt("create-instance-loader-version")
                 .selected_text(selected)
+                .width(260.0)
+                .truncate()
                 .show_ui(ui, |menu| {
                     for item in list {
                         let label = if item.recommended {
@@ -1166,7 +1552,7 @@ fn draw_instance_memory_slider(ui: &mut egui::Ui, value_mb: &mut u32, max_memory
     *value_mb != previous_value
 }
 
-fn runtime(ui: &mut egui::Ui, state: &mut State) {
+fn memory_settings(ui: &mut egui::Ui, state: &mut State) {
     let max_memory = max_instance_memory_mb();
     let previous_memory = state.editor.draft.memory_mb;
     state.editor.draft.memory_mb = previous_memory.clamp(1024, max_memory);
@@ -1206,7 +1592,7 @@ fn runtime(ui: &mut egui::Ui, state: &mut State) {
                     line.spacing_mut().item_spacing.x = 6.0;
                     let response = line.add_sized(
                         egui::vec2(92.0, 30.0),
-                        egui::TextEdit::singleline(&mut state.editor.memory_input).hint_text("MB"),
+                        egui::TextEdit::singleline(&mut state.editor.memory_input).align(egui::Align2::LEFT_CENTER).hint_text("MB"),
                     );
                     line.label(egui::RichText::new("MB").weak().small());
 
@@ -1238,41 +1624,315 @@ fn runtime(ui: &mut egui::Ui, state: &mut State) {
         .weak()
         .size(11.5),
     );
+}
 
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new("Java executable").strong());
+fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
+    let russian = state.settings.language == "ru";
     let candidates = detected_java();
+    let managed = core.installed_java_runtimes();
+
+    ui.label(
+        egui::RichText::new(if russian {
+            "Значения, оставленные по умолчанию, берутся из Настройки → Лаунчер."
+        } else {
+            "Fields left on Default inherit values from Settings → Launcher."
+        })
+        .weak()
+        .size(12.0),
+    );
+    ui.add_space(8.0);
+
+    // 1. Java executable
+    ui.label(
+        egui::RichText::new(if russian {
+            "Java executable"
+        } else {
+            "Java executable"
+        })
+        .strong(),
+    );
     ui.horizontal(|row| {
+        let default_label = if russian {
+            "По умолчанию (из настроек)"
+        } else {
+            "Default (from launcher settings)"
+        };
+        let selected_text = state
+            .editor
+            .draft
+            .java_path
+            .as_ref()
+            .map(|p| {
+                if let Some((comp, _)) = managed.iter().find(|(_, mp)| mp == p) {
+                    stl_core::format_java_runtime_name(comp)
+                } else {
+                    p.display().to_string()
+                }
+            })
+            .unwrap_or_else(|| default_label.to_owned());
         egui::ComboBox::from_id_salt("instance-java-path")
-            .selected_text(
-                state.editor.draft.java_path.as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "Automatic".into()),
-            )
+            .selected_text(selected_text)
             .width((row.available_width() - 110.0).max(180.0))
+            .truncate()
             .show_ui(row, |menu| {
-                if menu.selectable_label(state.editor.draft.java_path.is_none(), "Automatic").clicked() {
+                if menu
+                    .selectable_label(state.editor.draft.java_path.is_none(), default_label)
+                    .clicked()
+                {
                     state.editor.draft.java_path = None;
                 }
-                for candidate in candidates {
-                    if menu.selectable_label(
-                        state.editor.draft.java_path.as_ref() == Some(candidate),
-                        candidate.display().to_string(),
-                    ).clicked() {
-                        state.editor.draft.java_path = Some(candidate.clone());
+                if !managed.is_empty() {
+                    menu.separator();
+                    menu.label(
+                        egui::RichText::new(if russian {
+                            "Скачанные рантаймы"
+                        } else {
+                            "Downloaded runtimes"
+                        })
+                        .weak()
+                        .small(),
+                    );
+                    for (comp, path) in &managed {
+                        if ui::selectable_truncated(
+                            menu,
+                            state.editor.draft.java_path.as_ref() == Some(path),
+                            stl_core::format_java_runtime_name(comp),
+                        )
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                        {
+                            state.editor.draft.java_path = Some(path.clone());
+                        }
+                    }
+                }
+                if !candidates.is_empty() {
+                    menu.separator();
+                    menu.label(
+                        egui::RichText::new(if russian {
+                            "Системная Java"
+                        } else {
+                            "System Java"
+                        })
+                        .weak()
+                        .small(),
+                    );
+                    for candidate in candidates {
+                        let path = candidate.display().to_string();
+                        if ui::selectable_truncated(
+                            menu,
+                            state.editor.draft.java_path.as_ref() == Some(candidate),
+                            path.clone(),
+                        )
+                        .on_hover_text(path)
+                        .clicked()
+                        {
+                            state.editor.draft.java_path = Some(candidate.clone());
+                        }
                     }
                 }
             });
-        if row.button("Browse…").clicked()
+        if row
+            .button(if russian { "Обзор…" } else { "Browse…" })
+            .clicked()
             && let Some(path) = rfd::FileDialog::new().pick_file()
         {
             state.editor.draft.java_path = Some(path);
         }
     });
-    ui.label(egui::RichText::new("JVM arguments").strong());
+
+    ui.add_space(10.0);
+
+    // 2. Virtual Machine (VM)
+    ui.label(
+        egui::RichText::new(if russian {
+            "Виртуальная машина (VM)"
+        } else {
+            "Virtual Machine (VM)"
+        })
+        .strong(),
+    );
+    let vm_default_label = if russian {
+        format!("По умолчанию ({})", state.settings.java_vm)
+    } else {
+        format!("Default ({})", state.settings.java_vm)
+    };
+    let vm_selected_label = match state.editor.draft.java_vm.as_deref() {
+        Some("hotspot") => "HotSpot".to_owned(),
+        Some("openj9") => "OpenJ9".to_owned(),
+        Some("graalvm") => "GraalVM".to_owned(),
+        _ => vm_default_label.clone(),
+    };
+    egui::ComboBox::from_id_salt("instance-java-vm")
+        .selected_text(vm_selected_label)
+        .width(240.0)
+        .truncate()
+        .show_ui(ui, |menu| {
+            menu.selectable_value(&mut state.editor.draft.java_vm, None, vm_default_label);
+            menu.selectable_value(
+                &mut state.editor.draft.java_vm,
+                Some("hotspot".into()),
+                "HotSpot",
+            );
+            menu.selectable_value(
+                &mut state.editor.draft.java_vm,
+                Some("openj9".into()),
+                "OpenJ9",
+            );
+            menu.selectable_value(
+                &mut state.editor.draft.java_vm,
+                Some("graalvm".into()),
+                "GraalVM",
+            );
+        });
+
+    ui.add_space(10.0);
+
+    // 3. Garbage Collector (GC) with Java version / VM compatibility checks
+    let effective_vm = state
+        .editor
+        .draft
+        .java_vm
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.settings.java_vm)
+        .to_owned();
+    let effective_java_ver = state
+        .editor
+        .draft
+        .java_path
+        .as_deref()
+        .and_then(stl_core::infer_java_major_from_path)
+        .or_else(|| {
+            let s = state.settings.default_java_path.trim();
+            (!s.is_empty()).then(|| std::path::Path::new(s))
+                .and_then(stl_core::infer_java_major_from_path)
+        })
+        .unwrap_or(state.settings.java_version);
+    let effective_gc = state
+        .editor
+        .draft
+        .gc
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.settings.default_gc)
+        .to_owned();
+    let gc_compat =
+        stl_core::check_gc_compatibility(&effective_gc, effective_java_ver, &effective_vm);
+
+    ui.label(
+        egui::RichText::new(if russian {
+            "Сборщик мусора (GC)"
+        } else {
+            "Garbage Collector (GC)"
+        })
+        .strong(),
+    );
+    let gc_default_label = if russian {
+        format!("По умолчанию ({})", state.settings.default_gc)
+    } else {
+        format!("Default ({})", state.settings.default_gc)
+    };
+    let gc_selected_label = match state.editor.draft.gc.as_deref() {
+        Some(id) => stl_core::GC_OPTIONS
+            .iter()
+            .find(|(opt_id, _, _)| *opt_id == id)
+            .map(|(_, en, ru)| if russian { (*ru).to_owned() } else { (*en).to_owned() })
+            .unwrap_or_else(|| id.to_owned()),
+        None => gc_default_label.clone(),
+    };
+    egui::ComboBox::from_id_salt("instance-gc")
+        .selected_text(gc_selected_label)
+        .width(260.0)
+        .truncate()
+        .show_ui(ui, |menu| {
+            menu.selectable_value(&mut state.editor.draft.gc, None, gc_default_label);
+            menu.separator();
+            for (id, en, ru) in stl_core::GC_OPTIONS {
+                let compat =
+                    stl_core::check_gc_compatibility(id, effective_java_ver, &effective_vm);
+                let label = if russian { *ru } else { *en };
+                if let Err(reason) = compat {
+                    menu.add_enabled_ui(false, |m| {
+                        let _ = m
+                            .selectable_label(false, label)
+                            .on_disabled_hover_text(reason);
+                    });
+                } else {
+                    menu.selectable_value(
+                        &mut state.editor.draft.gc,
+                        Some((*id).to_owned()),
+                        label,
+                    );
+                }
+            }
+        });
+    if let Err(reason) = gc_compat {
+        ui.label(
+            egui::RichText::new(if russian {
+                format!("⚠ Несовместимо с Java {effective_java_ver} ({effective_vm}): {reason}")
+            } else {
+                format!("⚠ Incompatible with Java {effective_java_ver} ({effective_vm}): {reason}")
+            })
+            .color(theme::WARNING)
+            .size(11.5),
+        );
+    }
+
+    ui.add_space(10.0);
+
+    // 4. Runner / Wrapper command
+    ui.label(
+        egui::RichText::new(if russian {
+            "Раннер (Wrapper)"
+        } else {
+            "Runner / Wrapper"
+        })
+        .strong(),
+    );
+    let mut wrapper_buf = state
+        .editor
+        .draft
+        .wrapper_command
+        .clone()
+        .unwrap_or_default();
+    let wrapper_hint = if !state.settings.default_wrapper_command.trim().is_empty() {
+        format!(
+            "{}: {}",
+            if russian { "По умолчанию" } else { "Default" },
+            state.settings.default_wrapper_command.trim()
+        )
+    } else {
+        "gamemoderun / mangohud / prime-run".to_owned()
+    };
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut wrapper_buf).align(egui::Align2::LEFT_CENTER)
+                .hint_text(wrapper_hint)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        state.editor.draft.wrapper_command = if wrapper_buf.trim().is_empty() {
+            None
+        } else {
+            Some(wrapper_buf)
+        };
+    }
+
+    ui.add_space(10.0);
+
+    // 5. Extra JVM arguments
+    ui.label(
+        egui::RichText::new(if russian {
+            "Дополнительные аргументы JVM"
+        } else {
+            "JVM arguments"
+        })
+        .strong(),
+    );
     ui.add(
-        egui::TextEdit::singleline(&mut state.editor.draft.jvm_args)
-            .hint_text("-XX:+UseG1GC …")
+        egui::TextEdit::singleline(&mut state.editor.draft.jvm_args).align(egui::Align2::LEFT_CENTER)
+            .hint_text("-Dsome.flag=true …")
             .desired_width(f32::INFINITY),
     );
 }
@@ -1283,12 +1943,12 @@ fn window_settings(ui: &mut egui::Ui, state: &mut State) {
         row.label("Resolution");
         let width = row.add_sized(
             egui::vec2(90.0, 34.0),
-            egui::TextEdit::singleline(&mut state.editor.width_input).hint_text("1280"),
+            egui::TextEdit::singleline(&mut state.editor.width_input).align(egui::Align2::LEFT_CENTER).hint_text("1280"),
         );
         row.label("×");
         let height = row.add_sized(
             egui::vec2(90.0, 34.0),
-            egui::TextEdit::singleline(&mut state.editor.height_input).hint_text("720"),
+            egui::TextEdit::singleline(&mut state.editor.height_input).align(egui::Align2::LEFT_CENTER).hint_text("720"),
         );
         if width.changed() {
             let digits: String = state.editor.width_input.chars().filter(char::is_ascii_digit).collect();
@@ -1456,25 +2116,55 @@ fn loader_brand_key(name: &str) -> &'static str {
         "Fabric" => "fabric",
         "Forge" => "forge",
         "NeoForge" => "neoforge",
+        "Horizon (Rust)" => "horizon",
         _ => "",
     }
 }
 
-fn draw_loader_icon(
-    ui: &mut egui::Ui,
+fn paint_loader_icon_at(
+    ui: &egui::Ui,
+    rect: egui::Rect,
     key: &str,
-    size: f32,
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
 ) {
-    if key.is_empty() || key == "vanilla" {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-        ui.painter().circle_stroke(rect.center(), size * 0.34, egui::Stroke::new(1.2, theme::TEXT_MUTED));
+    let size = rect.width().min(rect.height());
+    if key == "horizon" {
+        let c = rect.center();
+        let r = size * 0.42;
+        let p = ui.painter();
+        // Minimal rising-sun horizon emblem in Rust amber.
+        p.circle_filled(
+            egui::pos2(c.x, c.y + r * 0.15),
+            r * 0.62,
+            egui::Color32::from_rgb(245, 130, 50),
+        );
+        p.line_segment(
+            [
+                egui::pos2(c.x - r, c.y + r * 0.25),
+                egui::pos2(c.x + r, c.y + r * 0.25),
+            ],
+            egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 224, 150)),
+        );
+        p.line_segment(
+            [
+                egui::pos2(c.x - r * 0.65, c.y + r * 0.62),
+                egui::pos2(c.x + r * 0.65, c.y + r * 0.62),
+            ],
+            egui::Stroke::new(1.2, egui::Color32::from_rgb(245, 130, 50)),
+        );
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if key.is_empty() || key == "vanilla" {
+        ui.painter().circle_stroke(
+            rect.center(),
+            size * 0.34,
+            egui::Stroke::new(1.2, theme::TEXT_MUTED),
+        );
+        return;
+    }
     if let Some(texture) = icons.get(&format!("loader:{}", key.to_lowercase())) {
-        egui::Image::new((texture.id(), egui::vec2(size, size)))
-            .fit_to_exact_size(egui::vec2(size, size))
+        egui::Image::new((texture.id(), rect.size()))
+            .fit_to_exact_size(rect.size())
             .paint_at(ui, rect);
     }
 }
@@ -2119,6 +2809,7 @@ fn loader_description(loader: &Loader) -> String {
         Loader::Fabric { version } => format!("Fabric {version}"),
         Loader::Forge { version } => format!("Forge {version}"),
         Loader::NeoForge { version } => format!("NeoForge {version}"),
+        Loader::Horizon => "Horizon (Rust)".into(),
     }
 }
 

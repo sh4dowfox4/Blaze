@@ -29,12 +29,44 @@ pub struct Settings {
     /// Enable smooth UI transitions and control animations (can be disabled for low-end PCs).
     #[serde(default = "default_animations_enabled")]
     pub animations_enabled: bool,
+    /// Saved offline nickname when playing without a Microsoft account.
+    #[serde(default)]
+    pub offline_username: String,
+    /// Optional custom background image path for the launcher UI.
+    #[serde(default)]
+    pub background_image_path: String,
+    /// Gaussian blur sigma applied to the custom background image (0..=24).
+    #[serde(default)]
+    pub background_blur: f32,
+    /// Dark dimming overlay opacity over the custom background image (0.0..=0.9).
+    #[serde(default = "default_background_dim")]
+    pub background_dim: f32,
+    /// Preferred Java distribution for custom downloads (`mojang`, `temurin`, `zulu`, `liberica`).
+    #[serde(default = "default_java_distribution")]
+    pub java_distribution: String,
+    /// Preferred Java major version for custom downloads (`8`, `11`, `17`, `21`).
+    #[serde(default = "default_java_version")]
+    pub java_version: u8,
+    /// Preferred JVM flavor for custom downloads (`hotspot`, `openj9`, `graalvm`).
+    #[serde(default = "default_java_vm")]
+    pub java_vm: String,
+    /// Default garbage collector for new instances (`auto`, `g1gc`, `zgc`, `zgc_gen`, `shenandoah`, `parallel`, `serial`, `cms`).
+    #[serde(default = "default_gc")]
+    pub default_gc: String,
+    /// Default wrapper/runner command prepended to Java (e.g. `gamemoderun`, `mangohud`).
+    #[serde(default)]
+    pub default_wrapper_command: String,
 }
 
 fn default_memory_mb() -> u32 { 4096 }
 fn default_accent_color() -> [u8; 3] { [255, 146, 36] }
 fn default_home_instance_view() -> String { "list".into() }
 fn default_animations_enabled() -> bool { true }
+fn default_background_dim() -> f32 { 0.45 }
+fn default_java_distribution() -> String { "mojang".into() }
+fn default_java_version() -> u8 { 21 }
+fn default_java_vm() -> String { "hotspot".into() }
+fn default_gc() -> String { "auto".into() }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -48,6 +80,15 @@ impl Default for Settings {
             home_instance_view: default_home_instance_view(),
             default_java_path: String::new(),
             animations_enabled: default_animations_enabled(),
+            offline_username: String::new(),
+            background_image_path: String::new(),
+            background_blur: 0.0,
+            background_dim: default_background_dim(),
+            java_distribution: default_java_distribution(),
+            java_version: default_java_version(),
+            java_vm: default_java_vm(),
+            default_gc: default_gc(),
+            default_wrapper_command: String::new(),
         }
     }
 }

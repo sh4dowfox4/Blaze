@@ -81,6 +81,17 @@ pub struct JavaVersion {
     pub major_version: u32,
 }
 
+impl Default for JavaVersion {
+    /// Versions before 1.17 do not have a `javaVersion` field in their
+    /// Mojang JSON. They run on Mojang's Java 8 runtime (`jre-legacy`).
+    fn default() -> Self {
+        Self {
+            component: "jre-legacy".into(),
+            major_version: 8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogFile {
     pub id: String,
@@ -100,9 +111,10 @@ pub struct Logging {
     pub client: Option<LogConfig>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Downloads {
-    pub client: Artifact,
+    #[serde(default)]
+    pub client: Option<Artifact>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,11 +124,53 @@ pub struct VersionInfo {
     #[serde(rename = "type")]
     pub kind: String,
     pub main_class: String,
-    pub asset_index: AssetIndexRef,
+    #[serde(default)]
+    pub asset_index: Option<AssetIndexRef>,
+    /// Legacy asset index name used by pre-1.6 versions (`"pre-1.6"`, `"legacy"`).
+    #[serde(default)]
+    pub assets: Option<String>,
+    #[serde(default)]
     pub downloads: Downloads,
+    #[serde(default)]
     pub libraries: Vec<Library>,
+    #[serde(default)]
     pub arguments: Arguments,
+    /// Pre-1.13 versions describe launch arguments as one shell-like string.
+    #[serde(default, rename = "minecraftArguments")]
+    pub minecraft_arguments: Option<String>,
+    #[serde(default)]
     pub java_version: JavaVersion,
     #[serde(default)]
     pub logging: Logging,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_version_json_without_modern_fields() {
+        let info: VersionInfo = serde_json::from_str(
+            r#"{
+                "id":"1.12.2","type":"release",
+                "mainClass":"net.minecraft.client.main.Main",
+                "minecraftArguments":"--username ${auth_player_name} --gameDir ${game_directory}",
+                "downloads":{"client":{"url":"https://example.invalid/client.jar"}},
+                "libraries":[{"name":"org.lwjgl.lwjgl:lwjgl:2.9.4"}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(info.java_version.component, "jre-legacy");
+        assert_eq!(info.java_version.major_version, 8);
+        assert!(info.asset_index.is_none());
+        assert!(info.arguments.game.is_empty());
+        assert!(info.arguments.jvm.is_empty());
+        assert!(
+            info.minecraft_arguments
+                .as_deref()
+                .is_some_and(|args| args.contains("--username"))
+        );
+        assert!(info.downloads.client.is_some());
+    }
 }

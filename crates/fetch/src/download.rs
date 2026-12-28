@@ -20,11 +20,33 @@ const RETRIES: u32 = 3;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
     pub url: String,
+    #[serde(default)]
+    pub fallback_urls: Vec<String>,
     pub dest: PathBuf,
     pub sha1: Option<String>,
     pub size: Option<u64>,
     #[serde(default)]
     pub executable: bool,
+}
+
+impl Item {
+    /// Creates an [`Item`] with no fallback URLs.
+    pub fn new(
+        url: String,
+        dest: PathBuf,
+        sha1: Option<String>,
+        size: Option<u64>,
+        executable: bool,
+    ) -> Self {
+        Self {
+            url,
+            fallback_urls: Vec::new(),
+            dest,
+            sha1,
+            size,
+            executable,
+        }
+    }
 }
 
 /// Counters read by the UI while a download runs.
@@ -107,12 +129,12 @@ impl Downloader {
         let bytes = missing.iter().filter_map(|i| i.size).sum();
         progress.bytes_total.store(bytes, Ordering::Relaxed);
 
-        let max_in_flight = self.concurrency.clamp(4, 64);
+        let max_in_flight = self.concurrency.clamp(1, 64);
         let mut downloads = stream::iter(missing)
             .map(|item| {
-                let (index, progress) = (index.clone(), progress.clone());
+                let (index, progress, cancel) = (index.clone(), progress.clone(), cancel.clone());
                 async move {
-                    let sha1 = self.fetch_with_retry(&item, &progress).await?;
+                    let sha1 = self.fetch_with_retry(&item, &progress, &cancel).await?;
                     set_executable(&item);
                     index.record(&item.dest, sha1);
                     progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -132,77 +154,176 @@ impl Downloader {
         }
     }
 
-    async fn fetch_with_retry(&self, item: &Item, progress: &Progress) -> Result<String> {
-        let mut last = anyhow!("no attempt made");
-        let part = PartGuard(part_path(&item.dest));
-        for attempt in 0..=RETRIES {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
-            }
-            let mut received = 0;
-            match self.fetch_once(item, progress, &part.0, &mut received).await {
-                Ok(sha1) => return Ok(sha1),
-                Err(e) => {
-                    progress.bytes_done.fetch_sub(
-                        received,
-                        Ordering::Relaxed,
-                    );
-                
-                    if !should_retry(&e) {
-                        return Err(
-                            e.context(format!("download failed: {}", item.url))
-                        );
-                    }
-                
-                    last = e;
-                }
-            }
-        }
-        Err(last.context(format!("download failed: {}", item.url)))
-    }
-
-    /// Streams into `<dest>.part`, verifies, then renames into place.
-    async fn fetch_once(
+    async fn fetch_with_retry(
         &self,
         item: &Item,
         progress: &Progress,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let mut last = anyhow!("no attempt made");
+        let part = PartGuard(part_path(&item.dest));
+        let mut urls: Vec<&str> = Vec::with_capacity(1 + item.fallback_urls.len());
+        urls.push(item.url.as_str());
+        for fallback in &item.fallback_urls {
+            if !fallback.is_empty() && !urls.contains(&fallback.as_str()) {
+                urls.push(fallback.as_str());
+            }
+        }
+
+        for url in urls {
+            let mut next_delay: Option<Duration> = None;
+            for attempt in 0..=RETRIES {
+                if cancel.is_cancelled() {
+                    bail!("cancelled");
+                }
+                if attempt > 0 {
+                    let sleep_for = next_delay
+                        .take()
+                        .unwrap_or_else(|| Duration::from_millis(250 << attempt));
+                    tokio::select! {
+                        _ = cancel.cancelled() => bail!("cancelled"),
+                        _ = tokio::time::sleep(sleep_for) => {}
+                    }
+                }
+                let mut received = 0;
+                let mut added_total = 0;
+                match self
+                    .fetch_once(item, url, progress, &part.0, &mut received, &mut added_total, cancel)
+                    .await
+                {
+                    Ok(sha1) => return Ok(sha1),
+                    Err(AttemptError { error, retry_after }) => {
+                        progress.bytes_done.fetch_sub(received, Ordering::Relaxed);
+                        if added_total > 0 {
+                            progress.bytes_total.fetch_sub(added_total, Ordering::Relaxed);
+                        }
+                        if cancel.is_cancelled() {
+                            bail!("cancelled");
+                        }
+                        if !should_retry(&error) {
+                            last = error.context(format!("download failed: {url}"));
+                            break;
+                        }
+                        next_delay = retry_after;
+                        last = error.context(format!("download failed: {url}"));
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Streams into `<dest>.part`, verifies, then renames into place.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_once(
+        &self,
+        item: &Item,
+        url: &str,
+        progress: &Progress,
         part: &Path,
         received: &mut u64,
-    ) -> Result<String> {
-        let parent = item.dest.parent().context("destination has no parent")?;
-        tokio::fs::create_dir_all(parent).await?;
-        let response = self
-            .client
-            .inner()
-            .get(&item.url)
-            .send()
-            .await?
-            .error_for_status()?;
+        added_total: &mut u64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, AttemptError> {
+        let parent = item
+            .dest
+            .parent()
+            .context("destination has no parent")
+            .map_err(AttemptError::plain)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AttemptError::plain(e.into()))?;
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(AttemptError::plain(anyhow!("cancelled"))),
+            res = self.client.inner().get(url).send() => res.map_err(|e| AttemptError::plain(e.into()))?,
+        };
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = parse_retry_after(response.headers());
+            let err = response.error_for_status().unwrap_err();
+            return Err(AttemptError {
+                error: err.into(),
+                retry_after,
+            });
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|e| AttemptError::plain(e.into()))?;
+        if item.size.is_none()
+            && let Some(content_len) = response.content_length()
+        {
+            progress
+                .bytes_total
+                .fetch_add(content_len, Ordering::Relaxed);
+            *added_total = content_len;
+        }
         let mut body = response.bytes_stream();
-        let mut file = tokio::fs::File::create(&part).await?;
+        let mut file = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| AttemptError::plain(e.into()))?;
         let mut hasher = Sha1::new();
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk?;
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(AttemptError::plain(anyhow!("cancelled"))),
+                chunk = body.next() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let chunk = chunk.map_err(|e| AttemptError::plain(e.into()))?;
             hasher.update(&chunk);
-            file.write_all(&chunk).await?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| AttemptError::plain(e.into()))?;
             *received += chunk.len() as u64;
             progress
                 .bytes_done
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
-        file.flush().await?;
+        file.flush()
+            .await
+            .map_err(|e| AttemptError::plain(e.into()))?;
         drop(file);
 
         let sha1 = hex(&hasher.finalize());
         let wrong_size = item.size.is_some_and(|s| s != *received);
-        let wrong_hash = item.sha1.as_ref().is_some_and(|s| *s != sha1);
+        let wrong_hash = item
+            .sha1
+            .as_ref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case(&sha1));
         if wrong_size || wrong_hash {
             let _ = tokio::fs::remove_file(&part).await;
-            bail!("size or SHA-1 mismatch");
+            return Err(AttemptError::plain(anyhow!("size or SHA-1 mismatch")));
         }
-        tokio::fs::rename(part, &item.dest).await?;
+        tokio::fs::rename(part, &item.dest)
+            .await
+            .map_err(|e| AttemptError::plain(e.into()))?;
         Ok(sha1)
     }
+}
+
+struct AttemptError {
+    error: anyhow::Error,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptError {
+    fn plain(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+/// Parses an HTTP `Retry-After` header (integer seconds), clamped to `1..=15` seconds.
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs.clamp(1, 15)))
 }
 
 static PART_ID: AtomicU64 = AtomicU64::new(0);
@@ -274,3 +395,35 @@ fn set_executable(item: &Item) {
 
 #[cfg(not(unix))]
 fn set_executable(_: &Item) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn parses_and_clamps_retry_after_header() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(3)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(1)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(15)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn item_deserializes_without_fallback_urls() {
+        let raw = r#"{"url":"https://a.example/x.jar","dest":"/tmp/x.jar","sha1":null,"size":null}"#;
+        let item: Item = serde_json::from_str(raw).expect("deserialize");
+        assert!(item.fallback_urls.is_empty());
+        assert!(!item.executable);
+    }
+}

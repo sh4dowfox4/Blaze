@@ -101,18 +101,20 @@ impl FileIndex {
         let key = self.key(path);
         let cached = self.data.read().unwrap().files.get(&key).cloned();
         let expected = sha1
-            .map(str::to_owned)
-            .or_else(|| cached.as_ref().map(|e| e.sha1.clone()));
+            .map(str::to_ascii_lowercase)
+            .or_else(|| cached.as_ref().map(|e| e.sha1.to_ascii_lowercase()));
         let Some(expected) = expected else {
             return (false, None);
         };
         if !rehash
-            && cached.is_some_and(|e| e.size == len && e.mtime == mtime && e.sha1 == expected)
+            && cached.is_some_and(|e| {
+                e.size == len && e.mtime == mtime && e.sha1.eq_ignore_ascii_case(&expected)
+            })
         {
             return (true, None);
         }
 
-        let ok = crate::sha1_file(path).is_ok_and(|actual| actual == expected);
+        let ok = crate::sha1_file(path).is_ok_and(|actual| actual.eq_ignore_ascii_case(&expected));
         if ok {
             (true, Some(expected))
         } else {
@@ -134,7 +136,11 @@ impl FileIndex {
     pub fn record(&self, path: &Path, sha1: String) {
         if let Some((size, mtime)) = stamp(path) {
             let key = self.key(path);
-            let entry = Entry { size, mtime, sha1 };
+            let entry = Entry {
+                size,
+                mtime,
+                sha1: sha1.to_ascii_lowercase(),
+            };
             self.data.write().unwrap().files.insert(key, entry);
             self.dirty.store(true, Ordering::Release);
         }
@@ -149,7 +155,14 @@ impl FileIndex {
             .into_iter()
             .filter_map(|(path, sha1)| {
                 let (size, mtime) = stamp(&path)?;
-                Some((self.key(&path), Entry { size, mtime, sha1 }))
+                Some((
+                    self.key(&path),
+                    Entry {
+                        size,
+                        mtime,
+                        sha1: sha1.to_ascii_lowercase(),
+                    },
+                ))
             })
             .collect();
         if stamped.is_empty() {
@@ -192,10 +205,17 @@ mod tests {
         index.record_batch(vec![(file.clone(), hash.clone())]);
         assert!(index.dirty.load(Ordering::Acquire));
 
-        // Second check hits cache without needing to re-record.
-        let (ok2, new_hash2) = index.verify_without_recording(&file, Some(&hash), Some(11), false);
+        // Second check hits cache without needing to re-record, including uppercase SHA-1.
+        let (ok2, new_hash2) =
+            index.verify_without_recording(&file, Some(&hash.to_ascii_uppercase()), Some(11), false);
         assert!(ok2);
         assert!(new_hash2.is_none());
+
+        // Forced rehash with uppercase SHA-1 still verifies and returns lowercase.
+        let (ok3, new_hash3) =
+            index.verify_without_recording(&file, Some(&hash.to_ascii_uppercase()), Some(11), true);
+        assert!(ok3);
+        assert_eq!(new_hash3.as_deref(), Some(hash.as_str()));
 
         index.save().expect("dirty save writes index.json");
         assert!(tmp.path().join("index.json").exists());

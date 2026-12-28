@@ -17,6 +17,7 @@ pub enum LoaderKind {
     Fabric,
     Forge,
     NeoForge,
+    Horizon,
 }
 
 impl LoaderKind {
@@ -37,6 +38,8 @@ pub enum Loader {
     Fabric { version: String },
     Forge { version: String },
     NeoForge { version: String },
+    /// Native Rust Minecraft client (no Java runtime required).
+    Horizon,
 }
 
 impl Loader {
@@ -46,12 +49,13 @@ impl Loader {
             Self::Fabric { .. } => LoaderKind::Fabric,
             Self::Forge { .. } => LoaderKind::Forge,
             Self::NeoForge { .. } => LoaderKind::NeoForge,
+            Self::Horizon => LoaderKind::Horizon,
         }
     }
 
     pub fn version(&self) -> Option<&str> {
         match self {
-            Self::Vanilla => None,
+            Self::Vanilla | Self::Horizon => None,
             Self::Fabric { version }
             | Self::Forge { version }
             | Self::NeoForge { version } => Some(version),
@@ -77,6 +81,18 @@ pub struct Instance {
     pub loader: Loader,
     pub memory_mb: u32,
     pub java_path: Option<PathBuf>,
+    /// Optional per-instance garbage collector override (`None` inherits launcher default).
+    #[serde(default)]
+    pub gc: Option<String>,
+    /// Optional per-instance JVM flavor override (`None` inherits launcher default).
+    #[serde(default)]
+    pub java_vm: Option<String>,
+    /// Optional per-instance wrapper/runner command override (`None` inherits launcher default).
+    #[serde(default)]
+    pub wrapper_command: Option<String>,
+    /// Optional custom path to a native Horizon (Rust) executable or AppImage.
+    #[serde(default)]
+    pub horizon_binary_path: Option<PathBuf>,
     #[serde(default)]
     pub icon_path: Option<PathBuf>,
     #[serde(default)]
@@ -121,6 +137,10 @@ impl Default for Instance {
             loader: Loader::Vanilla,
             memory_mb: 4096,
             java_path: None,
+            gc: None,
+            java_vm: None,
+            wrapper_command: None,
+            horizon_binary_path: None,
             icon_path: None,
             jvm_args: String::new(),
             window_width: default_window_width(),

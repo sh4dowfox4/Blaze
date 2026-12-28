@@ -135,13 +135,13 @@ pub async fn runtime_files(
                     .downloads
                     .context("runtime file without download")?
                     .raw;
-                out.items.push(Item {
-                    url: raw.url,
-                    dest: path,
-                    sha1: Some(raw.sha1),
-                    size: raw.size,
-                    executable: entry.executable,
-                });
+                out.items.push(Item::new(
+                    raw.url,
+                    path,
+                    Some(raw.sha1),
+                    raw.size,
+                    entry.executable,
+                ));
             }
             "link" => {
                 let target = entry.target.context("link without target")?;

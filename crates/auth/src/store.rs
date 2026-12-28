@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow};
 use keyring::{Entry, Error};
 
 const SERVICE: &str = "blaze";
+const LEGACY_SERVICE: &str = "stlauncher";
 /// Windows limits one credential to 2560 bytes, so long tokens are split.
 const CHUNK: usize = 2000;
 const MAX_CHUNKS: usize = 16;
@@ -27,13 +28,43 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| anyhow!("keyring access failed"))?
 }
 
-fn entry(index: usize) -> keyring::Result<Entry> {
-    Entry::new(SERVICE, &format!("refresh-{index}"))
+fn entry_for(service: &str, index: usize) -> keyring::Result<Entry> {
+    Entry::new(service, &format!("refresh-{index}"))
 }
 
-fn clear_from(start: usize) -> Result<()> {
+fn load_from(service: &str) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    for index in 0..MAX_CHUNKS {
+        match entry_for(service, index)?.get_secret() {
+            Ok(part) => bytes.extend(part),
+            Err(Error::NoEntry) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((!bytes.is_empty())
+        .then(|| String::from_utf8(bytes))
+        .transpose()?)
+}
+
+fn save_to(service: &str, token: &str) -> Result<()> {
+    let mut count = 0;
+    for part in token.as_bytes().chunks(CHUNK) {
+        entry_for(service, count)?.set_secret(part)?;
+        count += 1;
+    }
+    for index in count..MAX_CHUNKS {
+        match entry_for(service, index)?.delete_credential() {
+            Ok(()) => {}
+            Err(Error::NoEntry) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn clear_from(service: &str, start: usize) -> Result<()> {
     for index in start..MAX_CHUNKS {
-        match entry(index)?.delete_credential() {
+        match entry_for(service, index)?.delete_credential() {
             Ok(()) => {}
             Err(Error::NoEntry) => break,
             Err(e) => return Err(e.into()),
@@ -48,17 +79,14 @@ impl TokenStore {
             return Ok(None);
         }
         blocking(|| {
-            let mut bytes = Vec::new();
-            for index in 0..MAX_CHUNKS {
-                match entry(index)?.get_secret() {
-                    Ok(part) => bytes.extend(part),
-                    Err(Error::NoEntry) => break,
-                    Err(e) => return Err(e.into()),
-                }
+            if let Some(token) = load_from(SERVICE)? {
+                return Ok(Some(token));
             }
-            Ok((!bytes.is_empty())
-                .then(|| String::from_utf8(bytes))
-                .transpose()?)
+            if let Some(legacy) = load_from(LEGACY_SERVICE)? {
+                let _ = save_to(SERVICE, &legacy);
+                return Ok(Some(legacy));
+            }
+            Ok(None)
         })
         .await
     }
@@ -70,21 +98,18 @@ impl TokenStore {
         if token.len().div_ceil(CHUNK) > MAX_CHUNKS {
             return Err(anyhow!("refresh token exceeds keyring storage limit"));
         }
-        blocking(move || {
-            let mut count = 0;
-            for part in token.as_bytes().chunks(CHUNK) {
-                entry(count)?.set_secret(part)?;
-                count += 1;
-            }
-            clear_from(count)
-        })
-        .await
+        blocking(move || save_to(SERVICE, &token)).await
     }
 
     pub async fn clear(self) -> Result<()> {
         if matches!(self, Self::None) {
             return Ok(());
         }
-        blocking(|| clear_from(0)).await
+        blocking(|| {
+            let r1 = clear_from(SERVICE, 0);
+            let r2 = clear_from(LEGACY_SERVICE, 0);
+            r1.and(r2)
+        })
+        .await
     }
 }

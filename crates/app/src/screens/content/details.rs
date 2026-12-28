@@ -7,6 +7,7 @@ use stl_core::{CatalogProvider, CatalogProject, Core};
 
 use crate::state::State;
 use crate::theme;
+use crate::ui;
 
 use super::parser::{
     DescriptionBlock, is_svg_image_url, normalize_description_image_url, parse_inline_spans,
@@ -72,7 +73,7 @@ pub(super) fn draw_project_page(
     egui::Frame::new()
         .fill(theme::SURFACE)
         .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-        .corner_radius(egui::CornerRadius::same(14))
+        .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(18, 16))
         .show(ui, |card| {
             card.set_min_width(card.available_width());
@@ -86,106 +87,116 @@ pub(super) fn draw_project_page(
 
                 let action_col_width = if russian { 228.0 } else { 200.0 };
                 let info_width = (row.available_width() - action_col_width - 18.0).max(180.0);
-                row.allocate_ui_with_layout(
-                    egui::vec2(info_width, 96.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |info| {
-                        info.set_max_width(info_width);
-                        info.spacing_mut().item_spacing.y = 4.0;
-                        let title = state
-                            .catalog_detail
-                            .as_ref()
-                            .map(|details| details.title.as_str())
-                            .unwrap_or(project.title.as_str());
-                        info.horizontal_wrapped(|title_row| {
-                            title_row.spacing_mut().item_spacing.x = 10.0;
-                            title_row.label(
-                                RichText::new(title)
-                                    .strong()
-                                    .size(22.0)
-                                    .color(egui::Color32::from_rgb(245, 247, 250)),
-                            );
-                            draw_tag(title_row, provider_label, provider_color);
-                        });
+                row.vertical(|info| {
+                    info.set_width(info_width);
+                    info.set_max_width(info_width);
+                    info.spacing_mut().item_spacing.y = 4.0;
+                    let title = state
+                        .catalog_detail
+                        .as_ref()
+                        .map(|details| details.title.as_str())
+                        .unwrap_or(project.title.as_str());
+                    info.horizontal_wrapped(|title_row| {
+                        title_row.spacing_mut().item_spacing.x = 10.0;
+                        let tag_reserve = 84.0;
+                        let title_width = (info_width - tag_reserve - 10.0).max(80.0);
+                        ui::wrap_elided_label(
+                            title_row,
+                            title,
+                            22.0,
+                            true,
+                            Some(egui::Color32::from_rgb(245, 247, 250)),
+                            title_width,
+                            2,
+                        );
+                        draw_tag(title_row, provider_label, provider_color);
+                    });
 
-                        let mut meta_parts = vec![format!(
+                    let mut meta_parts = vec![format!(
+                        "{} {}",
+                        if russian { "от" } else { "by" },
+                        project.author
+                    )];
+                    if project.downloads > 0 {
+                        meta_parts.push(format!(
                             "{} {}",
-                            if russian { "от" } else { "by" },
-                            project.author
-                        )];
-                        if project.downloads > 0 {
-                            meta_parts.push(format!(
-                                "{} {}",
-                                format_count(project.downloads),
-                                if russian { "загрузок" } else { "downloads" }
-                            ));
-                        }
-                        if !project.updated.is_empty() {
-                            let updated_label = format_days_ago(&project.updated, russian);
-                            if !updated_label.is_empty() {
-                                meta_parts.push(if russian {
-                                    format!("обновлён {updated_label}")
-                                } else {
-                                    format!("updated {updated_label}")
-                                });
-                            }
-                        }
-                        info.label(RichText::new(meta_parts.join("  ·  ")).weak().size(12.5));
-
-                        let summary = if project.description.is_empty() {
-                            state
-                                .catalog_detail
-                                .as_ref()
-                                .map(|details| details.summary.as_str())
-                                .unwrap_or_default()
-                        } else {
-                            project.description.as_str()
-                        };
-                        if !summary.is_empty() {
-                            info.add_space(2.0);
-                            info.add(
-                                egui::Label::new(
-                                    RichText::new(summary)
-                                        .color(egui::Color32::from_rgb(198, 204, 214))
-                                        .size(13.0),
-                                )
-                                .wrap(),
-                            );
-                        }
-
-                        if !project.loaders.is_empty() || !project.categories.is_empty() {
-                            info.add_space(4.0);
-                            info.horizontal_wrapped(|tags| {
-                                tags.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                let mut shown_loaders = Vec::new();
-                                for loader in &project.loaders {
-                                    let lower = loader.to_ascii_lowercase();
-                                    if lower != "quilt"
-                                        && !shown_loaders.contains(&lower)
-                                        && shown_loaders.len() < 4
-                                    {
-                                        draw_loader_tag(tags, &lower, textures);
-                                        shown_loaders.push(lower);
-                                    }
-                                }
-                                let mut shown_cats = 0usize;
-                                for cat in &project.categories {
-                                    let lower = cat.to_ascii_lowercase();
-                                    if matches!(
-                                        lower.as_str(),
-                                        "fabric" | "forge" | "neoforge" | "quilt" | "iris" | "optifine" | "canvas"
-                                    ) {
-                                        continue;
-                                    }
-                                    if shown_cats < 3 {
-                                        draw_tag(tags, &format_category_label(cat), theme::TEXT_MUTED);
-                                        shown_cats += 1;
-                                    }
-                                }
+                            format_count(project.downloads),
+                            if russian { "загрузок" } else { "downloads" }
+                        ));
+                    }
+                    if !project.updated.is_empty() {
+                        let updated_label = format_days_ago(&project.updated, russian);
+                        if !updated_label.is_empty() {
+                            meta_parts.push(if russian {
+                                format!("обновлён {updated_label}")
+                            } else {
+                                format!("updated {updated_label}")
                             });
                         }
-                    },
-                );
+                    }
+                    ui::truncated_label(
+                        info,
+                        &meta_parts.join("  ·  "),
+                        12.5,
+                        false,
+                        Some(theme::TEXT_MUTED),
+                        info_width,
+                    );
+
+                    let summary = if project.description.is_empty() {
+                        state
+                            .catalog_detail
+                            .as_ref()
+                            .map(|details| details.summary.as_str())
+                            .unwrap_or_default()
+                    } else {
+                        project.description.as_str()
+                    };
+                    if !summary.is_empty() {
+                        info.add_space(2.0);
+                        ui::wrap_elided_label(
+                            info,
+                            summary,
+                            13.0,
+                            false,
+                            Some(egui::Color32::from_rgb(198, 204, 214)),
+                            info_width,
+                            3,
+                        );
+                    }
+
+                    if !project.loaders.is_empty() || !project.categories.is_empty() {
+                        info.add_space(4.0);
+                        info.horizontal_wrapped(|tags| {
+                            tags.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            let mut shown_loaders = Vec::new();
+                            for loader in &project.loaders {
+                                let lower = loader.to_ascii_lowercase();
+                                if lower != "quilt"
+                                    && !shown_loaders.contains(&lower)
+                                    && shown_loaders.len() < 4
+                                {
+                                    draw_loader_tag(tags, &lower, textures);
+                                    shown_loaders.push(lower);
+                                }
+                            }
+                            let mut shown_cats = 0usize;
+                            for cat in &project.categories {
+                                let lower = cat.to_ascii_lowercase();
+                                if matches!(
+                                    lower.as_str(),
+                                    "fabric" | "forge" | "neoforge" | "quilt" | "iris" | "optifine" | "canvas"
+                                ) {
+                                    continue;
+                                }
+                                if shown_cats < 3 {
+                                    draw_tag(tags, &format_category_label(cat), theme::TEXT_MUTED);
+                                    shown_cats += 1;
+                                }
+                            }
+                        });
+                    }
+                });
 
                 // Right-aligned action column — both buttons share the exact same width
                 let action_btn_width = if russian { 216.0 } else { 198.0 };
@@ -198,17 +209,16 @@ pub(super) fn draw_project_page(
                             if russian { "Установлен" } else { "Installed" },
                             theme::accent(),
                         );
-                    } else if project.kind == "mods" {
-                        draw_add_to_instance_button(
-                            actions,
-                            state,
-                            core,
-                            &project,
-                            russian,
-                            action_btn_width,
-                            action_btn_height,
-                        );
                     }
+                    draw_add_to_instance_button(
+                        actions,
+                        state,
+                        core,
+                        &project,
+                        russian,
+                        action_btn_width,
+                        action_btn_height,
+                    );
                     if let Some(details) = state.catalog_detail.as_ref()
                         && let Some(url) = details.website_url.as_ref()
                     {
@@ -248,15 +258,32 @@ pub(super) fn draw_project_page(
             } else {
                 theme::TEXT_MUTED
             };
-            let btn = egui::Button::new(RichText::new(label).strong().size(14.0).color(text_color))
-                .fill(if active {
+            let palette = theme::ButtonPalette {
+                fill: if active {
                     theme::SURFACE
                 } else {
                     egui::Color32::TRANSPARENT
-                })
-                .stroke(egui::Stroke::NONE)
-                .corner_radius(egui::CornerRadius::same(8))
-                .min_size(egui::vec2(108.0, 34.0));
+                },
+                hover_fill: if active {
+                    theme::darken(theme::SURFACE, 0.78)
+                } else {
+                    theme::SURFACE_HI
+                },
+                active_fill: if active {
+                    theme::darken(theme::SURFACE, 0.62)
+                } else {
+                    theme::SURFACE_HI
+                },
+                stroke: egui::Stroke::new(1.0, egui::Color32::TRANSPARENT),
+                hover_stroke: egui::Stroke::new(1.0, theme::SURFACE_HI),
+                active_stroke: egui::Stroke::new(1.0, theme::SURFACE_HI),
+            };
+            let btn = theme::HoverButton::new(
+                RichText::new(label).strong().size(14.0).color(text_color),
+                palette,
+            )
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(108.0, 34.0));
             let resp = tabs.add(btn);
             let bar_t = theme::anim_bool(tabs.ctx(), resp.id.with("tab-bar"), active, 0.16);
             if bar_t > 0.01 {
@@ -327,7 +354,7 @@ fn draw_project_description(
             egui::Frame::new()
                 .fill(theme::SURFACE)
                 .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                .corner_radius(egui::CornerRadius::same(14))
+                .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(24, 20))
                 .show(scroll, |description| {
                     let max_read = description.available_width().min(940.0);
@@ -645,11 +672,12 @@ fn draw_description_badge_image(
         egui::Color32::from_rgb(72, 76, 84)
     };
     let response = ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).strong().color(egui::Color32::WHITE))
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, fill.gamma_multiply(1.25)))
-            .corner_radius(egui::CornerRadius::same(4))
-            .min_size(egui::vec2(0.0, 26.0)),
+        theme::filled(
+            RichText::new(label).size(11.5).strong().color(egui::Color32::WHITE),
+            fill,
+        )
+        .corner_radius(egui::CornerRadius::same(4))
+        .min_size(egui::vec2(0.0, 26.0)),
     );
     response.on_hover_text(label);
 }
@@ -680,11 +708,12 @@ fn draw_description_badge(
         egui::Color32::from_rgb(72, 76, 84)
     };
     let response = ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).strong().color(egui::Color32::WHITE))
-            .fill(badge_fill)
-            .stroke(egui::Stroke::new(1.0, badge_fill.gamma_multiply(1.25)))
-            .corner_radius(egui::CornerRadius::same(4))
-            .min_size(egui::vec2(0.0, 22.0)),
+        theme::filled(
+            RichText::new(label).size(11.5).strong().color(egui::Color32::WHITE),
+            badge_fill,
+        )
+        .corner_radius(egui::CornerRadius::same(4))
+        .min_size(egui::vec2(0.0, 22.0)),
     );
     let clicked = response.clicked();
     response.on_hover_text(target_url);
@@ -873,4 +902,3 @@ fn draw_gallery_image(
     }
     ui.add_space(12.0);
 }
-

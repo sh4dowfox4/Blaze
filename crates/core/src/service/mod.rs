@@ -42,7 +42,7 @@ struct Shared {
     progress: Mutex<Arc<Progress>>,
     season_content_progress: Mutex<Arc<Progress>>,
     update_progress: Mutex<Arc<Progress>>,
-    download_tasks: Mutex<HashMap<u64, DownloadTaskInfo>>,
+    download_tasks: Mutex<HashMap<u64, (DownloadTaskInfo, Option<CancellationToken>)>>,
     next_download_task_id: AtomicU64,
     /// The running download or repair, with the instance it works on.
     job: Mutex<Option<(String, CancellationToken)>>,
@@ -55,26 +55,69 @@ struct Shared {
 pub struct DownloadTaskInfo {
     pub id: u64,
     pub title: String,
+    pub stage: Option<String>,
     pub progress: Arc<Progress>,
+    pub can_cancel: bool,
 }
 
 impl Shared {
     pub(super) fn begin_download_task(&self, title: String, progress: Arc<Progress>) -> u64 {
+        self.begin_download_task_inner(title, progress, None)
+    }
+
+    pub(super) fn begin_cancellable_download_task(
+        &self,
+        title: String,
+        progress: Arc<Progress>,
+        cancel: CancellationToken,
+    ) -> u64 {
+        self.begin_download_task_inner(title, progress, Some(cancel))
+    }
+
+    fn begin_download_task_inner(
+        &self,
+        title: String,
+        progress: Arc<Progress>,
+        cancel: Option<CancellationToken>,
+    ) -> u64 {
         let id = self.next_download_task_id.fetch_add(1, Ordering::Relaxed).max(1);
         self.logger.log(&format!("download task started: {title}"));
+        let can_cancel = cancel.is_some();
         self.download_tasks.lock().unwrap().insert(
             id,
-            DownloadTaskInfo { id, title, progress },
+            (
+                DownloadTaskInfo {
+                    id,
+                    title,
+                    stage: None,
+                    progress,
+                    can_cancel,
+                },
+                cancel,
+            ),
         );
         (self.notify)();
         id
     }
 
+    pub(super) fn set_download_task_stage(&self, id: u64, stage: impl Into<String>) {
+        if let Some((task, _)) = self.download_tasks.lock().unwrap().get_mut(&id) {
+            task.stage = Some(stage.into());
+        }
+        (self.notify)();
+    }
+
     pub(super) fn finish_download_task(&self, id: u64) {
-        if let Some(task) = self.download_tasks.lock().unwrap().remove(&id) {
+        if let Some((task, _)) = self.download_tasks.lock().unwrap().remove(&id) {
             self.logger.log(&format!("download task ended: {}", task.title));
         }
         (self.notify)();
+    }
+
+    pub(super) fn cancel_download_task(&self, id: u64) {
+        if let Some((_, Some(cancel))) = self.download_tasks.lock().unwrap().get(&id) {
+            cancel.cancel();
+        }
     }
 
     fn emit(&self, event: Event) {
@@ -199,7 +242,14 @@ impl Core {
 
     /// Active background downloads and their live counters, for the global progress panel.
     pub fn download_tasks(&self) -> Vec<DownloadTaskInfo> {
-        let mut tasks = self.shared.download_tasks.lock().unwrap().values().cloned().collect::<Vec<_>>();
+        let mut tasks = self
+            .shared
+            .download_tasks
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(info, _)| info.clone())
+            .collect::<Vec<_>>();
         tasks.sort_by_key(|task| task.id);
         tasks
     }
@@ -237,12 +287,37 @@ impl Core {
         runtimes.sort_by(|a, b| a.0.cmp(&b.0));
         runtimes
     }
+
+    /// Removes a Blaze-managed Java runtime folder under `<data_dir>/java/`.
+    pub fn delete_java_runtime(&self, component: &str) -> Result<()> {
+        if !stl_fetch::is_plain_name(component) {
+            anyhow::bail!("invalid Java runtime name: {component:?}");
+        }
+        let target = self.shared.layout.java().join(component);
+        if target.exists() {
+            std::fs::remove_dir_all(&target)?;
+        }
+        let updated = {
+            let mut settings = self.shared.settings.lock().unwrap();
+            let current = settings.default_java_path.trim();
+            if !current.is_empty() && std::path::Path::new(current).starts_with(&target) {
+                settings.default_java_path.clear();
+                Some(settings.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(saved) = updated {
+            let _ = stl_fetch::write_json(&self.shared.layout.settings(), &saved);
+            self.shared.emit(Event::Settings(saved));
+        }
+        Ok(())
+    }
 }
 
 /// Loads local state off the interface thread, then handles commands.
 async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>) {
     shared.emit(Event::StartupProgress("local_data".into()));
-    shared.index.load();
     if let Ok(mut saved) = stl_fetch::read_json::<Settings>(&shared.layout.settings())
         && saved.schema == SETTINGS_SCHEMA
     {
@@ -261,17 +336,11 @@ async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Comman
     shared.emit(Event::Settings(settings));
     shared.send_instances();
 
-    // Restore the saved Microsoft session before showing Home. If the auth
-    // service is slow or unreachable, keep the restore task detached and let
-    // the launcher continue after a short startup grace period.
-    shared.emit(Event::StartupProgress("account".into()));
-    let mut account_restore = tokio::spawn(accounts::restore(shared.clone()));
-    match tokio::time::timeout(std::time::Duration::from_secs(8), &mut account_restore).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => shared.logger.log(&format!("account restore task failed during startup: {error}")),
-        Err(_) => shared.logger.log("account restore is still running; continuing startup"),
-    }
-    shared.emit(Event::StartupProgress("finishing".into()));
+    // Index loading and Microsoft session restore run fully in the background
+    // so the launcher window opens immediately.
+    let index = shared.index.clone();
+    tokio::task::spawn_blocking(move || index.load());
+    tokio::spawn(accounts::restore(shared.clone()));
     shared.emit(Event::StartupReady);
 
     while let Some(command) = commands.recv().await {
@@ -459,6 +528,7 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
 async fn handle(shared: &Arc<Shared>, command: Command) {
     match command {
         Command::SignIn => accounts::sign_in(shared.clone()),
+        Command::SignInOffline(nick) => accounts::sign_in_offline(shared.clone(), nick).await,
         Command::CancelSignIn => accounts::cancel(shared),
         Command::SignOut => accounts::sign_out(shared).await,
         Command::LoadVersions => jobs::load_versions(shared.clone()),
@@ -514,15 +584,17 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let project_title = request.project_title.clone();
+                let cancel = CancellationToken::new();
                 shared.emit(Event::CatalogInstallStarted {
                     request_id,
                     instance: instance.clone(),
                     project_title: project_title.clone(),
                 });
                 let progress = Arc::new(Progress::default());
-                let task_id = shared.begin_download_task(
+                let task_id = shared.begin_cancellable_download_task(
                     format!("Installing mod: {} · {}", project_title, instance),
                     progress.clone(),
+                    cancel.clone(),
                 );
                 let result = crate::catalog::install_latest_for_instance(
                     &shared.layout,
@@ -531,6 +603,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     instance.clone(),
                     request,
                     progress,
+                    cancel,
                 )
                 .await
                 .map_err(|error| format!("{error:#}"));
@@ -550,16 +623,22 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let project_title = request.project_title.clone();
+                let cancel = CancellationToken::new();
                 shared.emit(Event::CatalogInstallStarted {
                     request_id,
                     instance: instance.clone(),
                     project_title: project_title.clone(),
                 });
                 let progress = Arc::new(Progress::default());
-                let install_label = if request.kind == "shaders" { "shaderpack" } else { "mod" };
-                let task_id = shared.begin_download_task(
+                let install_label = match request.kind.as_str() {
+                    "shaders" => "shaderpack",
+                    "resourcepacks" => "resource pack",
+                    _ => "mod",
+                };
+                let task_id = shared.begin_cancellable_download_task(
                     format!("Installing {install_label}: {} · {}", project_title, instance),
                     progress.clone(),
+                    cancel.clone(),
                 );
                 let result = crate::catalog::install_for_instance(
                     &shared.layout,
@@ -568,6 +647,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     instance.clone(),
                     request,
                     progress,
+                    cancel,
                 )
                 .await
                 .map_err(|error| format!("{error:#}"));
@@ -587,6 +667,9 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             game_version,
             loader,
         } => jobs::load_loaders(shared.clone(), game_version, loader),
+        Command::LoadLoaderGameVersions(loader) => {
+            jobs::load_loader_game_versions(shared.clone(), loader);
+        }
         Command::SaveSettings(mut settings) => {
             settings.schema = SETTINGS_SCHEMA;
             settings.concurrency = settings.concurrency.clamp(4, 64);
@@ -620,6 +703,16 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::InstallSeason(manifest) => jobs::install_season(shared.clone(), manifest),
         Command::ImportExternalInstances(imports) => {
             jobs::import_external_instances(shared.clone(), imports);
+        }
+        Command::InstallCatalogModpack { request_id, request } => {
+            jobs::install_catalog_modpack(shared.clone(), request_id, request);
+        }
+        Command::InstallCatalogModpackVersion {
+            request_id,
+            request,
+            icon_url,
+        } => {
+            jobs::install_catalog_modpack_version(shared.clone(), request_id, request, icon_url);
         }
         Command::InstallMrpack { archive, instance } => {
             jobs::install_mrpack(shared.clone(), archive, instance);
@@ -683,6 +776,11 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         }
         Command::Repair(id) => jobs::start(shared.clone(), id, JobKind::Repair, None),
         Command::InstallDefaultJava => jobs::install_default_java(shared.clone()),
+        Command::InstallCustomJava {
+            distribution,
+            version,
+            vm,
+        } => jobs::install_custom_java(shared.clone(), distribution, version, vm),
         Command::CheckForUpdate { manual } => {
             let shared = shared.clone();
             tokio::spawn(async move {
@@ -741,6 +839,9 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             if let Some((_, token)) = shared.job.lock().unwrap().as_ref() {
                 token.cancel();
             }
+        }
+        Command::CancelDownloadTask(task_id) => {
+            shared.cancel_download_task(task_id);
         }
         Command::StopGame => {
             if let Some((_, token)) = shared.game.lock().unwrap().as_ref() {

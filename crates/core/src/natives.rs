@@ -1,15 +1,16 @@
 //! Extraction of native libraries (used by versions before 1.19).
 
 use std::fs;
-use std::io;
+use std::io::{Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use stl_fetch::{safe_join, write_atomic};
 
 use crate::plan::Native;
 
 const MARKER: &str = ".complete";
+const MAX_NATIVES_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Unpacks natives into `dir` unless that already happened.
 pub(crate) fn extract(natives: &[Native], dir: &Path, force: bool) -> Result<()> {
@@ -20,6 +21,8 @@ pub(crate) fn extract(natives: &[Native], dir: &Path, force: bool) -> Result<()>
         fs::remove_dir_all(dir)?;
     }
     fs::create_dir_all(dir)?;
+    let mut total_bytes = 0u64;
+    let mut buffer = [0_u8; 64 * 1024];
     for native in natives {
         let file = fs::File::open(&native.jar)
             .with_context(|| format!("cannot open {}", native.jar.display()))?;
@@ -30,9 +33,29 @@ pub(crate) fn extract(natives: &[Native], dir: &Path, force: bool) -> Result<()>
             if entry.is_dir() || native.exclude.iter().any(|p| name.starts_with(p.as_str())) {
                 continue;
             }
+            if entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            {
+                bail!("symbolic links are not allowed in native archives: {name}");
+            }
             let path = safe_join(dir, &name)?;
             fs::create_dir_all(path.parent().context("no parent")?)?;
-            io::copy(&mut entry, &mut fs::File::create(&path)?)?;
+            let mut out = fs::File::create(&path)?;
+            loop {
+                let n = entry.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_NATIVES_BYTES {
+                    drop(out);
+                    let _ = fs::remove_file(&path);
+                    bail!("native libraries exceed the 512 MiB safety limit");
+                }
+                out.write_all(&buffer[..n])?;
+            }
+            out.flush()?;
         }
     }
     write_atomic(&dir.join(MARKER), b"")

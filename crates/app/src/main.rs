@@ -5,10 +5,12 @@
 
 mod app;
 mod catalog_images;
+mod i18n;
 mod screens;
 mod state;
 mod season_config;
 mod theme;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -111,6 +113,7 @@ fn blaze_window_icon() -> egui::IconData {
 
 fn main() -> Result<()> {
     let data = data_dir()?;
+    i18n::init(&data);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("blaze")

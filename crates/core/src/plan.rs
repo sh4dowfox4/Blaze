@@ -13,6 +13,14 @@ pub(crate) struct Native {
     pub exclude: Vec<String>,
 }
 
+/// A named copy of a hashed asset object for legacy version layouts
+/// (`assets/virtual/<index>` and `<game_dir>/resources`).
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AssetCopy {
+    pub source: PathBuf,
+    pub dest: PathBuf,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct LaunchPlan {
     /// Changes whenever the instance, its version or the launcher changes.
@@ -21,6 +29,8 @@ pub(crate) struct LaunchPlan {
     pub dirs: Vec<PathBuf>,
     pub links: Vec<Link>,
     pub natives: Vec<Native>,
+    #[serde(default)]
+    pub asset_copies: Vec<AssetCopy>,
     pub natives_dir: PathBuf,
     pub classpath: Vec<PathBuf>,
     pub java: PathBuf,
@@ -32,4 +42,7 @@ pub(crate) struct LaunchPlan {
     pub game_args: Vec<String>,
     pub version_type: String,
     pub asset_index: String,
+    /// Directory exposed as `${game_assets}` for legacy virtual asset indexes.
+    #[serde(default)]
+    pub game_assets: Option<PathBuf>,
 }

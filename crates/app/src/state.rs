@@ -21,6 +21,14 @@ pub enum Screen {
     Log,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Launcher,
+}
+
 #[derive(Default)]
 pub enum Account {
     #[default]
@@ -32,6 +40,13 @@ pub enum Account {
         url: String,
     },
     SignedIn { name: String, uuid: String },
+    Offline { name: String, uuid: String },
+}
+
+impl Account {
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self, Self::SignedIn { .. } | Self::Offline { .. })
+    }
 }
 
 pub struct Job {
@@ -41,8 +56,16 @@ pub struct Job {
     pub result: Option<Result<usize, String>>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum EditorTab {
+    #[default]
+    General,
+    Java,
+}
+
 #[derive(Default)]
 pub struct Editor {
+    pub tab: EditorTab,
     pub draft: Instance,
     pub version_input: String,
     pub version_filter: String,
@@ -88,7 +111,11 @@ pub struct CreateFlow {
 }
 
 pub struct Notice {
+    pub id: u64,
     pub text: String,
+    pub details: Option<String>,
+    pub expanded: bool,
+    pub copied: bool,
     pub error: bool,
     pub created_at: Instant,
 }
@@ -96,7 +123,11 @@ pub struct Notice {
 impl Notice {
     pub fn info(text: String) -> Self {
         Self {
+            id: 0,
             text,
+            details: None,
+            expanded: false,
+            copied: false,
             error: false,
             created_at: Instant::now(),
         }
@@ -104,7 +135,23 @@ impl Notice {
 
     pub fn error(text: String) -> Self {
         Self {
+            id: 0,
             text,
+            details: None,
+            expanded: false,
+            copied: false,
+            error: true,
+            created_at: Instant::now(),
+        }
+    }
+
+    pub fn error_with_details(text: String, details: String) -> Self {
+        Self {
+            id: 0,
+            text,
+            details: Some(details),
+            expanded: false,
+            copied: false,
             error: true,
             created_at: Instant::now(),
         }
@@ -169,6 +216,7 @@ pub struct State {
     pub catalog_installing: HashSet<String>,
     pub catalog_install_requests: HashMap<u64, String>,
     pub catalog_next_install_request_id: u64,
+    pub catalog_target_instance: Option<String>,
     pub selected_content_files: HashSet<(String, String)>,
     pub versions: Vec<VersionEntry>,
     pub versions_error: Option<String>,
@@ -176,21 +224,32 @@ pub struct State {
     pub versions_loading: bool,
     /// Loader versions indexed by loader type and Minecraft version.
     pub loaders: HashMap<(LoaderKind, String), Result<Vec<LoaderVersion>, String>>,
+    /// Supported Minecraft version IDs indexed by loader kind.
+    pub loader_game_versions: HashMap<LoaderKind, Result<Vec<String>, String>>,
+    pub loader_game_versions_loading: HashSet<LoaderKind>,
     pub selected_instance: Option<String>,
     pub editor: Editor,
     pub create_flow: Option<CreateFlow>,
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub settings_snapshot: Option<Settings>,
+    pub offline_nick_input: String,
+    pub sign_in_mode_offline: bool,
     pub job: Option<Job>,
     pub job_logs: VecDeque<String>,
     pub running: Option<String>,
     pub exit_code: Option<Option<i32>>,
-    pub notice: Option<Notice>,
+    pub notices: Vec<Notice>,
+    pub next_notice_id: u64,
     pub home_search_open: bool,
     pub home_search: String,
     pub confirm_delete: Option<String>,
     pub confirm_delete_files: Option<(String, Vec<InstanceFile>)>,
     pub log_instance_id: Option<String>,
+    pub log_search: String,
+    pub log_level_filter: u8,
+    pub log_auto_scroll_disabled: bool,
+    pub log_copied: bool,
     pub update_checking: bool,
     pub update_available: Option<UpdateInfo>,
     pub update_modal_open: bool,
@@ -202,8 +261,27 @@ pub struct State {
 }
 
 impl State {
+    pub fn push_notice(&mut self, mut notice: Notice) {
+        let duplicate = self.notices.last().is_some_and(|last| {
+            last.text == notice.text && last.created_at.elapsed().as_secs() < 1
+        });
+        if duplicate {
+            return;
+        }
+        self.next_notice_id = self.next_notice_id.wrapping_add(1).max(1);
+        notice.id = self.next_notice_id;
+        self.notices.push(notice);
+        if self.notices.len() > 5 {
+            self.notices.remove(0);
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.result.is_none())
+    }
+
+    pub fn is_catalog_installing(&self, title: &str) -> bool {
+        self.catalog_install_requests.values().any(|t| t == title)
     }
 
     pub fn instance_name<'a>(&'a self, id: &'a str) -> &'a str {
@@ -222,11 +300,13 @@ impl State {
     }
 
     pub fn apply(&mut self, event: Event) {
-        let error = |text| Some(Notice::error(text));
         match event {
             Event::StartupProgress(stage) => self.startup_stage = stage,
             Event::StartupReady => self.startup_ready = true,
-            Event::Settings(settings) => self.settings = settings,
+            Event::Settings(settings) => {
+                crate::i18n::set_language(&settings.language);
+                self.settings = settings;
+            }
             Event::InstanceFiles { instance, files } => {
                 if self.files_instance.as_deref() != Some(instance.as_str()) {
                     self.selected_content_files.clear();
@@ -336,7 +416,7 @@ impl State {
                         self.selected_instance = ids.last().cloned().or_else(|| self.selected_instance.clone());
                         self.screen = self.editor.return_screen;
                         self.create_flow = None;
-                        self.notice = Some(Notice::info(if self.settings.language == "ru" {
+                        self.push_notice(Notice::info(if self.settings.language == "ru" {
                             format!("Импортировано инстанций: {}.", ids.len())
                         } else {
                             format!("Imported {} instance(s).", ids.len())
@@ -344,7 +424,7 @@ impl State {
                     }
                     Err(message) => {
                         if let Some(flow) = &mut self.create_flow { flow.importing = false; }
-                        self.notice = Some(Notice::error(message));
+                        self.push_notice(Notice::error(message));
                     }
                 }
             }
@@ -410,7 +490,9 @@ impl State {
             }
             Event::CatalogInstallFinished { request_id, instance, project_title, result } => {
                 let title = self.catalog_install_requests.remove(&request_id).unwrap_or(project_title);
-                self.catalog_installing.remove(&title);
+                if !self.catalog_install_requests.values().any(|t| t == &title) {
+                    self.catalog_installing.remove(&title);
+                }
                 let russian = self.settings.language == "ru";
                 let (text, is_error) = match result {
                     Ok(()) if russian => (
@@ -424,7 +506,7 @@ impl State {
                     Err(error) if russian => (format!("Не удалось установить {}: {}", title, error), true),
                     Err(error) => (format!("Could not install {}: {}", title, error), true),
                 };
-                self.notice = Some(if is_error {
+                self.push_notice(if is_error {
                     Notice::error(text)
                 } else {
                     Notice::info(text)
@@ -433,9 +515,32 @@ impl State {
             Event::Loaders { game_version, loader, loaders } => {
                 self.loaders.insert((loader, game_version), loaders);
             }
+            Event::LoaderGameVersions { loader, versions } => {
+                self.loader_game_versions_loading.remove(&loader);
+                if self.create_flow.is_some()
+                    && self.editor.draft.loader.kind() == loader
+                    && self.editor.draft.id.is_empty()
+                    && let Ok(list) = &versions
+                    && !list.is_empty()
+                    && !list.iter().any(|v| v == self.editor.draft.version.trim())
+                {
+                    let next = list[0].clone();
+                    self.editor.draft.version = next.clone();
+                    self.editor.version_input = next;
+                }
+                self.loader_game_versions.insert(loader, versions);
+            }
             Event::SignInCode { code, url } => self.account = Account::Waiting { code, url },
             Event::SignedIn { name, uuid } => {
                 self.account = Account::SignedIn { name, uuid };
+                self.sign_in_error = None;
+                if self.screen == Screen::SignIn {
+                    self.screen = Screen::Instances;
+                }
+            }
+            Event::SignedInOffline { name, uuid } => {
+                self.offline_nick_input = name.clone();
+                self.account = Account::Offline { name, uuid };
                 self.sign_in_error = None;
                 if self.screen == Screen::SignIn {
                     self.screen = Screen::Instances;
@@ -457,7 +562,7 @@ impl State {
                     stage: "Starting",
                     result: None,
                 });
-                self.notice = None;
+                self.notices.clear();
                 if !matches!(kind, JobKind::SeasonInstall | JobKind::ModpackInstall) {
                     self.screen = Screen::InstanceDetails;
                 }
@@ -482,7 +587,13 @@ impl State {
                     .is_some_and(|job| job.kind == JobKind::SeasonInstall);
 
                 if let Err(message) = &result {
-                    self.notice = Some(Notice::error(message.clone()));
+                    if message == "Cancelled." {
+                        self.push_notice(Notice::info(crate::i18n::tr("notice.cancelled")));
+                    } else {
+                        let details = self.build_error_details(message);
+                        let summary = message.lines().next().unwrap_or(message).to_owned();
+                        self.push_notice(Notice::error_with_details(summary, details));
+                    }
 
                     if is_season_job {
                         let log_message = if message == "Cancelled." {
@@ -501,18 +612,28 @@ impl State {
             Event::GameStarted { instance } => {
                 self.selected_instance = Some(instance.clone());
                 self.log_instance_id = Some(instance.clone());
+                self.log_copied = false;
                 self.running = Some(instance);
                 self.exit_code = None;
                 self.screen = Screen::Log;
             }
             Event::GameExited(code) => {
-                self.running = None;
+                let exited = self.running.take();
                 self.exit_code = Some(code);
+                // Return to the launched instance details screen on a clean exit.
+                if code == Some(0) && self.screen == Screen::Log {
+                    if let Some(id) = exited {
+                        self.selected_instance = Some(id);
+                    }
+                    self.screen = Screen::InstanceDetails;
+                }
             }
-            Event::Warning(text) => self.notice = Some(Notice::info(text)),
+            Event::Warning(text) => self.push_notice(Notice::info(text)),
             Event::Error(text) => {
                 self.files_loading = false;
-                self.notice = error(text);
+                let details = self.build_error_details(&text);
+                let summary = text.lines().next().unwrap_or(&text).to_owned();
+                self.push_notice(Notice::error_with_details(summary, details));
             }
             Event::UpdateCheckStarted => {
                 self.update_checking = true;
@@ -531,7 +652,7 @@ impl State {
                     } else {
                         format!("You are running the latest Blaze (v{}).", env!("CARGO_PKG_VERSION"))
                     };
-                    self.notice = Some(Notice::info(msg));
+                    self.push_notice(Notice::info(msg));
                 }
             }
             Event::UpdateCheckFailed { manual, error: err } => {
@@ -542,7 +663,7 @@ impl State {
                     } else {
                         format!("Failed to check for updates: {err}")
                     };
-                    self.notice = Some(Notice::error(msg));
+                    self.push_notice(Notice::error(msg));
                 }
             }
             Event::UpdateDownloadStarted => {
@@ -558,6 +679,27 @@ impl State {
                 self.update_error = Some(err);
             }
         }
+    }
+
+    fn build_error_details(&self, message: &str) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Blaze v{} ({} / {})\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        out.push_str("Error:\n");
+        out.push_str(message);
+        if !self.job_logs.is_empty() {
+            out.push_str("\n\nRecent job logs:\n");
+            let start = self.job_logs.len().saturating_sub(30);
+            for line in self.job_logs.iter().skip(start) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     fn push_job_log(&mut self, message: String) {

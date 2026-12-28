@@ -12,6 +12,7 @@ use crate::screens;
 use crate::season_config::SEASON_MANIFEST_URL;
 use crate::state::{Account, Screen, State};
 use crate::theme;
+use crate::ui;
 
 const SIDEBAR_ICON_SIZE: f32 = 40.0;
 const SIDEBAR_ITEM_GAP: f32 = 14.0;
@@ -25,10 +26,15 @@ pub struct App {
     skin_tx: Sender<(String, std::result::Result<Vec<u8>, String>)>,
     skin_rx: Receiver<(String, std::result::Result<Vec<u8>, String>)>,
     skin_texture: Option<(String, egui::TextureHandle)>,
+    bg_path_loaded: Option<String>,
+    bg_source: Option<(String, image::RgbaImage, image::RgbaImage)>,
+    bg_blur_applied: i32,
+    bg_tx: Sender<(String, std::result::Result<(image::RgbaImage, image::RgbaImage), String>)>,
+    bg_rx: Receiver<(String, std::result::Result<(image::RgbaImage, image::RgbaImage), String>)>,
+    bg_texture: Option<egui::TextureHandle>,
     catalog_images: CatalogImageCache,
     applied_accent: Option<[u8; 3]>,
     base_style: egui::Style,
-    startup_started_at: Instant,
     active_playtime: Option<ActivePlaytime>,
     sidebar_width: f32,
     sidebar_drag_start: Option<(f32, f32)>,
@@ -56,6 +62,7 @@ impl App {
         let notify = move || notify_ctx.request_repaint_after(Duration::from_millis(30));
         let core = Core::start(Config::new(data), notify)?;
         let (skin_tx, skin_rx) = mpsc::channel();
+        let (bg_tx, bg_rx) = mpsc::channel();
         let mut state = State::default();
         state.startup_stage = "local_data".into();
         state.versions_loading = true;
@@ -78,108 +85,19 @@ impl App {
             skin_tx,
             skin_rx,
             skin_texture: None,
+            bg_path_loaded: None,
+            bg_source: None,
+            bg_blur_applied: -1,
+            bg_tx,
+            bg_rx,
+            bg_texture: None,
             catalog_images: CatalogImageCache::new(),
             applied_accent: None,
             base_style,
-            startup_started_at: Instant::now(),
             active_playtime: None,
             sidebar_width: 64.0,
             sidebar_drag_start: None,
         })
-    }
-
-    fn startup_screen_visible(&self) -> bool {
-        let initial_data_ready = self.state.startup_ready
-            && self.state.instances_loaded
-            && !self.state.versions_loading
-            && !self.state.season_loading;
-        !initial_data_ready || self.startup_started_at.elapsed() < Duration::from_millis(900)
-    }
-
-    fn startup_stage_label(&self) -> &'static str {
-        let russian = self.state.settings.language == "ru";
-        match self.state.startup_stage.as_str() {
-            "account" => {
-                if russian { "Проверка аккаунта Microsoft" } else { "Checking Microsoft account" }
-            }
-            "local_data" => {
-                if russian { "Подготовка файлов и инстанций" } else { "Preparing files and instances" }
-            }
-            _ if self.state.season_loading => {
-                if russian { "Загрузка данных сервера" } else { "Loading server data" }
-            }
-            _ if self.state.versions_loading => {
-                if russian { "Загрузка версий Minecraft" } else { "Loading Minecraft versions" }
-            }
-            _ => {
-                if russian { "Завершение запуска" } else { "Finishing startup" }
-            }
-        }
-    }
-
-    fn draw_startup_screen(&self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let painter = ui.painter();
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::BG);
-
-        let center = rect.center();
-        let logo_size = 82.0;
-        let logo_rect = egui::Rect::from_center_size(
-            center + egui::vec2(0.0, -92.0),
-            egui::vec2(logo_size, logo_size),
-        );
-        paint_blaze_mark(painter, logo_rect, theme::accent());
-
-        painter.text(
-            center + egui::vec2(0.0, -18.0),
-            egui::Align2::CENTER_CENTER,
-            "Blaze",
-            egui::FontId::proportional(31.0),
-            egui::Color32::WHITE,
-        );
-        painter.text(
-            center + egui::vec2(0.0, 18.0),
-            egui::Align2::CENTER_CENTER,
-            if self.state.settings.language == "ru" {
-                "Лаунчер Minecraft"
-            } else {
-                "Minecraft launcher"
-            },
-            egui::FontId::proportional(14.0),
-            theme::TEXT_MUTED,
-        );
-
-        let status_y = center.y + 75.0;
-        painter.text(
-            egui::pos2(center.x, status_y),
-            egui::Align2::CENTER_CENTER,
-            self.startup_stage_label(),
-            egui::FontId::proportional(13.5),
-            theme::TEXT_MUTED,
-        );
-
-        let bar_width = 260.0_f32.min((rect.width() - 48.0).max(120.0));
-        let bar_rect = egui::Rect::from_center_size(
-            egui::pos2(center.x, status_y + 28.0),
-            egui::vec2(bar_width, 5.0),
-        );
-        painter.rect_filled(bar_rect, egui::CornerRadius::same(3), theme::SURFACE_HI);
-        let travel = bar_rect.width() + 68.0;
-        let phase = (ui.ctx().input(|input| input.time) as f32 * 0.72) % 1.0;
-        let segment_left = bar_rect.left() - 68.0 + travel * phase;
-        let segment = egui::Rect::from_min_size(
-            egui::pos2(segment_left, bar_rect.top()),
-            egui::vec2(68.0, bar_rect.height()),
-        ).intersect(bar_rect);
-        painter.rect_filled(segment, egui::CornerRadius::same(3), theme::accent());
-
-        painter.text(
-            egui::pos2(center.x, status_y + 57.0),
-            egui::Align2::CENTER_CENTER,
-            if self.state.settings.language == "ru" { "Пожалуйста, подожди" } else { "Please wait" },
-            egui::FontId::proportional(11.5),
-            theme::TEXT_MUTED.gamma_multiply(0.72),
-        );
     }
 
     fn record_playtime(&mut self, force: bool) {
@@ -241,123 +159,404 @@ impl App {
     }
 
     fn show_toast_notice(&mut self, ctx: &egui::Context) {
-        let Some((text, is_error, elapsed)) = self
-            .state
-            .notice
-            .as_ref()
-            .map(|n| (n.text.clone(), n.error, n.created_at.elapsed().as_secs_f32()))
-        else {
-            return;
-        };
-
-        let lifetime = if is_error { 9.0_f32 } else { 5.0_f32 };
-        if elapsed >= lifetime {
-            self.state.notice = None;
+        self.state.notices.retain(|n| {
+            let lifetime = if n.error { 9.0_f32 } else { 5.0_f32 };
+            n.expanded || n.created_at.elapsed().as_secs_f32() < lifetime
+        });
+        if self.state.notices.is_empty() {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(40));
 
-        let remaining_ratio = (1.0 - elapsed / lifetime).clamp(0.0, 1.0);
-        let slide_in = if theme::animations_enabled() {
-            let t = (elapsed / 0.20).clamp(0.0, 1.0);
-            1.0 - (1.0 - t).powi(3)
-        } else {
-            1.0
-        };
-        let fade_out = if theme::animations_enabled() && elapsed > lifetime - 0.35 {
-            ((lifetime - elapsed) / 0.35).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let alpha = slide_in * fade_out;
+        let offset_y = -18.0_f32;
 
-        let season_visible = self
+        let mut dismiss_ids: Vec<u64> = Vec::new();
+        let mut toggle_expand_ids: Vec<u64> = Vec::new();
+        let mut copy_ids: Vec<u64> = Vec::new();
+
+        // Oldest on top, newest at bottom; since the Area is anchored RIGHT_BOTTOM,
+        // the stack grows upward naturally without stretching any card vertically.
+        let snapshot: Vec<(u64, String, Option<String>, bool, bool, bool, f32)> = self
             .state
-            .job
-            .as_ref()
-            .is_some_and(|job| job.kind == stl_core::JobKind::SeasonInstall);
-        let downloads_visible = !self.core.download_tasks().is_empty();
-        let mut offset_y = -18.0_f32;
-        if season_visible {
-            offset_y -= 372.0;
-        }
-        if downloads_visible {
-            offset_y -= 132.0;
-        }
-        let offset_x = -18.0 + (1.0 - slide_in) * 24.0;
-        let accent_color = if is_error { theme::ERROR } else { theme::accent() };
-        let mut dismiss = false;
+            .notices
+            .iter()
+            .map(|n| {
+                (
+                    n.id,
+                    n.text.clone(),
+                    n.details.clone(),
+                    n.expanded,
+                    n.copied,
+                    n.error,
+                    n.created_at.elapsed().as_secs_f32(),
+                )
+            })
+            .collect();
 
-        egui::Area::new(egui::Id::unique("global-toast-notice"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(offset_x, offset_y))
+        egui::Area::new(egui::Id::unique("global-toast-notice-queue"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, offset_y))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let frame_resp = egui::Frame::new()
-                    .fill(theme::SURFACE.gamma_multiply(alpha.clamp(0.1, 1.0)))
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        accent_color.gamma_multiply(0.55 * alpha),
-                    ))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(14, 11))
-                    .show(ui, |ui| {
-                        ui.set_width(332.0);
-                        ui.horizontal(|row| {
-                            row.spacing_mut().item_spacing.x = 10.0;
-                            let dot_color = accent_color.gamma_multiply(alpha);
-                            let (dot_rect, _) = row.allocate_exact_size(
-                                egui::vec2(10.0, 10.0),
-                                egui::Sense::hover(),
-                            );
-                            row.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
-                            row.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&text)
-                                        .size(13.0)
-                                        .color(egui::Color32::from_rgb(240, 243, 248).gamma_multiply(alpha)),
-                                )
-                                .wrap(),
-                            );
-                            row.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |right| {
-                                    if right
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(15.0)
-                                                    .color(theme::TEXT_MUTED.gamma_multiply(alpha)),
+                ui.vertical(|stack| {
+                    stack.spacing_mut().item_spacing.y = 10.0;
+                    for (id, text, details, expanded, copied, is_error, elapsed) in snapshot {
+                        let lifetime = if is_error { 9.0_f32 } else { 5.0_f32 };
+                        let remaining_ratio = if expanded {
+                            1.0
+                        } else {
+                            (1.0 - elapsed / lifetime).clamp(0.0, 1.0)
+                        };
+                        let slide_in = if theme::animations_enabled() {
+                            let t = (elapsed / 0.20).clamp(0.0, 1.0);
+                            1.0 - (1.0 - t).powi(3)
+                        } else {
+                            1.0
+                        };
+                        let fade_out =
+                            if !expanded && theme::animations_enabled() && elapsed > lifetime - 0.35
+                            {
+                                ((lifetime - elapsed) / 0.35).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                        let alpha = slide_in * fade_out;
+                        let accent_color = if is_error {
+                            theme::ERROR
+                        } else {
+                            theme::accent()
+                        };
+                        let toast_width = if expanded { 480.0 } else { 360.0 };
+                        let has_actions = is_error || details.is_some();
+
+                        let frame_resp = egui::Frame::new()
+                            .fill(theme::SURFACE.gamma_multiply(alpha.clamp(0.1, 1.0)))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                accent_color.gamma_multiply(0.55 * alpha),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_PANEL))
+                            .inner_margin(egui::Margin::symmetric(14, 11))
+                            .show(stack, |ui| {
+                                ui.set_width(toast_width);
+                                ui.vertical(|col| {
+                                    col.spacing_mut().item_spacing.y = 8.0;
+                                    col.horizontal(|row| {
+                                        row.spacing_mut().item_spacing.x = 10.0;
+                                        let dot_color = accent_color.gamma_multiply(alpha);
+                                        let (dot_rect, _) = row.allocate_exact_size(
+                                            egui::vec2(10.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        row.painter()
+                                            .circle_filled(dot_rect.center(), 4.5, dot_color);
+
+                                        let msg_width = (toast_width - 52.0).max(120.0);
+                                        row.allocate_ui_with_layout(
+                                            egui::vec2(msg_width, 0.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |msg| {
+                                                msg.set_min_height(22.0);
+                                                msg.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&text).size(13.0).color(
+                                                            egui::Color32::from_rgb(240, 243, 248)
+                                                                .gamma_multiply(alpha),
+                                                        ),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
+
+                                        if row
+                                            .add(
+                                                theme::HoverButton::new(
+                                                    egui::RichText::new("×").size(15.0).color(
+                                                        theme::TEXT_MUTED.gamma_multiply(alpha),
+                                                    ),
+                                                    theme::ButtonPalette {
+                                                        fill: egui::Color32::TRANSPARENT,
+                                                        hover_fill: theme::SURFACE_HI
+                                                            .gamma_multiply(0.7 * alpha),
+                                                        active_fill: theme::SURFACE_HI
+                                                            .gamma_multiply(0.9 * alpha),
+                                                        stroke: egui::Stroke::NONE,
+                                                        hover_stroke: egui::Stroke::NONE,
+                                                        active_stroke: egui::Stroke::NONE,
+                                                    },
+                                                )
+                                                .min_size(egui::vec2(22.0, 22.0)),
                                             )
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .min_size(egui::vec2(22.0, 22.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        dismiss = true;
+                                            .clicked()
+                                        {
+                                            dismiss_ids.push(id);
+                                        }
+                                    });
+
+                                    if has_actions {
+                                        col.horizontal(|actions| {
+                                            actions.spacing_mut().item_spacing.x = 8.0;
+                                            let expand_label = if expanded {
+                                                crate::i18n::tr("notice.hide_logs")
+                                            } else {
+                                                crate::i18n::tr("notice.details")
+                                            };
+                                            let expand_fill =
+                                                accent_color.gamma_multiply(0.14 * alpha);
+                                            if actions
+                                                .add(
+                                                    theme::HoverButton::new(
+                                                        egui::RichText::new(expand_label)
+                                                            .size(11.5)
+                                                            .color(
+                                                                accent_color.gamma_multiply(alpha),
+                                                            ),
+                                                        theme::ButtonPalette {
+                                                            fill: expand_fill,
+                                                            hover_fill: theme::darken(expand_fill, 0.72),
+                                                            active_fill: theme::darken(expand_fill, 0.58),
+                                                            stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                accent_color
+                                                                    .gamma_multiply(0.35 * alpha),
+                                                            ),
+                                                            hover_stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                accent_color
+                                                                    .gamma_multiply(0.55 * alpha),
+                                                            ),
+                                                            active_stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                accent_color.gamma_multiply(alpha),
+                                                            ),
+                                                        },
+                                                    )
+                                                    .corner_radius(egui::CornerRadius::same(
+                                                        theme::RADIUS_BADGE,
+                                                    ))
+                                                    .min_size(egui::vec2(0.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                toggle_expand_ids.push(id);
+                                            }
+
+                                            let copy_label = if copied {
+                                                crate::i18n::tr("notice.copied")
+                                            } else {
+                                                crate::i18n::tr("notice.copy_logs")
+                                            };
+                                            let copy_fill =
+                                                theme::SURFACE_HI.gamma_multiply(0.8 * alpha);
+                                            if actions
+                                                .add(
+                                                    theme::HoverButton::new(
+                                                        egui::RichText::new(copy_label)
+                                                            .size(11.5)
+                                                            .color(
+                                                                egui::Color32::from_rgb(
+                                                                    226, 232, 240,
+                                                                )
+                                                                .gamma_multiply(alpha),
+                                                            ),
+                                                        theme::ButtonPalette {
+                                                            fill: copy_fill,
+                                                            hover_fill: theme::darken(copy_fill, 0.78),
+                                                            active_fill: theme::darken(copy_fill, 0.64),
+                                                            stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                theme::SURFACE_HI.gamma_multiply(alpha),
+                                                            ),
+                                                            hover_stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                theme::SURFACE_HI.gamma_multiply(alpha),
+                                                            ),
+                                                            active_stroke: egui::Stroke::new(
+                                                                1.0,
+                                                                theme::accent().gamma_multiply(alpha),
+                                                            ),
+                                                        },
+                                                    )
+                                                    .corner_radius(egui::CornerRadius::same(
+                                                        theme::RADIUS_BADGE,
+                                                    ))
+                                                    .min_size(egui::vec2(0.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                copy_ids.push(id);
+                                            }
+                                        });
                                     }
-                                },
-                            );
-                        });
-                    });
-                // Subtle remaining-time progress line at the bottom of the toast.
-                let r = frame_resp.response.rect;
-                let bar_h = 2.5;
-                let bar_rect = egui::Rect::from_min_max(
-                    egui::pos2(r.left() + 8.0, r.bottom() - bar_h - 1.0),
-                    egui::pos2(
-                        r.left() + 8.0 + (r.width() - 16.0) * remaining_ratio,
-                        r.bottom() - 1.0,
-                    ),
-                );
-                ui.painter().rect_filled(
-                    bar_rect,
-                    egui::CornerRadius::same(2),
-                    accent_color.gamma_multiply(0.85 * alpha),
-                );
+
+                                    if expanded {
+                                        let full_log = details.as_deref().unwrap_or(&text);
+                                        egui::Frame::new()
+                                            .fill(theme::BG)
+                                            .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                theme::RADIUS_CONTROL,
+                                            ))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(col, |log_box| {
+                                                log_box.set_min_width(toast_width - 22.0);
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt(("global-toast-notice-logs", id))
+                                                    .max_height(220.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(log_box, |scroll| {
+                                                        scroll.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(full_log)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(
+                                                                        egui::Color32::from_rgb(
+                                                                            220, 224, 232,
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .wrap()
+                                                            .selectable(true),
+                                                        );
+                                                    });
+                                            });
+                                    }
+                                });
+                            });
+                        let r = frame_resp.response.rect;
+                        let bar_h = 2.5;
+                        let bar_rect = egui::Rect::from_min_max(
+                            egui::pos2(r.left() + 8.0, r.bottom() - bar_h - 1.0),
+                            egui::pos2(
+                                r.left() + 8.0 + (r.width() - 16.0) * remaining_ratio,
+                                r.bottom() - 1.0,
+                            ),
+                        );
+                        stack.painter().rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            accent_color.gamma_multiply(0.85 * alpha),
+                        );
+                    }
+                });
             });
 
-        if dismiss {
-            self.state.notice = None;
+        if !dismiss_ids.is_empty() {
+            self.state.notices.retain(|n| !dismiss_ids.contains(&n.id));
+        }
+        for notice in &mut self.state.notices {
+            if toggle_expand_ids.contains(&notice.id) {
+                notice.expanded = !notice.expanded;
+                if !notice.expanded {
+                    notice.created_at = Instant::now();
+                }
+            }
+            if copy_ids.contains(&notice.id) {
+                let to_copy = notice
+                    .details
+                    .as_deref()
+                    .unwrap_or(&notice.text)
+                    .to_owned();
+                ctx.copy_text(to_copy);
+                notice.copied = true;
+            }
+        }
+    }
+
+    fn sync_background(&mut self, ctx: &egui::Context) {
+        let path = self.state.settings.background_image_path.trim().to_owned();
+        let blur = self.state.settings.background_blur.clamp(0.0, 24.0);
+        let blur_q = (blur * 2.0).round() as i32;
+
+        if path.is_empty() {
+            if self.bg_path_loaded.is_some()
+                || self.bg_source.is_some()
+                || self.bg_texture.is_some()
+            {
+                self.bg_path_loaded = None;
+                self.bg_source = None;
+                self.bg_blur_applied = -1;
+                self.bg_texture = None;
+            }
+            return;
+        }
+
+        // Decode & downscale each image path only once on a background thread.
+        if self.bg_path_loaded.as_deref() != Some(path.as_str()) {
+            self.bg_path_loaded = Some(path.clone());
+            self.bg_blur_applied = -1;
+            let tx = self.bg_tx.clone();
+            let req_path = path.clone();
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = (|| -> std::result::Result<(image::RgbaImage, image::RgbaImage), String> {
+                    let img = image::open(&req_path).map_err(|e| e.to_string())?;
+                    let display = if img.width() > 1280 || img.height() > 1280 {
+                        img.resize(1280, 1280, image::imageops::FilterType::Triangle)
+                            .to_rgba8()
+                    } else {
+                        img.to_rgba8()
+                    };
+                    let blur_base = if display.width() > 320 || display.height() > 320 {
+                        image::imageops::resize(
+                            &display,
+                            ((display.width() as f32 * 320.0 / display.width().max(display.height()) as f32).round() as u32).max(1),
+                            ((display.height() as f32 * 320.0 / display.width().max(display.height()) as f32).round() as u32).max(1),
+                            image::imageops::FilterType::Triangle,
+                        )
+                    } else {
+                        display.clone()
+                    };
+                    Ok((display, blur_base))
+                })();
+                let _ = tx.send((req_path, result));
+                repaint_ctx.request_repaint();
+            });
+        }
+
+        while let Ok((resp_path, result)) = self.bg_rx.try_recv() {
+            if self.bg_path_loaded.as_deref() != Some(resp_path.as_str()) {
+                continue;
+            }
+            match result {
+                Ok((display, blur_base)) => {
+                    self.bg_source = Some((resp_path, display, blur_base));
+                    self.bg_blur_applied = -1;
+                }
+                Err(_) => {
+                    self.bg_source = None;
+                    self.bg_texture = None;
+                    self.bg_blur_applied = -1;
+                }
+            }
+        }
+
+        // Apply blur in real time (~1-2 ms) using a 3-pass separable box blur on `blur_base`.
+        if let Some((_, display, blur_base)) = &self.bg_source
+            && self.bg_blur_applied != blur_q
+        {
+            self.bg_blur_applied = blur_q;
+            let color = if blur_q == 0 {
+                let size = [display.width() as usize, display.height() as usize];
+                egui::ColorImage::from_rgba_unmultiplied(size, display.as_raw())
+            } else {
+                let req_blur = blur_q as f32 / 2.0;
+                // Scale radius proportionally to the 320px blur buffer so it visually matches full-res blur.
+                let radius = ((req_blur * 0.45).round() as usize).clamp(1, 18);
+                let blurred = fast_box_blur_rgba(blur_base, radius);
+                let size = [blurred.width() as usize, blurred.height() as usize];
+                egui::ColorImage::from_rgba_unmultiplied(size, blurred.as_raw())
+            };
+            if let Some(tex) = &mut self.bg_texture {
+                tex.set(color, egui::TextureOptions::LINEAR);
+            } else {
+                self.bg_texture = Some(ctx.load_texture(
+                    "blaze-custom-bg",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
         }
     }
 
@@ -453,286 +652,241 @@ impl App {
         });
     }
 
-    fn show_download_progress(&self, ctx: &egui::Context) {
+    fn show_downloads_button(&self, ui: &mut egui::Ui) {
         let tasks = self.core.download_tasks();
-        if tasks.is_empty() {
-            return;
+        let active = !tasks.is_empty();
+        if active {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
-        // Counters are atomics updated by downloader worker tasks, so keep the
-        // floating panel refreshed while any transfer is in flight.
-        ctx.request_repaint_after(Duration::from_millis(120));
         let is_russian = self.state.settings.language == "ru";
-        let season_panel_visible = self
-            .state
-            .job
-            .as_ref()
-            .is_some_and(|job| job.kind == stl_core::JobKind::SeasonInstall);
-        // The dedicated season install panel is also anchored at bottom-right.
-        // Keep ordinary download tasks visible above it when both are present.
-        let panel_offset_y = if season_panel_visible { -390.0 } else { -18.0 };
-
-        egui::Area::new(egui::Id::unique("global-download-progress"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, panel_offset_y))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .inner_margin(egui::Margin::same(13))
-                    .show(ui, |ui| {
-                        ui.set_width(350.0);
-                        ui.horizontal(|ui| {
-                            ui.heading(if is_russian { "Загрузки" } else { "Downloads" });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(tasks.len().to_string()).weak());
-                            });
-                        });
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .max_height(280.0)
-                            .show(ui, |ui| {
-                                for task in &tasks {
-                                    let is_import = task.title.starts_with("Importing ");
-                                    ui.label(egui::RichText::new(&task.title).strong());
-                                    draw_progress_row(
-                                        ui,
-                                        match (is_russian, is_import) {
-                                            (true, true) => "Копирование инстанций",
-                                            (true, false) => "Загрузка файлов",
-                                            (false, true) => "Copying instances",
-                                            (false, false) => "Downloading files",
-                                        },
-                                        &task.progress,
-                                        !is_import,
-                                        false,
-                                        if is_import {
-                                            if is_russian { "инстанций" } else { "instances" }
-                                        } else if is_russian {
-                                            "файлов"
-                                        } else {
-                                            "files"
-                                        },
-                                        false,
-                                        is_russian,
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                            });
-                    });
-            });
-    }
-
-    fn show_season_progress(&mut self, ctx: &egui::Context) {
-        let Some(job) = self
-            .state
-            .job
-            .as_ref()
-            .filter(|job| job.kind == stl_core::JobKind::SeasonInstall)
-        else {
-            return;
-        };
-
-        let stage = job.stage.to_owned();
-        let fallback_name = self.state.instance_name(&job.instance);
-        let instance_name = self
-            .state
-            .season_manifest
-            .as_ref()
-            .map(|manifest| manifest.season.name.as_str())
-            .unwrap_or(fallback_name)
-            .to_owned();
-        let result = job.result.as_ref().map(|result| match result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(error.clone()),
-        });
-        let job_finished = result.is_some();
-        let job_succeeded = matches!(&result, Some(Ok(())));
-        let logs: Vec<String> = self.state.job_logs.iter().rev().take(8).cloned().collect();
-        let game_progress = self.core.progress();
-        let content_progress = self.core.season_content_progress();
-        let is_russian = self.state.settings.language == "ru";
-        let game_label = self
-            .state
-            .season_manifest
-            .as_ref()
-            .map(|manifest| match manifest.season.loader.kind {
-                stl_core::SeasonLoaderKind::Vanilla => "Vanilla",
-                stl_core::SeasonLoaderKind::Fabric => "Fabric",
-                stl_core::SeasonLoaderKind::Forge => "Forge",
-                stl_core::SeasonLoaderKind::NeoForge => "NeoForge",
-            })
-            .unwrap_or("mod loader");
-        let game_label = format!("Minecraft + {game_label}");
-        let stage_label = if is_russian {
-            match stage.as_str() {
-                "Starting" => "Подготовка установки".to_owned(),
-                "Installing Minecraft and mod loader" => {
-                    "Загрузка Minecraft и загрузчика".to_owned()
-                }
-                "Downloading season mods and configuration" => {
-                    "Загрузка модов и конфигурации".to_owned()
-                }
-                "Downloading season icon" => {
-                    "Загрузка иконки сезона".to_owned()
-                },
-                "Finishing season setup" => "Завершение установки".to_owned(),
-                other => other.to_owned(),
-            }
+        let size = egui::vec2(34.0, 34.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let accent = theme::accent();
+        let bg = if active {
+            accent.gamma_multiply(if response.hovered() { 0.24 } else { 0.16 })
+        } else if response.hovered() {
+            theme::SURFACE_HI
         } else {
-            stage.clone()
+            theme::SURFACE_HI.gamma_multiply(0.55)
         };
-        let game_complete = job_succeeded
-            || matches!(
-                stage.as_str(),
-                "Downloading season mods and configuration"
-                    | "Downloading season icon"
-                    | "Finishing season setup"
-            );
-        let content_complete = job_succeeded
-            || matches!(
-                stage.as_str(),
-                "Downloading season icon" | "Finishing season setup"
-            );
-        let game_active = !job_finished && stage == "Installing Minecraft and mod loader";
-        let content_active =
-            !job_finished && stage == "Downloading season mods and configuration";
-        let finalization_active = !job_finished
-            && matches!(
-                stage.as_str(),
-                "Downloading season icon" | "Finishing season setup"
-            );
-        let finalization_complete = job_succeeded;
-        let mut cancel_clicked = false;
-        let mut close_clicked = false;
+        let border = if active {
+            accent.gamma_multiply(0.55)
+        } else {
+            theme::SURFACE_HI
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_CONTROL), bg);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(theme::RADIUS_CONTROL),
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
 
-        egui::Area::new(egui::Id::unique("season-install-progress"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(350.0);
-                        ui.horizontal(|ui| {
-                            ui.heading(if is_russian {
-                                "Установка сезона"
-                            } else {
-                                "Installing server season"
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(egui::RichText::new(&instance_name).weak());
-                                },
-                            );
-                        });
-                        ui.label(egui::RichText::new(&stage_label).color(theme::WARNING));
-                        ui.add_space(8.0);
+        let icon_color = if active { accent } else { theme::TEXT_MUTED };
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.7, icon_color);
+        painter.line_segment([egui::pos2(c.x, c.y - 7.0), egui::pos2(c.x, c.y + 3.0)], stroke);
+        painter.line_segment(
+            [egui::pos2(c.x - 4.0, c.y - 1.0), egui::pos2(c.x, c.y + 3.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [egui::pos2(c.x + 4.0, c.y - 1.0), egui::pos2(c.x, c.y + 3.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [egui::pos2(c.x - 6.0, c.y + 6.5), egui::pos2(c.x + 6.0, c.y + 6.5)],
+            stroke,
+        );
 
-                        draw_progress_row(
-                            ui,
-                            &game_label,
-                            &game_progress,
-                            game_active,
-                            game_complete,
-                            if is_russian { "файлов" } else { "files" },
-                            false,
-                            is_russian,
-                        );
-                        ui.add_space(8.0);
-                        draw_progress_row(
-                            ui,
-                            if is_russian {
-                                "Моды и конфигурация"
-                            } else {
-                                "Mods and configuration"
-                            },
-                            &content_progress,
-                            content_active,
-                            content_complete,
-                            if is_russian { "архивов" } else { "archives" },
-                            true,
-                            is_russian,
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(if is_russian {
-                                "Иконка и завершение"
-                            } else {
-                                "Icon and final setup"
-                            })
-                            .strong(),
-                        );
-                        let final_fraction = if finalization_complete { 1.0 } else { 0.0 };
-                        ui.add(
-                            egui::ProgressBar::new(final_fraction)
-                                .animate(finalization_active && !finalization_complete)
-                                .show_percentage(),
-                        );
+        if active {
+            let mut total = 0u64;
+            let mut done = 0u64;
+            for task in &tasks {
+                total += task
+                    .progress
+                    .files_total
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                done += task
+                    .progress
+                    .files_done
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            }
+            let frac = if total > 0 {
+                (done as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 3.5),
+                egui::pos2(rect.left() + 4.0 + (rect.width() - 8.0) * frac, rect.bottom() - 1.5),
+            );
+            painter.rect_filled(bar_rect, egui::CornerRadius::same(1), accent);
 
-                        if !logs.is_empty() {
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(if is_russian {
-                                    "Журнал установки"
-                                } else {
-                                    "Installation log"
-                                })
-                                .strong(),
-                            );
-                            egui::ScrollArea::vertical()
-                                .max_height(105.0)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    for line in logs.iter().rev() {
-                                        ui.label(egui::RichText::new(line).small().weak());
+            let badge_center = egui::pos2(rect.right() - 5.0, rect.top() + 5.0);
+            painter.circle_filled(badge_center, 7.0, accent);
+            painter.text(
+                badge_center,
+                egui::Align2::CENTER_CENTER,
+                tasks.len().to_string(),
+                egui::FontId::proportional(9.5),
+                egui::Color32::BLACK,
+            );
+        }
+
+        let response = response.on_hover_text(crate::i18n::tr("downloads.title"));
+        egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    ui.heading(crate::i18n::tr("downloads.title"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if active {
+                            ui.label(egui::RichText::new(tasks.len().to_string()).weak());
+                        }
+                    });
+                });
+                ui.separator();
+                if tasks.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr("downloads.empty")).weak());
+                    ui.add_space(6.0);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for task in &tasks {
+                                let is_import = task.title.starts_with("Importing ");
+                                let stage_label = match task.stage.as_deref() {
+                                    Some("Fetching modpack versions") if is_russian => {
+                                        "Поиск версии сборки…"
+                                    }
+                                    Some("Downloading modpack archive") if is_russian => {
+                                        "Загрузка архива сборки"
+                                    }
+                                    Some("Installing modpack & downloading mods…") if is_russian => {
+                                        "Установка сборки и загрузка модов…"
+                                    }
+                                    Some("Saving modpack icon…") if is_russian => {
+                                        "Сохранение иконки сборки…"
+                                    }
+                                    Some("Applying modpack overrides") if is_russian => {
+                                        "Распаковка конфигов и ресурсов…"
+                                    }
+                                    Some("Reading CurseForge manifest") if is_russian => {
+                                        "Чтение манифеста CurseForge…"
+                                    }
+                                    Some("Resolving mod files metadata") if is_russian => {
+                                        "Получение списка файлов модов…"
+                                    }
+                                    Some("Downloading modpack files") if is_russian => {
+                                        "Загрузка файлов сборки…"
+                                    }
+                                    Some("Installing Minecraft and mod loader") if is_russian => {
+                                        "Загрузка Minecraft и загрузчика"
+                                    }
+                                    Some("Downloading season mods and configuration")
+                                        if is_russian =>
+                                    {
+                                        "Загрузка модов и конфигурации"
+                                    }
+                                    Some("Downloading season icon") if is_russian => {
+                                        "Загрузка иконки сезона"
+                                    }
+                                    Some("Finishing season setup") if is_russian => {
+                                        "Завершение установки"
+                                    }
+                                    Some(other) => other,
+                                    None => match (is_russian, is_import) {
+                                        (true, true) => "Копирование инстанций",
+                                        (true, false) => "Загрузка файлов",
+                                        (false, true) => "Copying instances",
+                                        (false, false) => "Downloading files",
+                                    },
+                                };
+                                ui.horizontal(|row| {
+                                    row.spacing_mut().item_spacing.x = 8.0;
+                                    let cancel_width = 86.0;
+                                    let title_width = (row.available_width()
+                                        - cancel_width
+                                        - 8.0)
+                                        .max(120.0);
+                                    row.allocate_ui_with_layout(
+                                        egui::vec2(title_width, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |title| {
+                                            // Force the title column to a fixed width so the
+                                            // cancel button always aligns at the same x.
+                                            title.set_min_width(title_width);
+                                            ui::wrap_elided_label(
+                                                title,
+                                                &task.title,
+                                                13.5,
+                                                true,
+                                                Some(theme::accent()),
+                                                title_width,
+                                                3,
+                                            );
+                                        },
+                                    );
+                                    if task.can_cancel {
+                                        if row
+                                            .add(
+                                                theme::neutral(if is_russian {
+                                                    "Отмена"
+                                                } else {
+                                                    "Cancel"
+                                                })
+                                                .corner_radius(egui::CornerRadius::same(
+                                                    theme::RADIUS_BADGE,
+                                                ))
+                                                .min_size(egui::vec2(cancel_width, 34.0)),
+                                            )
+                                            .on_hover_text(if is_russian {
+                                                "Отменить загрузку"
+                                            } else {
+                                                "Cancel download"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.core
+                                                .send(Command::CancelDownloadTask(task.id));
+                                        }
                                     }
                                 });
-                        }
-
-                        if let Some(result) = result {
-                            ui.add_space(10.0);
-                            match result {
-                                Ok(()) => {
-                                    ui.colored_label(theme::accent(), if is_russian {
-                                        "Сезон установлен"
+                                draw_progress_row(
+                                    ui,
+                                    stage_label,
+                                    &task.progress,
+                                    !is_import,
+                                    false,
+                                    if is_import {
+                                        if is_russian { "инстанций" } else { "instances" }
+                                    } else if is_russian {
+                                        "файлов"
                                     } else {
-                                        "Season installed successfully"
-                                    });
-                                }
-                                Err(error) => {
-                                    ui.colored_label(theme::ERROR, error);
-                                }
+                                        "files"
+                                    },
+                                    false,
+                                    is_russian,
+                                );
+                                ui.add_space(8.0);
                             }
-                            if ui
-                                .button(if is_russian { "Закрыть" } else { "Close" })
-                                .clicked()
-                            {
-                                close_clicked = true;
-                            }
-                        } else {
-                            ui.add_space(10.0);
-                            if ui
-                                .button(if is_russian {
-                                    "Отменить установку"
-                                } else {
-                                    "Cancel installation"
-                                })
-                                .clicked()
-                            {
-                                cancel_clicked = true;
-                            }
+                        });
+                    if self.state.busy() {
+                        ui.separator();
+                        if ui.button(crate::i18n::tr("home.cancel")).clicked() {
+                            self.core.send(Command::CancelJob);
                         }
-                    });
+                    }
+                }
             });
-
-        if cancel_clicked {
-            self.core.send(stl_core::Command::CancelJob);
-        }
-        if close_clicked {
-            self.state.job = None;
-            self.state.job_logs.clear();
-        }
     }
+
+
+
 }
 
 fn draw_progress_row(
@@ -961,7 +1115,7 @@ fn sidebar_icon_button(
         (UI_MUTED.g() as f32 + (theme::accent().g() as f32 - UI_MUTED.g() as f32) * active_t) as u8,
         (UI_MUTED.b() as f32 + (theme::accent().b() as f32 - UI_MUTED.b() as f32) * active_t) as u8,
     );
-    ui.painter().rect_filled(row_rect, egui::CornerRadius::same(9), fill);
+    ui.painter().rect_filled(row_rect, egui::CornerRadius::same(8), fill);
     if sel_t > 0.02 {
         let bar_h = 20.0 * sel_t;
         let bar = egui::Rect::from_center_size(
@@ -992,8 +1146,95 @@ fn sidebar_instance_icon(
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    paint_sidebar_instance_icon(ui, rect, instance, size, selected, response.hovered());
+    response.on_hover_text(&instance.name)
+}
+
+/// Expanded sidebar row: highlights the full row on hover/selection like the
+/// Home and Content navigation buttons and keeps the whole row clickable.
+fn sidebar_instance_row(
+    ui: &mut egui::Ui,
+    instance: &stl_core::Instance,
+    selected: bool,
+) -> egui::Response {
+    let row_width = ui.available_width().max(SIDEBAR_ICON_SIZE);
+    let (row_rect, response) = ui.allocate_exact_size(
+        egui::vec2(row_width, SIDEBAR_ICON_SIZE),
+        egui::Sense::click(),
+    );
+    let hover_t = theme::anim_bool(ui.ctx(), response.id.with("hover"), response.hovered(), 0.14);
+    let sel_t = theme::anim_bool(ui.ctx(), response.id.with("sel"), selected, 0.16);
+    let fill = if sel_t > 0.01 {
+        theme::accent().gamma_multiply(0.22 * sel_t)
+    } else if hover_t > 0.01 {
+        theme::SURFACE_HI.gamma_multiply(hover_t)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(row_rect, egui::CornerRadius::same(8), fill);
+    if sel_t > 0.02 {
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(row_rect.left() + 1.5, row_rect.center().y),
+            egui::vec2(3.0, 20.0 * sel_t),
+        );
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::same(2), theme::accent());
+    }
+
+    let icon_rect = egui::Rect::from_min_size(
+        row_rect.min,
+        egui::vec2(SIDEBAR_ICON_SIZE, SIDEBAR_ICON_SIZE),
+    );
+    // The full-row highlight already communicates hover; keep the icon tile
+    // itself steady so it blends into the highlighted row like Home/Content.
+    paint_sidebar_instance_icon(
+        ui,
+        icon_rect,
+        instance,
+        SIDEBAR_ICON_SIZE,
+        selected,
+        false,
+    );
+
+    let name_left = icon_rect.right() + 10.0;
+    let name_right = row_rect.right() - 8.0;
+    let name_width = (name_right - name_left).max(40.0);
+    let name_rect = egui::Rect::from_min_size(
+        egui::pos2(name_left, row_rect.top()),
+        egui::vec2(name_width, row_rect.height()),
+    );
+    let name_color = if selected {
+        theme::accent()
+    } else {
+        UI_MUTED
+    };
+    let galley = ui::wrap_galley(
+        ui,
+        &instance.name,
+        14.0,
+        selected,
+        Some(name_color),
+        name_width,
+        2,
+    );
+    ui.painter().with_clip_rect(name_rect).galley(
+        egui::pos2(name_left, row_rect.center().y - galley.size().y * 0.5),
+        galley,
+        name_color,
+    );
+    response.on_hover_text(&instance.name)
+}
+
+fn paint_sidebar_instance_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    instance: &stl_core::Instance,
+    size: f32,
+    selected: bool,
+    hovered: bool,
+) {
     let rounding = egui::CornerRadius::same(10);
-    let hovered = response.hovered();
     let background = if selected {
         theme::accent().gamma_multiply(0.18)
     } else if hovered {
@@ -1089,8 +1330,6 @@ fn sidebar_instance_icon(
         egui::Stroke::new(if selected { 1.8 } else { 1.0 }, border),
         egui::StrokeKind::Inside,
     );
-
-    response.on_hover_text(&instance.name)
 }
 
 fn draw_sidebar_instance_placeholder(ui: &egui::Ui, rect: egui::Rect) {
@@ -1115,7 +1354,7 @@ pub(crate) fn profile_avatar(
     size: f32,
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let rounding = egui::CornerRadius::same(9);
+    let rounding = egui::CornerRadius::same(8);
     ui.painter().rect_filled(rect, rounding, theme::SURFACE_HI);
 
     if let Some(texture) = skin {
@@ -1178,7 +1417,7 @@ fn window_control_button(
         egui::Color32::TRANSPARENT
     };
     ui.painter()
-        .rect_filled(rect.shrink(2.0), egui::CornerRadius::same(7), fill);
+        .rect_filled(rect.shrink(2.0), egui::CornerRadius::same(8), fill);
 
     let center = rect.center();
     let stroke = egui::Stroke::new(1.6, ui.visuals().text_color());
@@ -1395,30 +1634,21 @@ fn sidebar(ui: &mut egui::Ui, state: &State, sidebar_width: f32) -> Option<Sideb
                                         && state.selected_instance.as_deref()
                                             == Some(instance.id.as_str());
 
-                                    let mut clicked = false;
-                                    list_ui.horizontal(|item_row| {
-                                        item_row.spacing_mut().item_spacing.x = 10.0;
-                                        clicked = sidebar_instance_icon(
-                                            item_row,
-                                            instance,
-                                            SIDEBAR_ICON_SIZE,
-                                            selected,
-                                        ).clicked();
-                                        if expanded {
-                                            let name = item_row.add_sized(
-                                                [ (sidebar_width - SIDEBAR_ICON_SIZE - 10.0).max(40.0), SIDEBAR_ICON_SIZE ],
-                                                egui::Label::new(
-                                                    if selected {
-                                                        egui::RichText::new(&instance.name).color(theme::accent()).strong()
-                                                    } else {
-                                                        egui::RichText::new(&instance.name).color(UI_MUTED)
-                                                    }
-                                                ).truncate().sense(egui::Sense::click()),
-                                            );
-                                            clicked |= name.clicked();
-                                            name.on_hover_text(&instance.name);
-                                        }
-                                    });
+                                    let clicked = if expanded {
+                                        sidebar_instance_row(list_ui, instance, selected).clicked()
+                                    } else {
+                                        let mut clicked = false;
+                                        list_ui.horizontal(|item_row| {
+                                            clicked = sidebar_instance_icon(
+                                                item_row,
+                                                instance,
+                                                SIDEBAR_ICON_SIZE,
+                                                selected,
+                                            )
+                                            .clicked();
+                                        });
+                                        clicked
+                                    };
                                     if clicked {
                                         action = Some(SidebarAction::SelectInstance(instance.id.clone()));
                                     }
@@ -1599,12 +1829,10 @@ impl eframe::App for App {
         }
         self.record_playtime(false);
         self.sync_skin(ctx);
+        self.sync_background(ctx);
         self.sync_catalog_search(ctx);
         self.catalog_images.sync(ctx, &self.state);
         self.catalog_images.advance_animations(ctx, &self.state);
-        if self.startup_screen_visible() {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
         if self.state.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.active_playtime.is_some() {
@@ -1620,32 +1848,62 @@ impl eframe::App for App {
         let current_accent = theme::accent_rgb();
         if self.applied_accent != Some(current_accent) {
             let mut style = self.base_style.clone();
-            style.spacing.item_spacing = egui::vec2(12.0, 12.0);
-            style.spacing.button_padding = egui::vec2(15.0, 9.0);
-            style.spacing.interact_size.y = 36.0;
-            style.visuals.selection.bg_fill = theme::accent().gamma_multiply(0.50);
-            style.visuals.selection.stroke = egui::Stroke::new(1.0, theme::accent());
-            style.visuals.widgets.active.bg_fill = theme::accent().gamma_multiply(0.28);
+            theme::configure(&mut style);
             ctx.set_style_of(egui::Theme::Dark, style);
             self.applied_accent = Some(current_accent);
         }
 
-        if self.startup_screen_visible() {
-            self.draw_startup_screen(ui);
-            ctx.request_repaint_after(Duration::from_millis(80));
-            return;
+        let has_custom_bg = self.bg_texture.is_some();
+        if let Some(bg_tex) = &self.bg_texture {
+            let full_rect = ui.max_rect();
+            let tex_size = bg_tex.resolution_vec2();
+            if tex_size.x > 0.0 && tex_size.y > 0.0 && full_rect.width() > 0.0 && full_rect.height() > 0.0 {
+                let target_aspect = full_rect.width() / full_rect.height();
+                let img_aspect = tex_size.x / tex_size.y;
+                let uv = if img_aspect > target_aspect {
+                    let keep = (target_aspect / img_aspect).clamp(0.0, 1.0);
+                    let pad = (1.0 - keep) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+                } else {
+                    let keep = (img_aspect / target_aspect).clamp(0.0, 1.0);
+                    let pad = (1.0 - keep) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+                };
+                ui.painter().image(
+                    bg_tex.id(),
+                    full_rect,
+                    uv,
+                    egui::Color32::WHITE,
+                );
+                let dim = self.state.settings.background_dim.clamp(0.0, 0.90);
+                if dim > 0.005 {
+                    ui.painter().rect_filled(
+                        full_rect,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::from_black_alpha((dim * 255.0).round() as u8),
+                    );
+                }
+            }
         }
+        let chrome_fill = if has_custom_bg {
+            theme::SIDEBAR.gamma_multiply(0.82)
+        } else {
+            theme::SIDEBAR
+        };
 
         let available_width = ui.available_width();
         let available_height = ui.available_height();
         let topbar_height = 60.0;
-        let body_height = (available_height - topbar_height - 1.0).max(0.0);
+        let body_height = (available_height - topbar_height).max(0.0);
+        // Remove vertical gap so the left sidebar sits flush against the top bar.
+        ui.spacing_mut().item_spacing.y = 0.0;
 
         // The brand is a window header, not part of the navigation sidebar.
         ui.allocate_ui_with_layout(
             egui::vec2(available_width, topbar_height),
-            egui::Layout::left_to_right(egui::Align::Center),
+            egui::Layout::top_down_justified(egui::Align::Min),
             |topbar| {
+                topbar.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 let drag_rect = topbar.max_rect().shrink2(egui::vec2(12.0, 12.0));
                 let drag_id = topbar.scope_id().with("blaze-window-titlebar");
                 let drag_response = topbar.interact(
@@ -1666,10 +1924,14 @@ impl eframe::App for App {
                 }
 
                 egui::Frame::new()
-                    .fill(theme::SIDEBAR)
+                    .fill(chrome_fill)
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(topbar, |topbar| {
-                        topbar.horizontal(|header| {
+                        topbar.set_min_size(egui::vec2(
+                            (available_width - 28.0).max(0.0),
+                            (topbar_height - 20.0).max(0.0),
+                        ));
+                        topbar.horizontal_centered(|header| {
                             header.spacing_mut().item_spacing.x = 11.0;
                             let (logo_rect, _) = header.allocate_exact_size(
                                 egui::vec2(34.0, 34.0),
@@ -1707,9 +1969,15 @@ impl eframe::App for App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |header| {
                                     window_controls(header);
-                                    header.add_space(12.0);
+                                    header.add_space(10.0);
+                                    self.show_downloads_button(header);
+                                    header.add_space(10.0);
 
                                     if let Some(running) = &self.state.running {
+                                        let text = format!(
+                                            "● Running · {}",
+                                            self.state.instance_name(running)
+                                        );
                                         egui::Frame::new()
                                             .fill(theme::accent().gamma_multiply(0.14))
                                             .stroke(egui::Stroke::new(
@@ -1719,14 +1987,14 @@ impl eframe::App for App {
                                             .corner_radius(egui::CornerRadius::same(12))
                                             .inner_margin(egui::Margin::symmetric(10, 4))
                                             .show(header, |pill| {
-                                                pill.label(
-                                                    egui::RichText::new(format!(
-                                                        "● Running · {}",
-                                                        self.state.instance_name(running)
-                                                    ))
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(theme::accent()),
+                                                ui::wrap_elided_label(
+                                                    pill,
+                                                    &text,
+                                                    12.0,
+                                                    true,
+                                                    Some(theme::accent()),
+                                                    250.0,
+                                                    1,
                                                 );
                                             });
                                     } else if self.state.busy() {
@@ -1775,12 +2043,14 @@ impl eframe::App for App {
                 let sidebar_inner_width = (self.sidebar_width - 24.0).max(40.0);
                 let sidebar_response = root.allocate_ui_with_layout(
                     egui::vec2(self.sidebar_width, body_height),
-                    egui::Layout::top_down(egui::Align::Center),
+                    egui::Layout::top_down(egui::Align::Min),
                     |sidebar_ui| {
+                        sidebar_ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         egui::Frame::new()
-                            .fill(theme::SIDEBAR)
+                            .fill(chrome_fill)
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(sidebar_ui, |sidebar_content| {
+                                sidebar_content.set_min_height((body_height - 16.0).max(0.0));
                                 sidebar(sidebar_content, &self.state, sidebar_inner_width)
                             })
                             .inner
@@ -1869,6 +2139,7 @@ impl eframe::App for App {
                     egui::vec2(content_width, body_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |content| {
+                        content.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                         let prev_screen_id = egui::Id::unique("blaze-last-screen");
                         let switch_time_id = egui::Id::unique("blaze-screen-switch-time");
                         let screen_idx = match self.state.screen {
@@ -1918,7 +2189,7 @@ impl eframe::App for App {
                             .show(content, |content| {
                                 let screen_has_own_header = matches!(
                                     self.state.screen,
-                                    Screen::InstanceDetails | Screen::Content
+                                    Screen::InstanceDetails | Screen::Content | Screen::Log
                                 );
                                 if !screen_has_own_header {
                                     content.heading(self.title());
@@ -1971,8 +2242,6 @@ impl eframe::App for App {
         );
         self.show_update_modal(&ctx);
 
-        self.show_season_progress(&ctx);
-        self.show_download_progress(&ctx);
         self.show_toast_notice(&ctx);
     }
 
@@ -1987,6 +2256,87 @@ impl eframe::App for App {
     }
 }
 
+/// Fast O(W*H) 3-pass separable box blur approximating a smooth Gaussian blur
+/// for real-time 60 FPS wallpaper previews.
+fn fast_box_blur_rgba(src: &image::RgbaImage, radius: usize) -> image::RgbaImage {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    if w == 0 || h == 0 || radius == 0 {
+        return src.clone();
+    }
+    let mut cur = src.as_raw().clone();
+    let mut tmp = vec![0u8; cur.len()];
+    let denom = (radius * 2 + 1) as u32;
+
+    for _ in 0..3 {
+        // Horizontal pass
+        for y in 0..h {
+            let row_off = y * w * 4;
+            let mut sum = [0u32; 4];
+            for k in 0..=radius {
+                let x = k.min(w - 1);
+                let idx = row_off + x * 4;
+                for c in 0..4 {
+                    sum[c] += cur[idx + c] as u32;
+                }
+            }
+            // Add left-clamped side
+            let first = row_off;
+            for _ in 0..radius {
+                for c in 0..4 {
+                    sum[c] += cur[first + c] as u32;
+                }
+            }
+            for x in 0..w {
+                let out_idx = row_off + x * 4;
+                for c in 0..4 {
+                    tmp[out_idx + c] = (sum[c] / denom) as u8;
+                }
+                let rem_x = x.saturating_sub(radius);
+                let add_x = (x + radius + 1).min(w - 1);
+                let rem_idx = row_off + rem_x * 4;
+                let add_idx = row_off + add_x * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c] + cur[add_idx + c] as u32 - cur[rem_idx + c] as u32;
+                }
+            }
+        }
+        // Vertical pass
+        for x in 0..w {
+            let col_off = x * 4;
+            let mut sum = [0u32; 4];
+            for k in 0..=radius {
+                let y = k.min(h - 1);
+                let idx = y * w * 4 + col_off;
+                for c in 0..4 {
+                    sum[c] += tmp[idx + c] as u32;
+                }
+            }
+            let first = col_off;
+            for _ in 0..radius {
+                for c in 0..4 {
+                    sum[c] += tmp[first + c] as u32;
+                }
+            }
+            for y in 0..h {
+                let out_idx = y * w * 4 + col_off;
+                for c in 0..4 {
+                    cur[out_idx + c] = (sum[c] / denom) as u8;
+                }
+                let rem_y = y.saturating_sub(radius);
+                let add_y = (y + radius + 1).min(h - 1);
+                let rem_idx = rem_y * w * 4 + col_off;
+                let add_idx = add_y * w * 4 + col_off;
+                for c in 0..4 {
+                    sum[c] = sum[c] + tmp[add_idx + c] as u32 - tmp[rem_idx + c] as u32;
+                }
+            }
+        }
+    }
+
+    image::RgbaImage::from_raw(src.width(), src.height(), cur).unwrap_or_else(|| src.clone())
+}
+
 impl App {
     fn show_update_modal(&mut self, ctx: &egui::Context) {
         if self.state.update_should_exit {
@@ -1994,7 +2344,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if !self.state.update_modal_open || self.startup_screen_visible() {
+        if !self.state.update_modal_open {
             return;
         }
         let Some(info) = self.state.update_available.clone() else {
@@ -2024,7 +2374,7 @@ impl App {
                 egui::Frame::new()
                     .fill(theme::BG)
                     .stroke(egui::Stroke::new(1.0, theme::SURFACE_HI))
-                    .corner_radius(egui::CornerRadius::same(16))
+                    .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
@@ -2208,3 +2558,61 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cancel_x_for_title(title: &str) -> f32 {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(theme::configure);
+        let cancel_rect = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = cancel_rect.clone();
+        let title = title.to_owned();
+        let mut output = ctx.run_ui(egui::RawInput::default(), move |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(360.0, 120.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.horizontal(|row| {
+                        row.spacing_mut().item_spacing.x = 8.0;
+                        let cancel_width = 86.0;
+                        let title_width =
+                            (row.available_width() - cancel_width - 8.0).max(120.0);
+                        row.allocate_ui_with_layout(
+                            egui::vec2(title_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |title_ui| {
+                                title_ui.set_min_width(title_width);
+                                ui::wrap_elided_label(
+                                    title_ui,
+                                    &title,
+                                    13.5,
+                                    true,
+                                    Some(theme::accent()),
+                                    title_width,
+                                    3,
+                                );
+                            },
+                        );
+                        let response = row.add(
+                            theme::neutral("Cancel")
+                                .min_size(egui::vec2(cancel_width, 34.0)),
+                        );
+                        *slot.lock().unwrap() = Some(response.rect);
+                    });
+                },
+            );
+        });
+        output.textures_delta.clear();
+        cancel_rect.lock().unwrap().expect("cancel rect").min.x
+    }
+
+    #[test]
+    fn downloads_cancel_button_aligns_for_any_title_length() {
+        let short = cancel_x_for_title("Modpack");
+        let long = cancel_x_for_title(
+            "A very long modpack title that wraps across multiple lines in the downloads popup",
+        );
+        assert!((short - long).abs() < 0.5);
+    }
+}
