@@ -69,7 +69,6 @@ impl Auth {
         }
     }
 
-
     /// The request that starts a device-code sign-in.
     pub async fn device_code(&self) -> Result<DeviceCode> {
         let form = [

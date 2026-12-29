@@ -65,7 +65,11 @@ fn publish(mock: &Mock) {
         "objects": { "minecraft/a.ogg": { "hash": hash.clone(), "size": asset.len() } },
         "map_to_resources": true
     });
-    let mut legacy_index_ref = file(mock, "/legacy-index.json", legacy_index.to_string().as_bytes());
+    let mut legacy_index_ref = file(
+        mock,
+        "/legacy-index.json",
+        legacy_index.to_string().as_bytes(),
+    );
     legacy_index_ref["id"] = json!("pre-1.6");
     mock.put(
         "/libraries/org/apache/commons/commons-lang3/3.3.2/commons-lang3-3.3.2.jar",
@@ -426,7 +430,10 @@ fn launches_legacy_version_with_minecraft_arguments() {
         .unwrap()
         .flatten()
         .any(|entry| entry.path().join("liblwjgl.so").is_file());
-    assert!(natives_extracted, "legacy natives classifier must be extracted");
+    assert!(
+        natives_extracted,
+        "legacy natives classifier must be extracted"
+    );
 }
 
 #[test]
@@ -452,13 +459,19 @@ fn launches_legacy_forge_with_prism_tweakers() {
 
     let (code, log) = play(&core, &id);
     assert_eq!(code, Some(7));
-    assert!(log.contains("arg net.minecraft.launchwrapper.Launch"), "{log}");
+    assert!(
+        log.contains("arg net.minecraft.launchwrapper.Launch"),
+        "{log}"
+    );
     assert!(
         log.contains("arg --tweakClass")
             && log.contains("arg net.minecraftforge.fml.common.launcher.FMLTweaker"),
         "{log}"
     );
-    assert!(log.contains("arg --username") && log.contains("arg Steve"), "{log}");
+    assert!(
+        log.contains("arg --username") && log.contains("arg Steve"),
+        "{log}"
+    );
     assert!(log.contains("launchwrapper-1.12.jar"), "{log}");
     assert!(
         log.contains("arg -Dsun.net.client.defaultConnectTimeout=5000"),

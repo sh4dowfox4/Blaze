@@ -13,23 +13,37 @@ pub(crate) enum DescriptionBlock {
     Code(String),
     Rule,
     Image(String),
-    BadgeImage { image_url: String, label: String },
-    ImageLink { image_url: String, target_url: String },
-    BadgeLink { image_url: String, target_url: String, label: String },
+    BadgeImage {
+        image_url: String,
+        label: String,
+    },
+    ImageLink {
+        image_url: String,
+        target_url: String,
+    },
+    BadgeLink {
+        image_url: String,
+        target_url: String,
+        label: String,
+    },
     TableRow(Vec<String>),
 }
 
-pub(crate) fn parse_description_blocks(raw: &str, provider: CatalogProvider) -> Vec<DescriptionBlock> {
+pub(crate) fn parse_description_blocks(
+    raw: &str,
+    provider: CatalogProvider,
+) -> Vec<DescriptionBlock> {
     let lower = raw.to_ascii_lowercase();
     // Some proxy responses HTML-escape the whole README. Detect the decoded
     // tag set rather than maintaining a partial list that misses inline tags
     // such as `<strong>` and `<em>`.
-    let escaped_html = lower.contains("&lt;") && has_supported_html_tag(&decode_html_entities(raw));
+    let escaped_html = lower.contains("&lt;")
+        && has_supported_html_tag(&decode_html_entities(raw).to_ascii_lowercase());
     // Modrinth bodies can be Markdown with standalone raw HTML void tags,
     // especially `<img ...><br>`. Those tags have no closing counterpart, so
     // testing only for `</...>` incorrectly sent the whole README to the
     // Markdown text path and exposed literal HTML to the user.
-    let contains_html_tag = has_supported_html_tag(raw);
+    let contains_html_tag = has_supported_html_tag(&lower);
     let is_html = provider == CatalogProvider::CurseForge
         || escaped_html
         || contains_html_tag
@@ -41,23 +55,87 @@ pub(crate) fn parse_description_blocks(raw: &str, provider: CatalogProvider) -> 
     }
 }
 
-fn has_supported_html_tag(raw: &str) -> bool {
+/// Expects `lower` to already be ASCII-lowercased by the caller.
+fn has_supported_html_tag(lower: &str) -> bool {
     const TAGS: &[&str] = &[
-        "a", "p", "div", "span", "img", "br", "hr", "h1", "h2", "h3", "h4", "h5",
-        "h6", "ul", "ol", "li", "table", "thead", "tbody", "tr", "td", "th", "pre",
-        "blockquote", "center", "section", "article", "figure", "figcaption", "details", "summary",
-        "dl", "dt", "dd", "picture", "source", "strong", "b", "em", "i", "del",
-        "s", "strike", "code", "u", "small", "sup", "sub", "kbd", "mark", "font",
-        "header", "footer", "main", "nav", "aside", "video", "audio", "iframe", "caption",
-        "colgroup", "thead", "tbody", "tfoot", "abbr", "cite", "q", "time", "address",
+        "a",
+        "p",
+        "div",
+        "span",
+        "img",
+        "br",
+        "hr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "li",
+        "table",
+        "thead",
+        "tbody",
+        "tr",
+        "td",
+        "th",
+        "pre",
+        "blockquote",
+        "center",
+        "section",
+        "article",
+        "figure",
+        "figcaption",
+        "details",
+        "summary",
+        "dl",
+        "dt",
+        "dd",
+        "picture",
+        "source",
+        "strong",
+        "b",
+        "em",
+        "i",
+        "del",
+        "s",
+        "strike",
+        "code",
+        "u",
+        "small",
+        "sup",
+        "sub",
+        "kbd",
+        "mark",
+        "font",
+        "header",
+        "footer",
+        "main",
+        "nav",
+        "aside",
+        "video",
+        "audio",
+        "iframe",
+        "caption",
+        "colgroup",
+        "thead",
+        "tbody",
+        "tfoot",
+        "abbr",
+        "cite",
+        "q",
+        "time",
+        "address",
     ];
-    let lower = raw.to_ascii_lowercase();
-    let mut rest = lower.as_str();
+    let mut rest = lower;
     while let Some(start) = rest.find('<') {
         rest = &rest[start + 1..];
         let token = rest.trim_start_matches('/');
         let name_end = token
-            .find(|character: char| character.is_ascii_whitespace() || character == '/' || character == '>')
+            .find(|character: char| {
+                character.is_ascii_whitespace() || character == '/' || character == '>'
+            })
             .unwrap_or(token.len());
         let name = &token[..name_end];
         if TAGS.contains(&name) {
@@ -157,7 +235,11 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
                         blocks.push(DescriptionBlock::BadgeLink {
                             image_url,
                             target_url: target,
-                            label: if label.is_empty() { "Open link".to_owned() } else { label },
+                            label: if label.is_empty() {
+                                "Open link".to_owned()
+                            } else {
+                                label
+                            },
                         });
                     } else {
                         blocks.push(DescriptionBlock::ImageLink {
@@ -172,7 +254,11 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
                         .to_owned();
                     blocks.push(DescriptionBlock::BadgeImage {
                         image_url,
-                        label: if label.is_empty() { "Project link".to_owned() } else { label },
+                        label: if label.is_empty() {
+                            "Project link".to_owned()
+                        } else {
+                            label
+                        },
                     });
                 } else if is_svg_image_url(&image_url) {
                     blocks.push(DescriptionBlock::Rule);
@@ -180,7 +266,9 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
                     blocks.push(DescriptionBlock::Image(image_url));
                 }
             } else if !alt.trim().is_empty() {
-                blocks.push(DescriptionBlock::Paragraph(normalize_description_text(&alt)));
+                blocks.push(DescriptionBlock::Paragraph(normalize_description_text(
+                    &alt,
+                )));
             }
 
             remaining = &remaining[start + consumed..];
@@ -196,7 +284,10 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
         if in_table {
             if let Some(cells) = markdown_table_cells(trimmed) {
                 blocks.push(DescriptionBlock::TableRow(
-                    cells.into_iter().map(|cell| clean_markdown_inline(&cell)).collect(),
+                    cells
+                        .into_iter()
+                        .map(|cell| clean_markdown_inline(&cell))
+                        .collect(),
                 ));
                 continue;
             }
@@ -227,8 +318,12 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
             continue;
         }
 
-        let hashes = trimmed.chars().take_while(|character| *character == '#').count();
-        if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes).is_some_and(char::is_whitespace) {
+        let hashes = trimmed
+            .chars()
+            .take_while(|character| *character == '#')
+            .count();
+        if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes).is_some_and(char::is_whitespace)
+        {
             flush_paragraph(&mut paragraph, &mut blocks);
             let text = clean_markdown_inline(trimmed[hashes..].trim());
             let level = hashes as u8;
@@ -240,7 +335,10 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
         } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(DescriptionBlock::Rule);
-        } else if let Some(value) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
+        } else if let Some(value) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| trimmed.strip_prefix('>'))
+        {
             flush_paragraph(&mut paragraph, &mut blocks);
             blocks.push(DescriptionBlock::Quote(clean_markdown_inline(value.trim())));
         } else if let Some(value) = markdown_list_item(trimmed) {
@@ -263,7 +361,13 @@ fn parse_markdown_description(raw: &str, provider: CatalogProvider) -> Vec<Descr
 
 fn parse_markdown_image_token(input: &str) -> Option<(usize, String, String, Option<String>)> {
     let linked = input.starts_with("[![");
-    let marker_len = if linked { 3 } else if input.starts_with("![") { 2 } else { return None };
+    let marker_len = if linked {
+        3
+    } else if input.starts_with("![") {
+        2
+    } else {
+        return None;
+    };
     let tail = &input[marker_len..];
     let alt_end = tail.find("](")?;
     let after_alt = &tail[alt_end + 2..];
@@ -281,7 +385,12 @@ fn parse_markdown_image_token(input: &str) -> Option<(usize, String, String, Opt
         let target_tail = trimmed_after_image.strip_prefix("](")?;
         let target_end = target_tail.find(')')?;
         let target = markdown_destination(&target_tail[..target_end]);
-        Some((consumed + skipped_whitespace + 2 + target_end + 1, alt, image_url, Some(target)))
+        Some((
+            consumed + skipped_whitespace + 2 + target_end + 1,
+            alt,
+            image_url,
+            Some(target),
+        ))
     } else {
         Some((consumed, alt, image_url, None))
     }
@@ -305,12 +414,15 @@ fn markdown_table_cells(line: &str) -> Option<Vec<String>> {
         return None;
     }
     let trimmed = line.trim().trim_matches('|');
-    let cells = trimmed.split('|').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+    let mut cells = Vec::with_capacity(trimmed.matches('|').count() + 1);
+    cells.extend(trimmed.split('|').map(str::trim).map(str::to_owned));
     (cells.len() >= 2).then_some(cells)
 }
 
 fn is_markdown_table_separator(line: &str) -> bool {
-    let Some(cells) = markdown_table_cells(line) else { return false };
+    let Some(cells) = markdown_table_cells(line) else {
+        return false;
+    };
     cells.iter().all(|cell| {
         let separator = cell.trim().trim_matches(':');
         separator.len() >= 3 && separator.chars().all(|character| character == '-')
@@ -331,7 +443,11 @@ fn rewrite_markdown_image_tokens(raw: &str, provider: CatalogProvider) -> String
         };
         let Some(start) = start else { break };
         let token_start = start;
-        let marker_len = if rest[token_start..].starts_with("[![") { 3 } else { 2 };
+        let marker_len = if rest[token_start..].starts_with("[![") {
+            3
+        } else {
+            2
+        };
         let Some((consumed, alt, raw_image_url, raw_target_url)) =
             parse_markdown_image_token(&rest[token_start..])
         else {
@@ -387,10 +503,17 @@ fn escape_html_attribute(value: &str) -> String {
 
 fn markdown_list_item(line: &str) -> Option<&str> {
     for prefix in ["- ", "* ", "+ "] {
-        if let Some(value) = line.strip_prefix(prefix) { return Some(value); }
+        if let Some(value) = line.strip_prefix(prefix) {
+            return Some(value);
+        }
     }
-    let digits = line.chars().take_while(|character| character.is_ascii_digit()).count();
-    if digits > 0 && line[digits..].starts_with(". ") { return Some(&line[digits + 2..]); }
+    let digits = line
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .count();
+    if digits > 0 && line[digits..].starts_with(". ") {
+        return Some(&line[digits + 2..]);
+    }
     None
 }
 
@@ -440,7 +563,14 @@ fn clean_markdown_inline(value: &str) -> String {
         rest = &rest[start + consumed..];
     }
     let normalized = normalize_description_text(output.trim());
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut collapsed = String::with_capacity(normalized.len());
+    for word in normalized.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -554,6 +684,18 @@ pub(super) fn parse_inline_spans(text: &str, provider: CatalogProvider) -> Vec<I
     spans
 }
 
+fn escape_html_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
 
 fn normalize_mixed_html_markdown(raw: &str) -> String {
     let lines = raw.lines().collect::<Vec<_>>();
@@ -588,11 +730,7 @@ fn normalize_mixed_html_markdown(raw: &str) -> String {
         if in_fenced_code {
             // Escape code as text before it enters the HTML tokenizer. The
             // tokenizer decodes entities after it has recognized the <pre>.
-            let escaped = line
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            output.push(escaped);
+            output.push(escape_html_text(line));
             index += 1;
             continue;
         }
@@ -614,7 +752,9 @@ fn normalize_mixed_html_markdown(raw: &str) -> String {
         // Modrinth README. Convert those tables into the same row/cell tokens
         // consumed by the native HTML description renderer.
         if let Some(header) = markdown_table_cells(trimmed)
-            && lines.get(index + 1).is_some_and(|next| is_markdown_table_separator(next.trim()))
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| is_markdown_table_separator(next.trim()))
         {
             output.push("<table>".to_owned());
             output.push("<tr>".to_owned());
@@ -643,9 +783,15 @@ fn normalize_mixed_html_markdown(raw: &str) -> String {
             continue;
         }
 
-        let heading_level = trimmed.chars().take_while(|character| *character == '#').count();
+        let heading_level = trimmed
+            .chars()
+            .take_while(|character| *character == '#')
+            .count();
         if (1..=6).contains(&heading_level)
-            && trimmed.chars().nth(heading_level).is_some_and(char::is_whitespace)
+            && trimmed
+                .chars()
+                .nth(heading_level)
+                .is_some_and(char::is_whitespace)
         {
             output.push(format!(
                 "<h{heading_level}>{}</h{heading_level}>",
@@ -664,7 +810,10 @@ fn normalize_mixed_html_markdown(raw: &str) -> String {
             index += 1;
             continue;
         }
-        if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
+        if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| trimmed.strip_prefix('>'))
+        {
             output.push(format!("<blockquote>{}</blockquote>", quote.trim()));
             index += 1;
             continue;
@@ -706,37 +855,38 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
     let mut in_table_cell = false;
 
     let is_centered = |tags: &[(String, bool)]| tags.last().is_some_and(|(_, centered)| *centered);
-    let flush = |current: &mut String,
-                 kind: &str,
-                 centered: bool,
-                 blocks: &mut Vec<DescriptionBlock>| {
-        let text = normalize_description_text(current.trim());
-        if !text.trim().is_empty() {
-            let block = if let Some(level) = kind.strip_prefix('h').and_then(|value| value.parse::<u8>().ok()) {
-                if centered {
-                    DescriptionBlock::CenteredHeading(level.clamp(1, 6), text)
+    let flush =
+        |current: &mut String, kind: &str, centered: bool, blocks: &mut Vec<DescriptionBlock>| {
+            let text = normalize_description_text(current.trim());
+            if !text.trim().is_empty() {
+                let block = if let Some(level) = kind
+                    .strip_prefix('h')
+                    .and_then(|value| value.parse::<u8>().ok())
+                {
+                    if centered {
+                        DescriptionBlock::CenteredHeading(level.clamp(1, 6), text)
+                    } else {
+                        DescriptionBlock::Heading(level.clamp(1, 6), text)
+                    }
+                } else if kind == "li" {
+                    DescriptionBlock::ListItem(text)
+                } else if matches!(kind, "summary" | "dt") {
+                    DescriptionBlock::Heading(4, text)
+                } else if kind == "dd" || kind == "figcaption" {
+                    DescriptionBlock::Paragraph(text)
+                } else if kind == "blockquote" {
+                    DescriptionBlock::Quote(text)
+                } else if kind == "pre" {
+                    DescriptionBlock::Code(text)
+                } else if centered {
+                    DescriptionBlock::CenteredParagraph(text)
                 } else {
-                    DescriptionBlock::Heading(level.clamp(1, 6), text)
-                }
-            } else if kind == "li" {
-                DescriptionBlock::ListItem(text)
-            } else if matches!(kind, "summary" | "dt") {
-                DescriptionBlock::Heading(4, text)
-            } else if kind == "dd" || kind == "figcaption" {
-                DescriptionBlock::Paragraph(text)
-            } else if kind == "blockquote" {
-                DescriptionBlock::Quote(text)
-            } else if kind == "pre" {
-                DescriptionBlock::Code(text)
-            } else if centered {
-                DescriptionBlock::CenteredParagraph(text)
-            } else {
-                DescriptionBlock::Paragraph(text)
-            };
-            blocks.push(block);
-        }
-        current.clear();
-    };
+                    DescriptionBlock::Paragraph(text)
+                };
+                blocks.push(block);
+            }
+            current.clear();
+        };
 
     while !rest.is_empty() {
         let Some(tag_start) = rest.find('<') else {
@@ -791,7 +941,12 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
                 current.clear();
                 current_kind = "p".into();
             } else {
-                flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+                flush(
+                    &mut current,
+                    &current_kind,
+                    is_centered(&open_tags),
+                    &mut blocks,
+                );
                 in_table = true;
                 table_row = None;
                 in_table_cell = false;
@@ -884,7 +1039,12 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
             let normalized_image = html_image_source(raw_tag)
                 .and_then(|raw_url| normalize_description_image_url(&raw_url, provider));
             if let Some(url) = normalized_image {
-                flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+                flush(
+                    &mut current,
+                    &current_kind,
+                    is_centered(&open_tags),
+                    &mut blocks,
+                );
                 if let Some(target_url) = link_target.clone() {
                     if is_badge_image_url(&url)
                         || is_svg_image_url(&url)
@@ -935,7 +1095,12 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
             continue;
         }
         if name == "hr" && !closing {
-            flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+            flush(
+                &mut current,
+                &current_kind,
+                is_centered(&open_tags),
+                &mut blocks,
+            );
             blocks.push(DescriptionBlock::Rule);
             continue;
         }
@@ -971,22 +1136,48 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
 
         let block_kind = matches!(
             name.as_str(),
-            "p" | "div" | "center" | "section" | "article" | "figure" | "details"
-                | "summary" | "dt" | "dd" | "figcaption" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                | "li" | "blockquote" | "pre"
+            "p" | "div"
+                | "center"
+                | "section"
+                | "article"
+                | "figure"
+                | "details"
+                | "summary"
+                | "dt"
+                | "dd"
+                | "figcaption"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "li"
+                | "blockquote"
+                | "pre"
         );
         if block_kind && !in_table_cell {
             if closing {
                 if current_kind == "li" && name != "li" {
                     // Keep nested paragraph/div markup inside a list item.
                 } else {
-                    flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+                    flush(
+                        &mut current,
+                        &current_kind,
+                        is_centered(&open_tags),
+                        &mut blocks,
+                    );
                     current_kind = "p".into();
                 }
             } else if current_kind == "li" && name != "li" {
                 // CurseForge commonly nests <p>/<div> in <li>; retain the list item.
             } else {
-                flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+                flush(
+                    &mut current,
+                    &current_kind,
+                    is_centered(&open_tags),
+                    &mut blocks,
+                );
                 current_kind = name.clone();
             }
         }
@@ -1018,14 +1209,32 @@ fn parse_html_description(raw: &str, provider: CatalogProvider) -> Vec<Descripti
             blocks.push(DescriptionBlock::TableRow(cells));
         }
     }
-    flush(&mut current, &current_kind, is_centered(&open_tags), &mut blocks);
+    flush(
+        &mut current,
+        &current_kind,
+        is_centered(&open_tags),
+        &mut blocks,
+    );
     blocks
 }
 
 fn is_void_html_tag(name: &str) -> bool {
     matches!(
         name,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -1036,16 +1245,20 @@ fn html_tag_is_centered(raw_tag: &str) -> bool {
         return true;
     }
     if html_attribute_value(raw_tag, "style").is_some_and(|style| {
-        style
-            .split(';')
-            .any(|declaration| declaration.trim().to_ascii_lowercase().replace(' ', "").starts_with("text-align:center"))
+        style.split(';').any(|declaration| {
+            declaration
+                .trim()
+                .to_ascii_lowercase()
+                .replace(' ', "")
+                .starts_with("text-align:center")
+        })
     }) {
         return true;
     }
     html_attribute_value(raw_tag, "class").is_some_and(|classes| {
-        classes.split_whitespace().any(|class_name| {
-            matches!(class_name, "text-center" | "align-center" | "centered")
-        })
+        classes
+            .split_whitespace()
+            .any(|class_name| matches!(class_name, "text-center" | "align-center" | "centered"))
     })
 }
 
@@ -1121,15 +1334,24 @@ pub(super) fn is_svg_image_url(url: &str) -> bool {
 }
 
 fn is_badge_image_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
-    matches!(parsed.host_str(), Some("img.shields.io" | "shields.io" | "badge.fury.io"))
-        || parsed.path().to_ascii_lowercase().contains("/badge/")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("img.shields.io" | "shields.io" | "badge.fury.io")
+    ) || parsed.path().to_ascii_lowercase().contains("/badge/")
 }
 
 fn is_description_badge_target_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
     parsed.path().split('/').any(|segment| {
-        matches!(segment.to_ascii_lowercase().as_str(), "files" | "wiki" | "issues")
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "files" | "wiki" | "issues"
+        )
     })
 }
 
@@ -1167,13 +1389,18 @@ fn html_image_source(tag: &str) -> Option<String> {
             for candidate in srcset.split(',') {
                 let mut pieces = candidate.split_whitespace();
                 let Some(url) = pieces.next() else { continue };
-                if url.is_empty() || url.starts_with("data:image/") { continue; }
+                if url.is_empty() || url.starts_with("data:image/") {
+                    continue;
+                }
                 let descriptor = pieces.next().unwrap_or("1x");
                 let score = descriptor
                     .trim_end_matches(|character: char| character.is_ascii_alphabetic())
                     .parse::<f64>()
                     .unwrap_or(1.0);
-                if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
                     best = Some((score, decode_html_entities(url)));
                 }
             }
@@ -1251,7 +1478,6 @@ fn html_attribute_value(tag: &str, attribute: &str) -> Option<String> {
     None
 }
 
-
 fn decode_html_entities(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut rest = value;
@@ -1288,7 +1514,10 @@ fn decode_html_entities(value: &str) -> String {
             "raquo" => Some('»'),
             "laquo" => Some('«'),
             _ => {
-                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                 } else if let Some(decimal) = entity.strip_prefix('#') {
                     decimal.parse::<u32>().ok().and_then(char::from_u32)
@@ -1310,7 +1539,6 @@ fn decode_html_entities(value: &str) -> String {
     output
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,11 +1549,18 @@ mod tests {
             "# Overview\n\nA readable paragraph.\n\n- First item\n- Second item",
             CatalogProvider::Modrinth,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(1, text) if text == "Overview")));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Heading(1, text) if text == "Overview")
+        ));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text == "A readable paragraph.")));
-        assert_eq!(blocks.iter().filter(|block| matches!(block, DescriptionBlock::ListItem(_))).count(), 2);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| matches!(block, DescriptionBlock::ListItem(_)))
+                .count(),
+            2
+        );
     }
-
 
     #[test]
     fn inline_description_keeps_bold_italic_code_and_links() {
@@ -1333,10 +1568,23 @@ mod tests {
             "**Bold text** and *italic text* with `code` and [a link](https://example.com/page)",
             CatalogProvider::Modrinth,
         );
-        assert!(spans.iter().any(|span| span.text == "Bold text" && span.style.bold));
-        assert!(spans.iter().any(|span| span.text == "italic text" && span.style.italic));
-        assert!(spans.iter().any(|span| span.text == "code" && span.style.code));
-        assert!(spans.iter().any(|span| span.text == "a link" && span.link.as_deref() == Some("https://example.com/page")));
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "Bold text" && span.style.bold)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "italic text" && span.style.italic)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text == "code" && span.style.code)
+        );
+        assert!(spans.iter().any(|span| span.text == "a link"
+            && span.link.as_deref() == Some("https://example.com/page")));
     }
 
     #[test]
@@ -1360,8 +1608,12 @@ mod tests {
             "![Image: Banner](https://cdn.modrinth.com/data/cached_images/banner.png)\n\n[![Download](https://img.shields.io/badge/Download-Releases-blue.svg)](https://www.curseforge.com/minecraft/mc-mods/example/files)\n\n## 🎬 Put your hands to work.\n\n> Animated workstation scenes.\n\n![Image: Animated transition](https://raw.githubusercontent.com/dcvke/cinematic-media/main/showcase-three-scenes.gif)\n\n![Image: Diamond divider](https://dcvke.github.io/cinematic-media/section-divider-diamond-pixel-plain.png)\n\nActivity | Supported blocks\n--- | ---\nCrafting and smelting | Crafting table, furnace",
             CatalogProvider::CurseForge,
         );
-        assert!(matches!(blocks.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("banner.png")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))));
+        assert!(
+            matches!(blocks.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("banner.png"))
+        );
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))
+        ));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("showcase-three-scenes.gif"))));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("section-divider-diamond-pixel-plain.png"))));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::BadgeLink { label, target_url, .. } if label == "Download" && target_url.ends_with("/files"))));
@@ -1378,7 +1630,10 @@ mod tests {
             CatalogProvider::Modrinth,
         );
         assert_eq!(
-            blocks.iter().filter(|block| matches!(block, DescriptionBlock::BadgeImage { .. })).count(),
+            blocks
+                .iter()
+                .filter(|block| matches!(block, DescriptionBlock::BadgeImage { .. }))
+                .count(),
             2,
         );
     }
@@ -1389,8 +1644,12 @@ mod tests {
             "<div align=\"center\">\n[![Guide](https://img.shields.io/badge/Read-the_guide-blue.svg)](https://github.com/example/wiki)\n![Banner](https://cdn.modrinth.com/data/example/images/banner.png)\n</div>",
             CatalogProvider::CurseForge,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::BadgeLink { label, .. } if label == "Guide")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::BadgeLink { label, .. } if label == "Guide")
+        ));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))
+        ));
         assert!(!blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text.contains("](") || text == "[")));
     }
 
@@ -1400,8 +1659,12 @@ mod tests {
             "[![Discord](https://img.shields.io/badge/Chat-Discord-blue.svg)](https://discord.gg/example)\n\n![Demo](https://raw.githubusercontent.com/example/project/main/demo.gif)",
             CatalogProvider::Modrinth,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::BadgeLink { label, .. } if label == "Discord")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("demo.gif"))));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::BadgeLink { label, .. } if label == "Discord")
+        ));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("demo.gif"))
+        ));
     }
 
     #[test]
@@ -1415,7 +1678,9 @@ mod tests {
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::BadgeLink { label, .. } if label == "Download")));
         assert!(!blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text.contains("[](") || text.contains("]("))));
 
-        let cleaned = clean_markdown_inline("Read this [![Guide](https://img.shields.io/guide.svg)](https://github.com/example/wiki) first.");
+        let cleaned = clean_markdown_inline(
+            "Read this [![Guide](https://img.shields.io/guide.svg)](https://github.com/example/wiki) first.",
+        );
         assert_eq!(cleaned, "Read this first.");
     }
 
@@ -1425,7 +1690,13 @@ mod tests {
             r#"<div><a href="https://www.curseforge.com/minecraft/mc-mods/example/files"><img alt="Download" src="https://img.shields.io/badge/Download-Releases-blue"></a> <a href="https://github.com/example/wiki"><img alt="Guide" src="https://img.shields.io/badge/Read-the_guide-blue"></a></div>"#,
             CatalogProvider::CurseForge,
         );
-        assert_eq!(blocks.iter().filter(|block| matches!(block, DescriptionBlock::BadgeLink { .. })).count(), 2);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| matches!(block, DescriptionBlock::BadgeLink { .. }))
+                .count(),
+            2
+        );
         assert!(!blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text.contains('[') || text.contains("]("))));
     }
 
@@ -1455,7 +1726,9 @@ mod tests {
             r#"<img src="https://cdn.modrinth.com/data/AbCdEf/images/banner.png" width="550"><br>"#,
             CatalogProvider::Modrinth,
         );
-        assert!(matches!(blocks.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("banner.png")));
+        assert!(
+            matches!(blocks.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("banner.png"))
+        );
         assert!(!blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text.contains("<img") || text.contains("<br"))));
     }
 
@@ -1465,9 +1738,17 @@ mod tests {
             "# About\n<p>Intro paragraph.</p>\n<img src=\"https://cdn.modrinth.com/data/AbCdEf/images/banner.png\"><br>\n## Installation\n- Put the file in shaderpacks.",
             CatalogProvider::Modrinth,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(1, text) if text == "About")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Installation")));
+        assert!(
+            blocks.iter().any(
+                |block| matches!(block, DescriptionBlock::Heading(1, text) if text == "About")
+            )
+        );
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))
+        ));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Installation")
+        ));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::ListItem(text) if text == "Put the file in shaderpacks.")));
     }
 
@@ -1500,7 +1781,9 @@ mod tests {
             CatalogProvider::Modrinth,
         );
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::CenteredHeading(2, text) if text == "Overview")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(4, text) if text == "Compatibility")));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Heading(4, text) if text == "Compatibility")
+        ));
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text == "Fabric and Forge.")));
     }
 
@@ -1522,10 +1805,18 @@ mod tests {
             "<h2>About</h2><div style=\"text-align: center;\"><h2>Showcase</h2></div><figure><img src=\"https://media.forgecdn.net/files/banner.png\"><figcaption>Gameplay preview</figcaption></figure>",
             CatalogProvider::CurseForge,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(2, text) if text == "About")));
+        assert!(
+            blocks.iter().any(
+                |block| matches!(block, DescriptionBlock::Heading(2, text) if text == "About")
+            )
+        );
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::CenteredHeading(2, text) if text == "Showcase")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text == "Gameplay preview")));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Image(url) if url.ends_with("banner.png"))
+        ));
+        assert!(blocks.iter().any(
+            |block| matches!(block, DescriptionBlock::Paragraph(text) if text == "Gameplay preview")
+        ));
     }
 
     #[test]
@@ -1536,7 +1827,8 @@ mod tests {
         );
         assert!(spans.iter().any(|span| {
             span.text == "Project files"
-                && span.link.as_deref() == Some("https://www.curseforge.com/minecraft/mc-mods/example/files")
+                && span.link.as_deref()
+                    == Some("https://www.curseforge.com/minecraft/mc-mods/example/files")
         }));
     }
 
@@ -1546,9 +1838,17 @@ mod tests {
             "<h2>Install</h2><p>Place the jar in mods.</p><ul><li>Restart</li></ul>",
             CatalogProvider::CurseForge,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Install")));
+        assert!(
+            blocks.iter().any(
+                |block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Install")
+            )
+        );
         assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text == "Place the jar in mods.")));
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::ListItem(text) if text == "Restart")));
+        assert!(
+            blocks.iter().any(
+                |block| matches!(block, DescriptionBlock::ListItem(text) if text == "Restart")
+            )
+        );
     }
 
     #[test]
@@ -1557,9 +1857,16 @@ mod tests {
             "&lt;h2&gt;Setup&lt;/h2&gt;&lt;p&gt;First paragraph.&lt;/p&gt;&lt;p&gt;Second paragraph.&lt;/p&gt;",
             CatalogProvider::CurseForge,
         );
-        assert!(blocks.iter().any(|block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Setup")));
+        assert!(
+            blocks.iter().any(
+                |block| matches!(block, DescriptionBlock::Heading(2, text) if text == "Setup")
+            )
+        );
         assert_eq!(
-            blocks.iter().filter(|block| matches!(block, DescriptionBlock::Paragraph(_))).count(),
+            blocks
+                .iter()
+                .filter(|block| matches!(block, DescriptionBlock::Paragraph(_)))
+                .count(),
             2,
         );
     }
@@ -1570,21 +1877,31 @@ mod tests {
             "Before image.\n\n![image name](https://cdn.modrinth.com/data/test/images/demo.gif)\n\nAfter image.",
             CatalogProvider::Modrinth,
         );
-        assert!(matches!(markdown.first(), Some(DescriptionBlock::Paragraph(text)) if text == "Before image."));
-        assert!(matches!(markdown.get(1), Some(DescriptionBlock::Image(url)) if url.ends_with("demo.gif")));
-        assert!(matches!(markdown.get(2), Some(DescriptionBlock::Paragraph(text)) if text == "After image."));
+        assert!(
+            matches!(markdown.first(), Some(DescriptionBlock::Paragraph(text)) if text == "Before image.")
+        );
+        assert!(
+            matches!(markdown.get(1), Some(DescriptionBlock::Image(url)) if url.ends_with("demo.gif"))
+        );
+        assert!(
+            matches!(markdown.get(2), Some(DescriptionBlock::Paragraph(text)) if text == "After image.")
+        );
 
         let html = parse_description_blocks(
             "<p>Before</p><figure><img alt=\"not rendered\" src=\"data:image/gif;base64,AA==\" data-src=\"http://media.forgecdn.net/files/demo.gif\"></figure><p>After</p>",
             CatalogProvider::CurseForge,
         );
-        assert!(matches!(html.get(1), Some(DescriptionBlock::Image(url)) if url.starts_with("https://media.forgecdn.net/")));
+        assert!(
+            matches!(html.get(1), Some(DescriptionBlock::Image(url)) if url.starts_with("https://media.forgecdn.net/"))
+        );
         assert!(!html.iter().any(|block| matches!(block, DescriptionBlock::Paragraph(text) if text.contains("not rendered"))));
 
         let srcset = parse_description_blocks(
             "<img srcset=\"https://media.forgecdn.net/images/a.gif 1x, https://media.forgecdn.net/images/a-large.gif 2x\">",
             CatalogProvider::CurseForge,
         );
-        assert!(matches!(srcset.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("a-large.gif")));
+        assert!(
+            matches!(srcset.first(), Some(DescriptionBlock::Image(url)) if url.ends_with("a-large.gif"))
+        );
     }
 }

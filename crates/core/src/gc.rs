@@ -4,11 +4,23 @@ use std::path::Path;
 
 /// `(id, display_label_en, display_label_ru)`
 pub const GC_OPTIONS: &[(&str, &str, &str)] = &[
-    ("auto", "Automatic (JVM default)", "Автоматически (по умолчанию)"),
+    (
+        "auto",
+        "Automatic (JVM default)",
+        "Автоматически (по умолчанию)",
+    ),
     ("g1gc", "G1GC (Java 8+)", "G1GC (Java 8+)"),
     ("zgc", "ZGC (Java 15+)", "ZGC (Java 15+)"),
-    ("zgc_gen", "Generational ZGC (Java 21+)", "Generational ZGC (Java 21+)"),
-    ("shenandoah", "Shenandoah (Java 12+)", "Shenandoah (Java 12+)"),
+    (
+        "zgc_gen",
+        "Generational ZGC (Java 21+)",
+        "Generational ZGC (Java 21+)",
+    ),
+    (
+        "shenandoah",
+        "Shenandoah (Java 12+)",
+        "Shenandoah (Java 12+)",
+    ),
     ("parallel", "ParallelGC (Java 8+)", "ParallelGC (Java 8+)"),
     ("serial", "SerialGC (Java 8+)", "SerialGC (Java 8+)"),
     ("cms", "CMS (Java 8–11 only)", "CMS (только Java 8–11)"),
@@ -107,7 +119,9 @@ pub fn parse_java_version_output(output: &str) -> Option<JavaProbe> {
 
     // Look for quoted version string, e.g. `version "21.0.6"` or `version "1.8.0_402"`.
     let version_str = lower.split("version \"").nth(1)?.split('"').next()?;
-    let mut parts = version_str.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let mut parts = version_str
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
     let first = parts.next()?.parse::<u8>().ok()?;
     let major = if first == 1 {
         parts.next()?.parse::<u8>().ok()?
@@ -159,22 +173,63 @@ pub fn format_java_runtime_name(component: &str) -> String {
 /// Best-effort heuristic to infer the Java major version from a runtime path.
 pub fn infer_java_major_from_path(path: &Path) -> Option<u8> {
     let s = path.to_string_lossy().to_ascii_lowercase();
-    if s.contains("java-runtime-epsilon") || s.contains("jdk-25") || s.contains("-25-") || s.contains("java-25") || s.contains("jre25") || s.contains("jdk25") || s.contains("jre-25") {
+    if s.contains("java-runtime-epsilon")
+        || s.contains("jdk-25")
+        || s.contains("-25-")
+        || s.contains("java-25")
+        || s.contains("jre25")
+        || s.contains("jdk25")
+        || s.contains("jre-25")
+    {
         return Some(25);
     }
-    if s.contains("java-runtime-delta") || s.contains("jdk-21") || s.contains("-21-") || s.contains("java-21") || s.contains("jre21") || s.contains("jdk21") || s.contains("jre-21") {
+    if s.contains("java-runtime-delta")
+        || s.contains("jdk-21")
+        || s.contains("-21-")
+        || s.contains("java-21")
+        || s.contains("jre21")
+        || s.contains("jdk21")
+        || s.contains("jre-21")
+    {
         return Some(21);
     }
-    if s.contains("java-runtime-gamma") || s.contains("java-runtime-beta") || s.contains("jdk-17") || s.contains("-17-") || s.contains("java-17") || s.contains("jre17") || s.contains("jdk17") || s.contains("jre-17") {
+    if s.contains("java-runtime-gamma")
+        || s.contains("java-runtime-beta")
+        || s.contains("jdk-17")
+        || s.contains("-17-")
+        || s.contains("java-17")
+        || s.contains("jre17")
+        || s.contains("jdk17")
+        || s.contains("jre-17")
+    {
         return Some(17);
     }
-    if s.contains("java-runtime-alpha") || s.contains("jdk-16") || s.contains("-16-") || s.contains("java-16") {
+    if s.contains("java-runtime-alpha")
+        || s.contains("jdk-16")
+        || s.contains("-16-")
+        || s.contains("java-16")
+    {
         return Some(16);
     }
-    if s.contains("jdk-11") || s.contains("-11-") || s.contains("java-11") || s.contains("jre11") || s.contains("jdk11") || s.contains("jre-11") {
+    if s.contains("jdk-11")
+        || s.contains("-11-")
+        || s.contains("java-11")
+        || s.contains("jre11")
+        || s.contains("jdk11")
+        || s.contains("jre-11")
+    {
         return Some(11);
     }
-    if s.contains("jre-legacy") || s.contains("jdk-8") || s.contains("jdk1.8") || s.contains("jre1.8") || s.contains("-8-") || s.contains("java-8") || s.contains("jre8") || s.contains("jdk8") || s.contains("jre-8") {
+    if s.contains("jre-legacy")
+        || s.contains("jdk-8")
+        || s.contains("jdk1.8")
+        || s.contains("jre1.8")
+        || s.contains("-8-")
+        || s.contains("java-8")
+        || s.contains("jre8")
+        || s.contains("jdk8")
+        || s.contains("jre-8")
+    {
         return Some(8);
     }
     None
@@ -216,7 +271,10 @@ mod tests {
         assert_eq!(gc_jvm_args("zgc_gen", 25, "hotspot"), vec!["-XX:+UseZGC"]);
         assert!(gc_jvm_args("zgc_gen", 17, "hotspot").is_empty());
         assert!(gc_jvm_args("g1gc", 21, "openj9").is_empty());
-        assert_eq!(gc_jvm_args("cms", 8, "hotspot"), vec!["-XX:+UseConcMarkSweepGC"]);
+        assert_eq!(
+            gc_jvm_args("cms", 8, "hotspot"),
+            vec!["-XX:+UseConcMarkSweepGC"]
+        );
     }
 
     #[test]
@@ -246,22 +304,55 @@ mod tests {
     #[test]
     fn formats_managed_java_runtime_names() {
         assert_eq!(format_java_runtime_name("jre-legacy"), "Mojang · Java 8");
-        assert_eq!(format_java_runtime_name("java-runtime-gamma"), "Mojang · Java 17");
-        assert_eq!(format_java_runtime_name("java-runtime-delta"), "Mojang · Java 21");
-        assert_eq!(format_java_runtime_name("java-runtime-epsilon"), "Mojang · Java 25");
-        assert_eq!(format_java_runtime_name("graalvm-21-graalvm"), "GraalVM CE · Java 21");
-        assert_eq!(format_java_runtime_name("temurin-17-openj9"), "Adoptium Temurin · Java 17 (OpenJ9)");
-        assert_eq!(format_java_runtime_name("zulu-21-hotspot"), "Azul Zulu · Java 21");
+        assert_eq!(
+            format_java_runtime_name("java-runtime-gamma"),
+            "Mojang · Java 17"
+        );
+        assert_eq!(
+            format_java_runtime_name("java-runtime-delta"),
+            "Mojang · Java 21"
+        );
+        assert_eq!(
+            format_java_runtime_name("java-runtime-epsilon"),
+            "Mojang · Java 25"
+        );
+        assert_eq!(
+            format_java_runtime_name("graalvm-21-graalvm"),
+            "GraalVM CE · Java 21"
+        );
+        assert_eq!(
+            format_java_runtime_name("temurin-17-openj9"),
+            "Adoptium Temurin · Java 17 (OpenJ9)"
+        );
+        assert_eq!(
+            format_java_runtime_name("zulu-21-hotspot"),
+            "Azul Zulu · Java 21"
+        );
         assert_eq!(format_java_runtime_name("custom-jdk"), "Blaze · custom-jdk");
     }
 
     #[test]
     fn infers_java_major_version_from_paths() {
-        assert_eq!(infer_java_major_from_path(Path::new("/data/java/java-runtime-epsilon/bin/java")), Some(25));
-        assert_eq!(infer_java_major_from_path(Path::new("/data/java/java-runtime-delta/bin/java")), Some(21));
-        assert_eq!(infer_java_major_from_path(Path::new("/data/java/graalvm-17-graalvm/bin/java")), Some(17));
-        assert_eq!(infer_java_major_from_path(Path::new("/data/java/temurin-11-hotspot/bin/java")), Some(11));
-        assert_eq!(infer_java_major_from_path(Path::new("/data/java/jre-legacy/bin/java")), Some(8));
+        assert_eq!(
+            infer_java_major_from_path(Path::new("/data/java/java-runtime-epsilon/bin/java")),
+            Some(25)
+        );
+        assert_eq!(
+            infer_java_major_from_path(Path::new("/data/java/java-runtime-delta/bin/java")),
+            Some(21)
+        );
+        assert_eq!(
+            infer_java_major_from_path(Path::new("/data/java/graalvm-17-graalvm/bin/java")),
+            Some(17)
+        );
+        assert_eq!(
+            infer_java_major_from_path(Path::new("/data/java/temurin-11-hotspot/bin/java")),
+            Some(11)
+        );
+        assert_eq!(
+            infer_java_major_from_path(Path::new("/data/java/jre-legacy/bin/java")),
+            Some(8)
+        );
         assert_eq!(infer_java_major_from_path(Path::new("/usr/bin/java")), None);
     }
 }

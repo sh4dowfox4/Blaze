@@ -28,15 +28,38 @@ impl<'a> Coordinate<'a> {
     }
 
     pub fn path(&self) -> String {
-        let group = self.group.replace('.', "/");
-        let Self {
-            artifact,
-            version,
-            ext,
-            ..
-        } = self;
-        let suffix = self.classifier.map(|c| format!("-{c}")).unwrap_or_default();
-        format!("{group}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}")
+        let (group, artifact, version, classifier, ext) = (
+            self.group,
+            self.artifact,
+            self.version,
+            self.classifier,
+            self.ext,
+        );
+        let suffix_len = classifier.map_or(0, |c| 1 + c.len());
+        let mut out = String::with_capacity(
+            group.len() + artifact.len() * 2 + version.len() * 2 + suffix_len + ext.len() + 6,
+        );
+        for (index, part) in group.split('.').enumerate() {
+            if index > 0 {
+                out.push('/');
+            }
+            out.push_str(part);
+        }
+        out.push('/');
+        out.push_str(artifact);
+        out.push('/');
+        out.push_str(version);
+        out.push('/');
+        out.push_str(artifact);
+        out.push('-');
+        out.push_str(version);
+        if let Some(classifier) = classifier {
+            out.push('-');
+            out.push_str(classifier);
+        }
+        out.push('.');
+        out.push_str(ext);
+        out
     }
 
     /// Identity without the version, used to let a loader override a library.

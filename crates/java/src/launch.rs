@@ -30,19 +30,19 @@ async fn pump(stream: impl AsyncRead + Unpin, secrets: Arc<[String]>, sink: Sink
 
     loop {
         buf.clear();
-        
+
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        
+
         // The game may print in a legacy code page; never stop on bad UTF-8.
-        
+
         let decoded = String::from_utf8_lossy(&buf);
         let line = decoded.trim_end();
         let line = redact(line, &secrets);
 
-        formatter.push(line.as_ref(),  &mut |line| sink(&line));
+        formatter.push(line.as_ref(), &mut |line| sink(&line));
     }
 }
 
@@ -53,12 +53,13 @@ pub async fn run(
     sink: impl for<'a> Fn(&'a str) + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<Option<i32>> {
-    let mut command = if let Some((program, rest)) = spec.wrapper.split_first() {
-        let mut cmd = Command::new(program);
-        cmd.args(rest).arg(&spec.java);
-        cmd
-    } else {
-        Command::new(&spec.java)
+    let mut command = match spec.wrapper.split_first() {
+        Some((program, rest)) => {
+            let mut cmd = Command::new(program);
+            cmd.args(rest).arg(&spec.java);
+            cmd
+        }
+        None => Command::new(&spec.java),
     };
     command
         .args(&spec.args)
@@ -79,7 +80,10 @@ pub async fn run(
         let joined_args = spec.args.join(" ");
         let redacted_args = redact(&joined_args, &spec.secrets);
         let headline = if let Some((program, _)) = spec.wrapper.split_first() {
-            format!("cannot start runner '{program}' (Java: {})", spec.java.display())
+            format!(
+                "cannot start runner '{program}' (Java: {})",
+                spec.java.display()
+            )
         } else {
             format!("cannot start Java at {}", spec.java.display())
         };
@@ -93,8 +97,13 @@ pub async fn run(
             spec.cwd.display(),
         )
     })?;
-    
-    let secrets: Arc<[String]> = spec.secrets.into();
+
+    let secrets: Arc<[String]> = spec
+        .secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>()
+        .into();
     let sink: Sink = Arc::new(sink);
     let out = child.stdout.take().context("no stdout")?;
     let err = child.stderr.take().context("no stderr")?;
@@ -118,9 +127,10 @@ pub async fn run(
 }
 
 fn redact<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
-    if !secrets.iter().any(|s| {
-        !s.is_empty() && line.contains(s.as_str())
-    }) {
+    if !secrets
+        .iter()
+        .any(|s| !s.is_empty() && line.contains(s.as_str()))
+    {
         return Cow::Borrowed(line);
     }
 
@@ -137,7 +147,8 @@ fn redact<'a>(line: &'a str, secrets: &[String]) -> Cow<'a, str> {
                     .map(|offset| (cursor + offset, secret.as_str()))
             })
             .min_by(|(a_pos, a_secret), (b_pos, b_secret)| {
-                a_pos.cmp(b_pos)
+                a_pos
+                    .cmp(b_pos)
                     .then_with(|| b_secret.len().cmp(&a_secret.len()))
             });
 

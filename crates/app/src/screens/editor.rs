@@ -7,9 +7,7 @@ use std::sync::OnceLock;
 use eframe::egui;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use stl_core::{
-    Command, Core, ExternalInstanceImport, Instance, Loader, LoaderKind, VersionKind,
-};
+use stl_core::{Command, Core, ExternalInstanceImport, Instance, Loader, LoaderKind, VersionKind};
 
 use crate::state::{
     CreateFlow, CreateModalStage, Editor, EditorTab, ExternalInstanceCandidate, Screen, State,
@@ -22,7 +20,12 @@ pub fn open(state: &mut State, core: &Core, draft: Instance) {
 }
 
 pub fn open_chooser(state: &mut State, core: &Core) {
-    prepare(state, core, Instance::default(), CreateModalStage::ChooseMethod);
+    prepare(
+        state,
+        core,
+        Instance::default(),
+        CreateModalStage::ChooseMethod,
+    );
 }
 
 pub fn open_custom(state: &mut State, core: &Core, draft: Instance) {
@@ -104,8 +107,12 @@ pub fn show_create_modal(
     };
     let screen_rect = ctx.content_rect();
     let size = egui::vec2(
-        preferred_size.x.min((screen_rect.width() - 28.0).max(420.0)),
-        preferred_size.y.min((screen_rect.height() - 28.0).max(320.0)),
+        preferred_size
+            .x
+            .min((screen_rect.width() - 28.0).max(420.0)),
+        preferred_size
+            .y
+            .min((screen_rect.height() - 28.0).max(320.0)),
     );
     let mut close = false;
     let mut back_to_methods = false;
@@ -115,10 +122,7 @@ pub fn show_create_modal(
     // Modal also consumes background input and handles Escape only when no popup is open.
     // The frame contributes 18 px of inner margin on each side, so constrain
     // the content area to the requested outer dialog size minus those margins.
-    let inner_size = egui::vec2(
-        (size.x - 36.0).max(220.0),
-        (size.y - 36.0).max(180.0),
-    );
+    let inner_size = egui::vec2((size.x - 36.0).max(220.0), (size.y - 36.0).max(180.0));
     let modal_response = egui::Modal::new(egui::Id::unique("create-instance-modal"))
         .backdrop_color(egui::Color32::from_black_alpha(178))
         .frame(
@@ -141,14 +145,11 @@ pub fn show_create_modal(
                     CreateModalStage::UploadModpack => crate::i18n::tr("create.modpack_title"),
                     CreateModalStage::ImportInstances => crate::i18n::tr("create.import_title"),
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if theme::modal_close_button(ui, &crate::i18n::tr("common.close")) {
-                            close = true;
-                        }
-                    },
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::modal_close_button(ui, &crate::i18n::tr("common.close")) {
+                        close = true;
+                    }
+                });
             });
             ui.separator();
             ui.add_space(8.0);
@@ -230,23 +231,29 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let card_width = ui.available_width().max(260.0);
     let card_height = 72.0;
     for (title, description, next_stage) in methods {
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(card_width, card_height),
-            egui::Sense::hover(),
-        );
-        let pointer_inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| rect.contains(pos));
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(card_width, card_height), egui::Sense::hover());
+        let pointer_inside = ui
+            .ctx()
+            .pointer_latest_pos()
+            .is_some_and(|pos| rect.contains(pos));
         let fill = if pointer_inside {
             theme::SURFACE_HI
         } else {
             theme::SURFACE_HI.gamma_multiply(0.55)
         };
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(10), fill);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), fill);
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::same(10),
             egui::Stroke::new(
                 1.0,
-                if pointer_inside { theme::accent() } else { theme::SURFACE_HI },
+                if pointer_inside {
+                    theme::accent()
+                } else {
+                    theme::SURFACE_HI
+                },
             ),
             egui::StrokeKind::Inside,
         );
@@ -264,10 +271,8 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 .max_rect(inner_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |row| {
-                let (marker_rect, _) = row.allocate_exact_size(
-                    egui::vec2(30.0, 30.0),
-                    egui::Sense::hover(),
-                );
+                let (marker_rect, _) =
+                    row.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
                 row.painter().circle_filled(
                     marker_rect.center(),
                     14.0,
@@ -306,11 +311,17 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         let arrow_center = egui::pos2(rect.right() - 25.0, rect.center().y);
         let arrow_color = ui.visuals().weak_text_color();
         ui.painter().line_segment(
-            [arrow_center + egui::vec2(-4.0, -6.0), arrow_center + egui::vec2(2.0, 0.0)],
+            [
+                arrow_center + egui::vec2(-4.0, -6.0),
+                arrow_center + egui::vec2(2.0, 0.0),
+            ],
             egui::Stroke::new(1.8, arrow_color),
         );
         ui.painter().line_segment(
-            [arrow_center + egui::vec2(2.0, 0.0), arrow_center + egui::vec2(-4.0, 6.0)],
+            [
+                arrow_center + egui::vec2(2.0, 0.0),
+                arrow_center + egui::vec2(-4.0, 6.0),
+            ],
             egui::Stroke::new(1.8, arrow_color),
         );
 
@@ -377,7 +388,7 @@ fn draw_method_picker(ui: &mut egui::Ui, state: &mut State, core: &Core) {
 }
 
 fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
-    ui.label("Select a Modrinth modpack archive (.mrpack).");
+    ui.label(crate::i18n::tr("editor.modpack_pick_label"));
     ui.add_space(12.0);
     let current = state
         .create_flow
@@ -387,12 +398,13 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
     ui.horizontal(|ui| {
         ui.add_sized(
             egui::vec2(ui.available_width() - 108.0, 38.0),
-            egui::TextEdit::singleline(&mut state.create_flow.as_mut().unwrap().modpack_path).align(egui::Align2::LEFT_CENTER)
-                .hint_text("Path to .mrpack file"),
+            egui::TextEdit::singleline(&mut state.create_flow.as_mut().unwrap().modpack_path)
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text(crate::i18n::tr("editor.modpack_path_hint")),
         );
-        if ui.button("Browse…").clicked()
+        if ui.button(crate::i18n::tr("editor.browse")).clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Modrinth modpack", &["mrpack"])
+                .add_filter(crate::i18n::tr("editor.modpack_filter"), &["mrpack"])
                 .pick_file()
         {
             if let Some(flow) = &mut state.create_flow {
@@ -402,26 +414,17 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
     });
     if !current.is_empty() {
         let width = ui.available_width();
-        ui::truncated_label(
-            ui,
-            &current,
-            11.5,
-            false,
-            Some(theme::TEXT_MUTED),
-            width,
-        );
+        ui::truncated_label(ui, &current, 11.5, false, Some(theme::TEXT_MUTED), width);
     }
     ui.add_space(12.0);
     ui.label(
-        egui::RichText::new(
-            "The game version and mod loader will be read from the pack manifest. Mod files and client overrides will be imported.",
-        )
-        .weak()
-        .size(12.5),
+        egui::RichText::new(crate::i18n::tr("editor.modpack_manifest_note"))
+            .weak()
+            .size(12.5),
     );
     ui.add_space(14.0);
     ui.horizontal(|ui| {
-        if ui.button("Back").clicked() {
+        if ui.button(crate::i18n::tr("import.back")).clicked() {
             *back = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -429,21 +432,34 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
                 .create_flow
                 .as_ref()
                 .is_some_and(|flow| !flow.modpack_path.trim().is_empty());
-            if ui.add_enabled(selected, theme::primary_with_opacity("Continue", 1.0)).clicked() {
-                let path = state.create_flow.as_ref().unwrap().modpack_path.trim().to_owned();
+            if ui
+                .add_enabled(
+                    selected,
+                    theme::primary_with_opacity(&crate::i18n::tr("editor.continue"), 1.0),
+                )
+                .clicked()
+            {
+                let path = state
+                    .create_flow
+                    .as_ref()
+                    .unwrap()
+                    .modpack_path
+                    .trim()
+                    .to_owned();
                 let path = PathBuf::from(path);
                 if !path.is_file() {
-                    state.push_notice(crate::state::Notice::error(
-                        "Select an existing .mrpack file.".into(),
-                    ));
+                    state.push_notice(crate::state::Notice::error(crate::i18n::tr(
+                        "editor.modpack_invalid_file",
+                    )));
                     return;
                 }
                 state.editor.modpack_path = Some(path.clone());
                 if state.editor.draft.name.trim().is_empty() {
+                    let default_name = crate::i18n::tr("editor.modpack_default_name");
                     state.editor.draft.name = path
                         .file_stem()
                         .and_then(|name| name.to_str())
-                        .unwrap_or("Imported Modpack")
+                        .unwrap_or(default_name.as_str())
                         .to_owned();
                 }
                 if let Some(flow) = &mut state.create_flow {
@@ -456,14 +472,17 @@ fn draw_modpack_picker(ui: &mut egui::Ui, state: &mut State, back: &mut bool) {
 
 fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &mut bool) {
     let default_memory_mb = state.settings.default_memory_mb;
-    let Some(flow) = state.create_flow.as_mut() else { return };
+    let Some(flow) = state.create_flow.as_mut() else {
+        return;
+    };
     if let Some(error) = &flow.import_error {
         ui.colored_label(theme::WARNING, error);
     }
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("import.search_label"));
         ui.add(
-            egui::TextEdit::singleline(&mut flow.import_search).align(egui::Align2::LEFT_CENTER)
+            egui::TextEdit::singleline(&mut flow.import_search)
+                .align(egui::Align2::LEFT_CENTER)
                 .hint_text(crate::i18n::tr("import.search_hint"))
                 .desired_width(260.0),
         );
@@ -507,9 +526,9 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                     list.vertical_centered(|ui| {
                         ui.add_space(40.0);
                         ui.label(if flow.import_candidates.is_empty() {
-                            "No Prism Launcher or Modrinth App instances were found."
+                            crate::i18n::tr("editor.import_empty")
                         } else {
-                            "No instances match your search."
+                            crate::i18n::tr("editor.import_no_match")
                         });
                     });
                 }
@@ -523,7 +542,10 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                         egui::vec2(row_width, row_height),
                         egui::Sense::hover(),
                     );
-                    let hovered = list.ctx().pointer_latest_pos().is_some_and(|pos| rect.contains(pos));
+                    let hovered = list
+                        .ctx()
+                        .pointer_latest_pos()
+                        .is_some_and(|pos| rect.contains(pos));
                     list.painter().rect_filled(
                         rect,
                         egui::CornerRadius::same(8),
@@ -541,32 +563,49 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                             .max_rect(inner)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         |row| {
-                            let check_rect = row.allocate_exact_size(
-                                egui::vec2(20.0, 20.0),
-                                egui::Sense::hover(),
-                            ).0;
+                            let check_rect = row
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover())
+                                .0;
                             row.painter().rect_filled(
                                 check_rect,
                                 egui::CornerRadius::same(5),
-                                if selected { theme::accent() } else { theme::SURFACE_HI },
+                                if selected {
+                                    theme::accent()
+                                } else {
+                                    theme::SURFACE_HI
+                                },
                             );
                             row.painter().rect_stroke(
                                 check_rect,
                                 egui::CornerRadius::same(5),
-                                egui::Stroke::new(1.0, if selected { theme::accent() } else { theme::TEXT_MUTED }),
+                                egui::Stroke::new(
+                                    1.0,
+                                    if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    },
+                                ),
                                 egui::StrokeKind::Inside,
                             );
                             if selected {
                                 let a = check_rect.left_center() + egui::vec2(5.0, 0.0);
                                 let b = check_rect.center() + egui::vec2(-1.0, 4.0);
                                 let c = check_rect.right_center() + egui::vec2(-4.0, -5.0);
-                                row.painter().line_segment([a, b], egui::Stroke::new(2.0, egui::Color32::WHITE));
-                                row.painter().line_segment([b, c], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                                row.painter().line_segment(
+                                    [a, b],
+                                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                );
+                                row.painter().line_segment(
+                                    [b, c],
+                                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                );
                             }
                             row.add_space(8.0);
                             draw_external_import_icon(row, candidate.icon_path.as_deref(), 48.0);
                             row.add_space(10.0);
-                            let details_width = (inner.width() - 20.0 - 8.0 - 48.0 - 10.0 - 24.0).max(120.0);
+                            let details_width =
+                                (inner.width() - 20.0 - 8.0 - 48.0 - 10.0 - 24.0).max(120.0);
                             row.vertical(|details| {
                                 details.set_max_width(details_width);
                                 details.spacing_mut().item_spacing.y = 2.0;
@@ -581,12 +620,13 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
                                 );
                                 ui::truncated_label(
                                     details,
-                                    &format!(
-                                        "{} · Minecraft {} · {}",
-                                        candidate.platform,
-                                        candidate.game_version,
-                                        loader_description(&candidate.loader),
-                                    ),
+                                    &crate::i18n::tr("editor.import_meta")
+                                        .replace("{platform}", &candidate.platform)
+                                        .replace("{version}", &candidate.game_version)
+                                        .replace(
+                                            "{loader}",
+                                            &loader_description(&candidate.loader),
+                                        ),
                                     12.0,
                                     false,
                                     Some(theme::TEXT_MUTED),
@@ -629,15 +669,21 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
             *back = true;
         }
         ui.label(
-            egui::RichText::new(format!(
-                "{}: {selected_count}",
-                crate::i18n::tr("import.selected")
-            ))
+            egui::RichText::new(
+                crate::i18n::tr("editor.import_selected_count")
+                    .replace("{count}", &selected_count.to_string()),
+            )
             .weak(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can_import = selected_count > 0 && !flow.importing;
-            if ui.add_enabled(can_import, theme::primary_with_opacity(&crate::i18n::tr("import.import_selected"), 1.0)).clicked() {
+            if ui
+                .add_enabled(
+                    can_import,
+                    theme::primary_with_opacity(&crate::i18n::tr("import.import_selected"), 1.0),
+                )
+                .clicked()
+            {
                 let imports = flow
                     .import_candidates
                     .iter()
@@ -660,7 +706,7 @@ fn draw_import_picker(ui: &mut egui::Ui, state: &mut State, core: &Core, back: &
     if flow.importing {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Copying selected instances…");
+            ui.label(crate::i18n::tr("editor.import_copying"));
         });
     }
 }
@@ -673,7 +719,10 @@ fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) 
         path.hash(&mut hasher);
         size.to_bits().hash(&mut hasher);
         let id = egui::Id::unique(("external-import-icon", hasher.finish()));
-        if let Some(texture) = ui.ctx().data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        if let Some(texture) = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<egui::TextureHandle>(id))
+        {
             return Some(texture);
         }
         let bytes = std::fs::read(path).ok()?;
@@ -688,7 +737,9 @@ fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) 
             return None;
         }
         let side = decoded.width().min(decoded.height());
-        if side == 0 { return None; }
+        if side == 0 {
+            return None;
+        }
         let x = (decoded.width() - side) / 2;
         let y = (decoded.height() - side) / 2;
         let square = image::imageops::crop_imm(&decoded, x, y, side, side).to_image();
@@ -705,8 +756,20 @@ fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) 
         let radius = (width.min(height) as f32 * 0.22).max(1.0);
         for y in 0..height {
             for x in 0..width {
-                let nearest_x = if (x as f32) < radius { radius } else if (x as f32) > width as f32 - radius { width as f32 - radius } else { x as f32 };
-                let nearest_y = if (y as f32) < radius { radius } else if (y as f32) > height as f32 - radius { height as f32 - radius } else { y as f32 };
+                let nearest_x = if (x as f32) < radius {
+                    radius
+                } else if (x as f32) > width as f32 - radius {
+                    width as f32 - radius
+                } else {
+                    x as f32
+                };
+                let nearest_y = if (y as f32) < radius {
+                    radius
+                } else if (y as f32) > height as f32 - radius {
+                    height as f32 - radius
+                } else {
+                    y as f32
+                };
                 let dx = x as f32 - nearest_x;
                 let dy = y as f32 - nearest_y;
                 let distance = (dx * dx + dy * dy).sqrt();
@@ -726,7 +789,8 @@ fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) 
             color,
             egui::TextureOptions::LINEAR,
         );
-        ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
         Some(texture)
     });
 
@@ -744,7 +808,8 @@ fn draw_external_import_icon(ui: &mut egui::Ui, path: Option<&Path>, size: f32) 
             egui::StrokeKind::Inside,
         );
     } else {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(12), theme::SURFACE_HI);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(12), theme::SURFACE_HI);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -762,7 +827,6 @@ fn draw_custom_setup(
     loader_icons: &std::collections::HashMap<String, egui::TextureHandle>,
     back: &mut bool,
 ) {
-    let russian = state.settings.language == "ru";
     let is_horizon = state.editor.draft.loader.kind() == LoaderKind::Horizon;
     if is_horizon && state.editor.tab == EditorTab::Java {
         state.editor.tab = EditorTab::General;
@@ -770,11 +834,8 @@ fn draw_custom_setup(
     ui.horizontal(|tabs| {
         tabs.spacing_mut().item_spacing.x = 8.0;
         for (tab, label) in [
-            (
-                EditorTab::General,
-                if russian { "Основные" } else { "General" },
-            ),
-            (EditorTab::Java, "Java"),
+            (EditorTab::General, crate::i18n::tr("editor.tab_general")),
+            (EditorTab::Java, crate::i18n::tr("editor.tab_java")),
         ] {
             let disabled = tab == EditorTab::Java && is_horizon;
             let active = state.editor.tab == tab && !disabled;
@@ -797,12 +858,11 @@ fn draw_custom_setup(
                 .min_size(egui::vec2(104.0, 32.0)),
             );
             if disabled {
-                resp.on_disabled_hover_text(if russian {
-                    "Horizon написан на Rust и не использует Java"
-                } else {
-                    "Horizon is written in Rust and does not use Java"
-                });
-            } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                resp.on_disabled_hover_text(crate::i18n::tr("editor.tab_java_horizon_tooltip"));
+            } else if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 state.editor.tab = tab;
             }
         }
@@ -821,19 +881,25 @@ fn draw_custom_setup(
                     // the same width as the icon. The instance name stays to its right.
                     let icon_size = 84.0;
                     row.vertical(|icon_column| {
-                        crate::screens::instances::instance_tile(icon_column, icon_size, Some(draft));
+                        crate::screens::instances::instance_tile(
+                            icon_column,
+                            icon_size,
+                            Some(draft),
+                        );
                         let upload = icon_column.add_sized(
                             [icon_size, 28.0],
                             theme::soft(
-                                egui::RichText::new(if russian { "Загрузить" } else { "Upload" })
-                                    .size(11.5),
+                                egui::RichText::new(crate::i18n::tr("editor.upload")).size(11.5),
                             )
                             .truncate()
                             .corner_radius(egui::CornerRadius::same(theme::RADIUS_BADGE)),
                         );
                         if upload.clicked()
                             && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                .add_filter(
+                                    crate::i18n::tr("editor.images_filter"),
+                                    &["png", "jpg", "jpeg", "webp"],
+                                )
                                 .pick_file()
                         {
                             draft.icon_path = Some(path);
@@ -844,17 +910,21 @@ fn draw_custom_setup(
                                 .as_ref()
                                 .and_then(|path| path.file_name())
                                 .and_then(|name| name.to_str())
-                                .unwrap_or("Choose an instance icon"),
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| crate::i18n::tr("editor.choose_icon_tooltip")),
                         );
                     });
 
                     row.add_space(14.0);
                     row.vertical(|name_column| {
-                        name_column.label(egui::RichText::new("Name").strong());
+                        name_column.label(
+                            egui::RichText::new(crate::i18n::tr("game_content.name")).strong(),
+                        );
                         name_column.add_sized(
                             egui::vec2(220.0, 30.0),
-                            egui::TextEdit::singleline(&mut draft.name).align(egui::Align2::LEFT_CENTER)
-                                .hint_text("My Minecraft instance"),
+                            egui::TextEdit::singleline(&mut draft.name)
+                                .align(egui::Align2::LEFT_CENTER)
+                                .hint_text(crate::i18n::tr("editor.name_placeholder")),
                         );
                     });
                 });
@@ -862,13 +932,13 @@ fn draw_custom_setup(
                 let modpack_import = state.editor.modpack_path.is_some();
                 if modpack_import {
                     body.add_space(10.0);
-                    body.label(egui::RichText::new("Modpack settings").strong());
                     body.label(
-                        egui::RichText::new(
-                            "Minecraft version and loader are defined by the selected .mrpack archive.",
-                        )
-                        .weak()
-                        .size(12.5),
+                        egui::RichText::new(crate::i18n::tr("editor.modpack_settings")).strong(),
+                    );
+                    body.label(
+                        egui::RichText::new(crate::i18n::tr("editor.modpack_manifest_locked"))
+                            .weak()
+                            .size(12.5),
                     );
                 } else {
                     body.add_space(10.0);
@@ -891,7 +961,7 @@ fn draw_custom_setup(
 
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button("Back").clicked() {
+        if ui.button(crate::i18n::tr("import.back")).clicked() {
             if state.editor.modpack_path.is_some() {
                 state.editor.modpack_path = None;
                 if let Some(flow) = &mut state.create_flow {
@@ -901,34 +971,48 @@ fn draw_custom_setup(
                 *back = true;
             }
         }
-        if state.busy() && state.job.as_ref().is_some_and(|job| job.kind == stl_core::JobKind::ModpackInstall) {
+        if state.busy()
+            && state
+                .job
+                .as_ref()
+                .is_some_and(|job| job.kind == stl_core::JobKind::ModpackInstall)
+        {
             ui.spinner();
+            let installing_modpack = crate::i18n::tr("editor.installing_modpack");
             let stage = state
                 .job
                 .as_ref()
                 .map(|job| job.stage)
-                .unwrap_or("Installing modpack");
+                .unwrap_or(installing_modpack.as_str());
             let stage_width = (ui.available_width() - 170.0).max(100.0);
             ui::truncated_label(ui, stage, 14.0, false, None, stage_width);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if state.editor.draft.id.is_empty() { "Create instance" } else { "Save changes" };
-            let loader_kind = state.editor.draft.loader.kind();
-            let version_supported = if state.editor.modpack_path.is_some() || loader_kind == LoaderKind::Vanilla {
-                true
-            } else if let Some(Ok(supported)) = state.loader_game_versions.get(&loader_kind) {
-                !supported.is_empty()
-                    && supported
-                        .iter()
-                        .any(|v| v == state.editor.draft.version.trim())
+            let label = if state.editor.draft.id.is_empty() {
+                crate::i18n::tr("create.title")
             } else {
-                true
+                crate::i18n::tr("editor.save_changes")
             };
+            let loader_kind = state.editor.draft.loader.kind();
+            let version_supported =
+                if state.editor.modpack_path.is_some() || loader_kind == LoaderKind::Vanilla {
+                    true
+                } else if let Some(Ok(supported)) = state.loader_game_versions.get(&loader_kind) {
+                    !supported.is_empty()
+                        && supported
+                            .iter()
+                            .any(|v| v == state.editor.draft.version.trim())
+                } else {
+                    true
+                };
             let enabled = !state.busy()
                 && !state.editor.draft.name.trim().is_empty()
                 && (state.editor.modpack_path.is_some()
                     || (!state.editor.draft.version.trim().is_empty() && version_supported));
-            if ui.add_enabled(enabled, theme::primary_with_opacity(label, 1.0)).clicked() {
+            if ui
+                .add_enabled(enabled, theme::primary_with_opacity(&label, 1.0))
+                .clicked()
+            {
                 if let Some(archive) = state.editor.modpack_path.clone() {
                     core.send(Command::InstallMrpack {
                         archive,
@@ -943,7 +1027,6 @@ fn draw_custom_setup(
 }
 
 fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let ru = state.settings.language == "ru";
     let loader_kind = state.editor.draft.loader.kind();
     if loader_kind != LoaderKind::Vanilla
         && !state.loader_game_versions.contains_key(&loader_kind)
@@ -958,26 +1041,27 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     }
     if let Some(error) = state.versions_error.clone() {
         ui.colored_label(theme::ERROR, error);
-        if ui.button("Retry versions").clicked() {
+        if ui
+            .button(crate::i18n::tr("editor.retry_versions"))
+            .clicked()
+        {
             load_versions(state, core);
         }
     }
     if state.versions_offline {
-        ui.colored_label(theme::WARNING, "Offline: showing the saved version list.");
+        ui.colored_label(theme::WARNING, crate::i18n::tr("editor.versions_offline"));
     }
 
-    ui.label(egui::RichText::new(if ru { "Версия игры" } else { "Game version" }).strong());
-    if loader_kind != LoaderKind::Vanilla && state.loader_game_versions_loading.contains(&loader_kind) {
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.game_version")).strong());
+    if loader_kind != LoaderKind::Vanilla
+        && state.loader_game_versions_loading.contains(&loader_kind)
+    {
         ui.horizontal(|row| {
             row.spinner();
             row.label(
-                egui::RichText::new(if ru {
-                    "Проверка поддерживаемых версий для загрузчика…"
-                } else {
-                    "Checking supported Minecraft versions for this loader…"
-                })
-                .weak()
-                .size(11.5),
+                egui::RichText::new(crate::i18n::tr("editor.loader_versions_checking"))
+                    .weak()
+                    .size(11.5),
             );
         });
     }
@@ -985,13 +1069,9 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         ui.horizontal(|row| {
             row.colored_label(
                 theme::ERROR,
-                if ru {
-                    format!("Не удалось загрузить версии для загрузчика: {err}")
-                } else {
-                    format!("Could not fetch loader game versions: {err}")
-                },
+                crate::i18n::tr("editor.loader_versions_error").replace("{error}", &err),
             );
-            if row.button(if ru { "Повторить" } else { "Retry" }).clicked() {
+            if row.button(crate::i18n::tr("common.retry")).clicked() {
                 state.loader_game_versions.remove(&loader_kind);
                 state.loader_game_versions_loading.insert(loader_kind);
                 core.send(Command::LoadLoaderGameVersions(loader_kind));
@@ -1028,35 +1108,42 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 let text_width = (row.available_width() - arrow_width).max(50.0);
                 let response = row.add_sized(
                     egui::vec2(text_width, 36.0),
-                    egui::TextEdit::singleline(&mut state.editor.version_input).align(egui::Align2::LEFT_CENTER)
+                    egui::TextEdit::singleline(&mut state.editor.version_input)
+                        .align(egui::Align2::LEFT_CENTER)
                         .frame(egui::Frame::NONE)
                         // Explicit inner alignment keeps both the selected version and
                         // the placeholder centered vertically inside the 36px field.
                         .align(egui::Align2::LEFT_CENTER)
                         .margin(egui::vec2(0.0, 0.0))
                         .desired_width(text_width)
-                        .hint_text("Choose a Minecraft version…"),
+                        .hint_text(crate::i18n::tr("editor.version_hint")),
                 );
                 input_changed = response.changed();
                 input_gained_focus = response.gained_focus();
 
                 // Paint the chevron instead of relying on a font glyph. Some systems
                 // do not have this character and render it as a black square.
-                let (arrow_rect, arrow_response) = row.allocate_exact_size(
-                    egui::vec2(arrow_width, 36.0),
-                    egui::Sense::click(),
-                );
+                let (arrow_rect, arrow_response) =
+                    row.allocate_exact_size(egui::vec2(arrow_width, 36.0), egui::Sense::click());
                 let center = arrow_rect.center();
                 let stroke = egui::Stroke::new(1.6, theme::TEXT_MUTED);
-                let direction = if state.editor.version_picker_open { -1.0 } else { 1.0 };
+                let direction = if state.editor.version_picker_open {
+                    -1.0
+                } else {
+                    1.0
+                };
                 row.painter().line_segment(
-                    [egui::pos2(center.x - 4.0, center.y - direction * 1.5),
-                     egui::pos2(center.x, center.y + direction * 2.5)],
+                    [
+                        egui::pos2(center.x - 4.0, center.y - direction * 1.5),
+                        egui::pos2(center.x, center.y + direction * 2.5),
+                    ],
                     stroke,
                 );
                 row.painter().line_segment(
-                    [egui::pos2(center.x, center.y + direction * 2.5),
-                     egui::pos2(center.x + 4.0, center.y - direction * 1.5)],
+                    [
+                        egui::pos2(center.x, center.y + direction * 2.5),
+                        egui::pos2(center.x + 4.0, center.y - direction * 1.5),
+                    ],
                     stroke,
                 );
                 if arrow_response.clicked() {
@@ -1140,15 +1227,23 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         list.set_min_width(menu_width);
                         list.set_min_height(220.0);
                         if versions.is_empty() {
-                            list.label(egui::RichText::new("No matching versions").weak());
+                            list.label(
+                                egui::RichText::new(crate::i18n::tr("editor.no_matching_versions"))
+                                    .weak(),
+                            );
                         }
                         for (version_id, kind) in versions {
                             let is_selected = state.editor.draft.version == version_id;
                             let label = match kind {
                                 VersionKind::Release => version_id.clone(),
-                                VersionKind::Snapshot => format!("{version_id}  ·  snapshot"),
-                                VersionKind::OldBeta => format!("{version_id}  ·  old beta"),
-                                VersionKind::OldAlpha => format!("{version_id}  ·  old alpha"),
+                                VersionKind::Snapshot => crate::i18n::tr("editor.version_snapshot")
+                                    .replace("{name}", &version_id),
+                                VersionKind::OldBeta => crate::i18n::tr("editor.version_old_beta")
+                                    .replace("{name}", &version_id),
+                                VersionKind::OldAlpha => {
+                                    crate::i18n::tr("editor.version_old_alpha")
+                                        .replace("{name}", &version_id)
+                                }
                             };
                             if list.selectable_label(is_selected, label).clicked() {
                                 state.editor.draft.version = version_id.clone();
@@ -1161,7 +1256,10 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
 
                 if loader_kind != LoaderKind::Horizon {
                     menu.separator();
-                    menu.checkbox(&mut state.editor.snapshots, "Show snapshots");
+                    menu.checkbox(
+                        &mut state.editor.snapshots,
+                        crate::i18n::tr("editor.show_snapshots"),
+                    );
                 }
             });
     }
@@ -1175,23 +1273,13 @@ fn versions(ui: &mut egui::Ui, state: &mut State, core: &Core) {
             ui.horizontal_wrapped(|warn| {
                 warn.colored_label(
                     theme::WARNING,
-                    if ru {
-                        format!(
-                            "⚠ Версия Minecraft {current} не поддерживается выбранным загрузчиком."
-                        )
-                    } else {
-                        format!(
-                            "⚠ Minecraft {current} is not supported by the selected loader."
-                        )
-                    },
+                    crate::i18n::tr("editor.version_unsupported").replace("{version}", &current),
                 );
                 if let Some(first) = supported.first().cloned()
                     && warn
-                        .small_button(if ru {
-                            format!("Выбрать {first}")
-                        } else {
-                            format!("Use {first}")
-                        })
+                        .small_button(
+                            crate::i18n::tr("editor.use_version").replace("{name}", &first),
+                        )
                         .clicked()
                 {
                     state.editor.draft.version = first.clone();
@@ -1223,37 +1311,58 @@ fn draw_loader_picker(
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
     _core: &Core,
 ) {
-    let russian = state.settings.language == "ru";
     let current = state.editor.draft.loader.kind();
-    ui.label(egui::RichText::new(if russian { "Загрузчик" } else { "Loader" }).strong());
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.loader_label")).strong());
     ui.horizontal_wrapped(|row| {
         row.spacing_mut().item_spacing.x = 8.0;
         for (kind, name) in [
-            (LoaderKind::Vanilla, "Vanilla"),
-            (LoaderKind::Fabric, "Fabric"),
-            (LoaderKind::NeoForge, "NeoForge"),
-            (LoaderKind::Forge, "Forge"),
-            (LoaderKind::Horizon, "Horizon (Rust)"),
+            (
+                LoaderKind::Vanilla,
+                crate::i18n::tr("editor.loader_vanilla"),
+            ),
+            (LoaderKind::Fabric, crate::i18n::tr("editor.loader_fabric")),
+            (
+                LoaderKind::NeoForge,
+                crate::i18n::tr("editor.loader_neoforge"),
+            ),
+            (LoaderKind::Forge, crate::i18n::tr("editor.loader_forge")),
+            (
+                LoaderKind::Horizon,
+                crate::i18n::tr("editor.loader_horizon"),
+            ),
         ] {
-            draw_loader_choice(row, name, loader_brand_key(name), current == kind, icons, || {
-                state.editor.draft.loader = match kind {
-                    LoaderKind::Vanilla => Loader::Vanilla,
-                    LoaderKind::Fabric => Loader::Fabric { version: String::new() },
-                    LoaderKind::Forge => Loader::Forge { version: String::new() },
-                    LoaderKind::NeoForge => Loader::NeoForge { version: String::new() },
-                    LoaderKind::Horizon => Loader::Horizon,
-                };
-                if kind == LoaderKind::Horizon {
-                    state.editor.tab = EditorTab::General;
-                }
-                if kind != LoaderKind::Vanilla
-                    && !state.loader_game_versions.contains_key(&kind)
-                    && !state.loader_game_versions_loading.contains(&kind)
-                {
-                    state.loader_game_versions_loading.insert(kind);
-                    _core.send(Command::LoadLoaderGameVersions(kind));
-                }
-            });
+            draw_loader_choice(
+                row,
+                &name,
+                loader_brand_key(&name),
+                current == kind,
+                icons,
+                || {
+                    state.editor.draft.loader = match kind {
+                        LoaderKind::Vanilla => Loader::Vanilla,
+                        LoaderKind::Fabric => Loader::Fabric {
+                            version: String::new(),
+                        },
+                        LoaderKind::Forge => Loader::Forge {
+                            version: String::new(),
+                        },
+                        LoaderKind::NeoForge => Loader::NeoForge {
+                            version: String::new(),
+                        },
+                        LoaderKind::Horizon => Loader::Horizon,
+                    };
+                    if kind == LoaderKind::Horizon {
+                        state.editor.tab = EditorTab::General;
+                    }
+                    if kind != LoaderKind::Vanilla
+                        && !state.loader_game_versions.contains_key(&kind)
+                        && !state.loader_game_versions_loading.contains(&kind)
+                    {
+                        state.loader_game_versions_loading.insert(kind);
+                        _core.send(Command::LoadLoaderGameVersions(kind));
+                    }
+                },
+            );
         }
     });
     if current == LoaderKind::Horizon {
@@ -1266,23 +1375,15 @@ fn draw_loader_picker(
             .show(ui, |box_ui| {
                 box_ui.set_min_width(box_ui.available_width());
                 box_ui.label(
-                    egui::RichText::new(if russian {
-                        "Minecraft Horizon написан на Rust и запускается нативно без Java."
-                    } else {
-                        "Minecraft Horizon is written in Rust and runs natively without Java."
-                    })
-                    .size(12.5)
-                    .color(theme::accent()),
+                    egui::RichText::new(crate::i18n::tr("editor.horizon_note"))
+                        .size(12.5)
+                        .color(theme::accent()),
                 );
                 box_ui.add_space(4.0);
                 box_ui.label(
-                    egui::RichText::new(if russian {
-                        "Путь к бинарнику Horizon (необязательно — если пусто, скачается с GitHub автоматически):"
-                    } else {
-                        "Custom Horizon executable path (optional — leave empty to auto-download from GitHub):"
-                    })
-                    .weak()
-                    .size(11.5),
+                    egui::RichText::new(crate::i18n::tr("editor.horizon_path_label"))
+                        .weak()
+                        .size(11.5),
                 );
                 box_ui.add_space(4.0);
                 box_ui.horizontal(|row| {
@@ -1297,11 +1398,9 @@ fn draw_loader_picker(
                     if row
                         .add_sized(
                             [w, 32.0],
-                            egui::TextEdit::singleline(&mut path_buf).align(egui::Align2::LEFT_CENTER).hint_text(if russian {
-                                "Автоматически (horizon-rust/horizon)"
-                            } else {
-                                "Automatic (horizon-rust/horizon)"
-                            }),
+                            egui::TextEdit::singleline(&mut path_buf)
+                                .align(egui::Align2::LEFT_CENTER)
+                                .hint_text(crate::i18n::tr("editor.horizon_path_hint")),
                         )
                         .changed()
                     {
@@ -1311,9 +1410,7 @@ fn draw_loader_picker(
                             Some(PathBuf::from(path_buf.trim()))
                         };
                     }
-                    if row
-                        .button(if russian { "Обзор…" } else { "Browse…" })
-                        .clicked()
+                    if row.button(crate::i18n::tr("editor.browse")).clicked()
                         && let Some(path) = rfd::FileDialog::new().pick_file()
                     {
                         state.editor.draft.horizon_binary_path = Some(path);
@@ -1331,17 +1428,21 @@ fn draw_loader_choice(
     icons: &std::collections::HashMap<String, egui::TextureHandle>,
     on_click: impl FnOnce(),
 ) {
-    let label = egui::WidgetText::from(egui::RichText::new(name).strong().size(13.0))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            220.0,
-            egui::TextStyle::Button,
-        );
+    let label = egui::WidgetText::from(egui::RichText::new(name).strong().size(13.0)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        220.0,
+        egui::TextStyle::Button,
+    );
     let height = 34.0;
     let width = (20.0 + 17.0 + 8.0 + label.size().x).ceil();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let hover_t = theme::anim_bool(ui.ctx(), response.id.with("hover"), response.hovered(), 0.12);
+    let hover_t = theme::anim_bool(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        0.12,
+    );
     let base_fill = if selected {
         theme::accent().gamma_multiply(0.18)
     } else {
@@ -1386,54 +1487,77 @@ fn draw_loader_choice(
         label,
         text_color,
     );
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
         on_click();
     }
 }
 
 fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let kind = state.editor.draft.loader.kind();
-    if matches!(kind, LoaderKind::Vanilla | LoaderKind::Horizon) || state.editor.draft.version.is_empty() {
+    if matches!(kind, LoaderKind::Vanilla | LoaderKind::Horizon)
+        || state.editor.draft.version.is_empty()
+    {
         return;
     }
     let game_version = state.editor.draft.version.clone();
     let loader_version = match &mut state.editor.draft.loader {
-        Loader::Fabric { version } | Loader::Forge { version } | Loader::NeoForge { version } => version,
+        Loader::Fabric { version } | Loader::Forge { version } | Loader::NeoForge { version } => {
+            version
+        }
         Loader::Vanilla | Loader::Horizon => return,
     };
     let key = (kind, game_version.clone());
     match state.loaders.get(&key) {
         None => {
             state.loaders.insert(key, Err(String::new()));
-            core.send(Command::LoadLoaders { game_version, loader: kind });
+            core.send(Command::LoadLoaders {
+                game_version,
+                loader: kind,
+            });
         }
         Some(Err(error)) if error.is_empty() => {
             ui.horizontal(|row| {
                 row.spinner();
-                row.label(format!("Loading {kind:?} versions…"));
+                row.label(
+                    crate::i18n::tr("editor.loading_loader_versions")
+                        .replace("{loader}", &format!("{kind:?}")),
+                );
             });
         }
         Some(Err(error)) => {
             ui.colored_label(theme::ERROR, error);
-            if ui.button("Retry loader versions").clicked() {
+            if ui
+                .button(crate::i18n::tr("editor.retry_loader_versions"))
+                .clicked()
+            {
                 state.loaders.remove(&key);
             }
         }
         Some(Ok(list)) if list.is_empty() => {
-            ui.label(format!("{kind:?} does not support this Minecraft version."));
+            ui.label(
+                crate::i18n::tr("editor.loader_unsupported_version")
+                    .replace("{loader}", &format!("{kind:?}")),
+            );
         }
         Some(Ok(list)) => {
             if !list.iter().any(|item| item.version == *loader_version) {
-                let best = list.iter().find(|item| item.recommended).unwrap_or(&list[0]);
+                let best = list
+                    .iter()
+                    .find(|item| item.recommended)
+                    .unwrap_or(&list[0]);
                 *loader_version = best.version.clone();
             }
-            ui.label(egui::RichText::new("Loader version").strong());
+            ui.label(egui::RichText::new(crate::i18n::tr("editor.loader_version_label")).strong());
             let selected = list
                 .iter()
                 .find(|item| item.version == *loader_version)
                 .map(|item| {
                     if item.recommended {
-                        format!("{} · stable", item.version)
+                        crate::i18n::tr("editor.loader_version_stable")
+                            .replace("{name}", &item.version)
                     } else {
                         item.version.clone()
                     }
@@ -1446,7 +1570,8 @@ fn loader_version(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 .show_ui(ui, |menu| {
                     for item in list {
                         let label = if item.recommended {
-                            format!("{} · stable", item.version)
+                            crate::i18n::tr("editor.loader_version_stable")
+                                .replace("{name}", &item.version)
                         } else if let Some(channel) = &item.channel {
                             format!("{} · {channel}", item.version)
                         } else {
@@ -1471,10 +1596,8 @@ fn draw_instance_memory_slider(ui: &mut egui::Ui, value_mb: &mut u32, max_memory
     // Allocate the entire available content width instead of relying on the
     // default intrinsic width of egui::Slider (which can leave empty space).
     let width = ui.available_width().max(1.0);
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, 54.0),
-        egui::Sense::click_and_drag(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::click_and_drag());
 
     let track_left = rect.left() + 12.0;
     let track_right = (rect.right() - 12.0).max(track_left + 1.0);
@@ -1559,7 +1682,7 @@ fn memory_settings(ui: &mut egui::Ui, state: &mut State) {
     if state.editor.memory_input.is_empty() || state.editor.draft.memory_mb != previous_memory {
         state.editor.memory_input = state.editor.draft.memory_mb.to_string();
     }
-    ui.label(egui::RichText::new("Allocated RAM").strong());
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.allocated_ram")).strong());
     // Put the slider and exact MB input on one horizontal line. The slider is
     // slightly narrower to reserve a stable column for manual memory entry.
     ui.horizontal(|row| {
@@ -1592,12 +1715,16 @@ fn memory_settings(ui: &mut egui::Ui, state: &mut State) {
                     line.spacing_mut().item_spacing.x = 6.0;
                     let response = line.add_sized(
                         egui::vec2(92.0, 30.0),
-                        egui::TextEdit::singleline(&mut state.editor.memory_input).align(egui::Align2::LEFT_CENTER).hint_text("MB"),
+                        egui::TextEdit::singleline(&mut state.editor.memory_input)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .hint_text("MB"),
                     );
                     line.label(egui::RichText::new("MB").weak().small());
 
                     if response.changed() {
-                        let digits: String = state.editor.memory_input
+                        let digits: String = state
+                            .editor
+                            .memory_input
                             .chars()
                             .filter(char::is_ascii_digit)
                             .collect();
@@ -1616,47 +1743,31 @@ fn memory_settings(ui: &mut egui::Ui, state: &mut State) {
     });
 
     ui.label(
-        egui::RichText::new(format!(
-            "Maximum: {} MB ({} MB reserved for the system)",
-            max_memory,
-            2048,
-        ))
+        egui::RichText::new(
+            crate::i18n::tr("editor.max_memory_info")
+                .replace("{max}", &max_memory.to_string())
+                .replace("{reserved}", "2048"),
+        )
         .weak()
         .size(11.5),
     );
 }
 
 fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let russian = state.settings.language == "ru";
     let candidates = detected_java();
     let managed = core.installed_java_runtimes();
 
     ui.label(
-        egui::RichText::new(if russian {
-            "Значения, оставленные по умолчанию, берутся из Настройки → Лаунчер."
-        } else {
-            "Fields left on Default inherit values from Settings → Launcher."
-        })
-        .weak()
-        .size(12.0),
+        egui::RichText::new(crate::i18n::tr("editor.java_defaults_note"))
+            .weak()
+            .size(12.0),
     );
     ui.add_space(8.0);
 
     // 1. Java executable
-    ui.label(
-        egui::RichText::new(if russian {
-            "Java executable"
-        } else {
-            "Java executable"
-        })
-        .strong(),
-    );
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.java_executable")).strong());
     ui.horizontal(|row| {
-        let default_label = if russian {
-            "По умолчанию (из настроек)"
-        } else {
-            "Default (from launcher settings)"
-        };
+        let default_label = crate::i18n::tr("editor.java_default");
         let selected_text = state
             .editor
             .draft
@@ -1684,13 +1795,9 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 if !managed.is_empty() {
                     menu.separator();
                     menu.label(
-                        egui::RichText::new(if russian {
-                            "Скачанные рантаймы"
-                        } else {
-                            "Downloaded runtimes"
-                        })
-                        .weak()
-                        .small(),
+                        egui::RichText::new(crate::i18n::tr("editor.java_downloaded_runtimes"))
+                            .weak()
+                            .small(),
                     );
                     for (comp, path) in &managed {
                         if ui::selectable_truncated(
@@ -1708,13 +1815,9 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 if !candidates.is_empty() {
                     menu.separator();
                     menu.label(
-                        egui::RichText::new(if russian {
-                            "Системная Java"
-                        } else {
-                            "System Java"
-                        })
-                        .weak()
-                        .small(),
+                        egui::RichText::new(crate::i18n::tr("editor.java_system"))
+                            .weak()
+                            .small(),
                     );
                     for candidate in candidates {
                         let path = candidate.display().to_string();
@@ -1731,9 +1834,7 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                     }
                 }
             });
-        if row
-            .button(if russian { "Обзор…" } else { "Browse…" })
-            .clicked()
+        if row.button(crate::i18n::tr("editor.browse")).clicked()
             && let Some(path) = rfd::FileDialog::new().pick_file()
         {
             state.editor.draft.java_path = Some(path);
@@ -1743,19 +1844,9 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     ui.add_space(10.0);
 
     // 2. Virtual Machine (VM)
-    ui.label(
-        egui::RichText::new(if russian {
-            "Виртуальная машина (VM)"
-        } else {
-            "Virtual Machine (VM)"
-        })
-        .strong(),
-    );
-    let vm_default_label = if russian {
-        format!("По умолчанию ({})", state.settings.java_vm)
-    } else {
-        format!("Default ({})", state.settings.java_vm)
-    };
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.java_vm")).strong());
+    let vm_default_label =
+        crate::i18n::tr("editor.default_value").replace("{name}", &state.settings.java_vm);
     let vm_selected_label = match state.editor.draft.java_vm.as_deref() {
         Some("hotspot") => "HotSpot".to_owned(),
         Some("openj9") => "OpenJ9".to_owned(),
@@ -1804,7 +1895,8 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         .and_then(stl_core::infer_java_major_from_path)
         .or_else(|| {
             let s = state.settings.default_java_path.trim();
-            (!s.is_empty()).then(|| std::path::Path::new(s))
+            (!s.is_empty())
+                .then(|| std::path::Path::new(s))
                 .and_then(stl_core::infer_java_major_from_path)
         })
         .unwrap_or(state.settings.java_version);
@@ -1819,24 +1911,14 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let gc_compat =
         stl_core::check_gc_compatibility(&effective_gc, effective_java_ver, &effective_vm);
 
-    ui.label(
-        egui::RichText::new(if russian {
-            "Сборщик мусора (GC)"
-        } else {
-            "Garbage Collector (GC)"
-        })
-        .strong(),
-    );
-    let gc_default_label = if russian {
-        format!("По умолчанию ({})", state.settings.default_gc)
-    } else {
-        format!("Default ({})", state.settings.default_gc)
-    };
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.java_gc")).strong());
+    let gc_default_label =
+        crate::i18n::tr("editor.default_value").replace("{name}", &state.settings.default_gc);
     let gc_selected_label = match state.editor.draft.gc.as_deref() {
         Some(id) => stl_core::GC_OPTIONS
             .iter()
             .find(|(opt_id, _, _)| *opt_id == id)
-            .map(|(_, en, ru)| if russian { (*ru).to_owned() } else { (*en).to_owned() })
+            .map(|(opt_id, _, _)| crate::i18n::tr(gc_option_key(opt_id)))
             .unwrap_or_else(|| id.to_owned()),
         None => gc_default_label.clone(),
     };
@@ -1847,10 +1929,10 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         .show_ui(ui, |menu| {
             menu.selectable_value(&mut state.editor.draft.gc, None, gc_default_label);
             menu.separator();
-            for (id, en, ru) in stl_core::GC_OPTIONS {
+            for (id, _, _) in stl_core::GC_OPTIONS {
                 let compat =
                     stl_core::check_gc_compatibility(id, effective_java_ver, &effective_vm);
-                let label = if russian { *ru } else { *en };
+                let label = crate::i18n::tr(gc_option_key(id));
                 if let Err(reason) = compat {
                     menu.add_enabled_ui(false, |m| {
                         let _ = m
@@ -1868,11 +1950,12 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
         });
     if let Err(reason) = gc_compat {
         ui.label(
-            egui::RichText::new(if russian {
-                format!("⚠ Несовместимо с Java {effective_java_ver} ({effective_vm}): {reason}")
-            } else {
-                format!("⚠ Incompatible with Java {effective_java_ver} ({effective_vm}): {reason}")
-            })
+            egui::RichText::new(
+                crate::i18n::tr("editor.gc_incompatible")
+                    .replace("{version}", &effective_java_ver.to_string())
+                    .replace("{vm}", &effective_vm)
+                    .replace("{reason}", &reason),
+            )
             .color(theme::WARNING)
             .size(11.5),
         );
@@ -1881,14 +1964,7 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     ui.add_space(10.0);
 
     // 4. Runner / Wrapper command
-    ui.label(
-        egui::RichText::new(if russian {
-            "Раннер (Wrapper)"
-        } else {
-            "Runner / Wrapper"
-        })
-        .strong(),
-    );
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.java_runner")).strong());
     let mut wrapper_buf = state
         .editor
         .draft
@@ -1898,7 +1974,7 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     let wrapper_hint = if !state.settings.default_wrapper_command.trim().is_empty() {
         format!(
             "{}: {}",
-            if russian { "По умолчанию" } else { "Default" },
+            crate::i18n::tr("editor.default"),
             state.settings.default_wrapper_command.trim()
         )
     } else {
@@ -1906,7 +1982,8 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     };
     if ui
         .add(
-            egui::TextEdit::singleline(&mut wrapper_buf).align(egui::Align2::LEFT_CENTER)
+            egui::TextEdit::singleline(&mut wrapper_buf)
+                .align(egui::Align2::LEFT_CENTER)
                 .hint_text(wrapper_hint)
                 .desired_width(f32::INFINITY),
         )
@@ -1922,36 +1999,39 @@ fn java_settings(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     ui.add_space(10.0);
 
     // 5. Extra JVM arguments
-    ui.label(
-        egui::RichText::new(if russian {
-            "Дополнительные аргументы JVM"
-        } else {
-            "JVM arguments"
-        })
-        .strong(),
-    );
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.java_extra_args")).strong());
     ui.add(
-        egui::TextEdit::singleline(&mut state.editor.draft.jvm_args).align(egui::Align2::LEFT_CENTER)
+        egui::TextEdit::singleline(&mut state.editor.draft.jvm_args)
+            .align(egui::Align2::LEFT_CENTER)
             .hint_text("-Dsome.flag=true …")
             .desired_width(f32::INFINITY),
     );
 }
 
 fn window_settings(ui: &mut egui::Ui, state: &mut State) {
-    ui.label(egui::RichText::new("Game window").strong());
+    ui.label(egui::RichText::new(crate::i18n::tr("editor.game_window")).strong());
     ui.horizontal(|row| {
-        row.label("Resolution");
+        row.label(crate::i18n::tr("editor.resolution"));
         let width = row.add_sized(
             egui::vec2(90.0, 34.0),
-            egui::TextEdit::singleline(&mut state.editor.width_input).align(egui::Align2::LEFT_CENTER).hint_text("1280"),
+            egui::TextEdit::singleline(&mut state.editor.width_input)
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text("1280"),
         );
         row.label("×");
         let height = row.add_sized(
             egui::vec2(90.0, 34.0),
-            egui::TextEdit::singleline(&mut state.editor.height_input).align(egui::Align2::LEFT_CENTER).hint_text("720"),
+            egui::TextEdit::singleline(&mut state.editor.height_input)
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text("720"),
         );
         if width.changed() {
-            let digits: String = state.editor.width_input.chars().filter(char::is_ascii_digit).collect();
+            let digits: String = state
+                .editor
+                .width_input
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
             state.editor.width_input = digits;
         }
         if let Ok(value) = state.editor.width_input.parse::<u32>() {
@@ -1962,7 +2042,12 @@ fn window_settings(ui: &mut egui::Ui, state: &mut State) {
             }
         }
         if height.changed() {
-            let digits: String = state.editor.height_input.chars().filter(char::is_ascii_digit).collect();
+            let digits: String = state
+                .editor
+                .height_input
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
             state.editor.height_input = digits;
         }
         if let Ok(value) = state.editor.height_input.parse::<u32>() {
@@ -1972,7 +2057,10 @@ fn window_settings(ui: &mut egui::Ui, state: &mut State) {
                 state.editor.height_input = clamped.to_string();
             }
         }
-        row.checkbox(&mut state.editor.draft.fullscreen, "Fullscreen");
+        row.checkbox(
+            &mut state.editor.draft.fullscreen,
+            crate::i18n::tr("editor.fullscreen"),
+        );
     });
 }
 
@@ -1983,7 +2071,9 @@ pub(super) fn detected_java() -> &'static [PathBuf] {
         let mut seen = HashSet::new();
         let mut push_unique = |candidate: PathBuf| {
             if candidate.is_file() {
-                let identity = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+                let identity = candidate
+                    .canonicalize()
+                    .unwrap_or_else(|_| candidate.clone());
                 if seen.insert(identity) {
                     paths.push(candidate);
                 }
@@ -2010,11 +2100,7 @@ pub(super) fn detected_java() -> &'static [PathBuf] {
             for brew_root in ["/opt/homebrew/opt", "/usr/local/opt"] {
                 if let Ok(entries) = std::fs::read_dir(brew_root) {
                     for entry in entries.flatten() {
-                        if entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with("openjdk")
-                        {
+                        if entry.file_name().to_string_lossy().starts_with("openjdk") {
                             push_unique(entry.path().join("bin/java"));
                         }
                     }
@@ -2064,9 +2150,15 @@ fn detect_total_memory_mb() -> u32 {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = ProcessCommand::new("sysctl").args(["-n", "hw.memsize"]).output() {
+        if let Ok(output) = ProcessCommand::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
             if output.status.success() {
-                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>() {
+                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u64>()
+                {
                     return (bytes / 1024 / 1024).min(u32::MAX as u64) as u32;
                 }
             }
@@ -2118,6 +2210,20 @@ fn loader_brand_key(name: &str) -> &'static str {
         "NeoForge" => "neoforge",
         "Horizon (Rust)" => "horizon",
         _ => "",
+    }
+}
+
+fn gc_option_key(id: &str) -> &'static str {
+    match id {
+        "auto" => "editor.gc_auto",
+        "g1gc" => "editor.gc_g1gc",
+        "zgc" => "editor.gc_zgc",
+        "zgc_gen" => "editor.gc_zgc_gen",
+        "shenandoah" => "editor.gc_shenandoah",
+        "parallel" => "editor.gc_parallel",
+        "serial" => "editor.gc_serial",
+        "cms" => "editor.gc_cms",
+        _ => "editor.gc_auto",
     }
 }
 
@@ -2197,9 +2303,18 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
     #[cfg(target_os = "linux")]
     {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            roots.push((home.join(".local/share/PrismLauncher/instances"), "Prism Launcher"));
-            roots.push((home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"), "Prism Launcher"));
-            roots.push((home.join(".local/share/MultiMC/instances"), "Prism Launcher"));
+            roots.push((
+                home.join(".local/share/PrismLauncher/instances"),
+                "Prism Launcher",
+            ));
+            roots.push((
+                home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"),
+                "Prism Launcher",
+            ));
+            roots.push((
+                home.join(".local/share/MultiMC/instances"),
+                "Prism Launcher",
+            ));
             let data_dir = std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/share"));
@@ -2229,7 +2344,10 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            roots.push((home.join("Library/Application Support/PrismLauncher/instances"), "Prism Launcher"));
+            roots.push((
+                home.join("Library/Application Support/PrismLauncher/instances"),
+                "Prism Launcher",
+            ));
             let current = home.join("Library/Application Support/ModrinthApp");
             roots.push((current.join("profiles"), "Modrinth App"));
             modrinth_app_dirs.push(current);
@@ -2244,10 +2362,14 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
 
     // Prism and legacy Modrinth profiles store metadata beside the game folder.
     for (root, platform) in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let folder = entry.path();
-            if !folder.is_dir() { continue; }
+            if !folder.is_dir() {
+                continue;
+            }
             let parsed = if folder.join("mmc-pack.json").is_file() {
                 parse_prism_instance(&folder)
             } else if folder.join("profile.json").is_file() {
@@ -2255,9 +2377,13 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
             } else {
                 continue;
             };
-            let Some((name, version, loader)) = parsed else { continue };
+            let Some((name, version, loader)) = parsed else {
+                continue;
+            };
             let game_dir = detect_external_game_dir(&folder);
-            let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue };
+            let Ok(canonical_game_dir) = game_dir.canonicalize() else {
+                continue;
+            };
             // Modrinth keeps profile art in the application-wide app.db cache,
             // not necessarily inside profiles/<id>. Use the app-data directory
             // as the allowed root for Modrinth profiles so the validated icon
@@ -2269,8 +2395,12 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
             } else {
                 &folder
             };
-            let Ok(allowed_root) = profile_root.canonicalize() else { continue };
-            if !seen.insert(canonical_game_dir.clone()) { continue; }
+            let Ok(allowed_root) = profile_root.canonicalize() else {
+                continue;
+            };
+            if !seen.insert(canonical_game_dir.clone()) {
+                continue;
+            }
             let database_icon = if platform == "Modrinth App" {
                 lookup_modrinth_icon_for_profile(profile_root, &folder, &name)
             } else {
@@ -2297,7 +2427,9 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
     // Current Modrinth App builds keep profile metadata in app.db, not profile.json.
     // Open the database read-only; never change the user's launcher database.
     for app_dir in modrinth_app_dirs {
-        for (profile_path, name, game_version, loader, database_icon) in parse_modrinth_database(&app_dir) {
+        for (profile_path, name, game_version, loader, database_icon) in
+            parse_modrinth_database(&app_dir)
+        {
             let instance_root = if profile_path.is_absolute() {
                 profile_path
             } else {
@@ -2308,11 +2440,19 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
                     app_dir.join("profiles").join(profile_path)
                 }
             };
-            if !instance_root.is_dir() { continue; }
+            if !instance_root.is_dir() {
+                continue;
+            }
             let game_dir = detect_external_game_dir(&instance_root);
-            let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue; };
-            let Ok(allowed_root) = app_dir.canonicalize() else { continue; };
-            if !seen.insert(canonical_game_dir.clone()) { continue; }
+            let Ok(canonical_game_dir) = game_dir.canonicalize() else {
+                continue;
+            };
+            let Ok(allowed_root) = app_dir.canonicalize() else {
+                continue;
+            };
+            if !seen.insert(canonical_game_dir.clone()) {
+                continue;
+            }
             let icon_path = find_external_instance_icon(
                 &instance_root,
                 &game_dir,
@@ -2333,18 +2473,32 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
 
     if let Some(custom_dir) = std::env::var_os("MODRINTH_APP_DIR").map(PathBuf::from) {
         if custom_dir.is_dir() {
-            for (profile_path, name, game_version, loader, database_icon) in parse_modrinth_database(&custom_dir) {
+            for (profile_path, name, game_version, loader, database_icon) in
+                parse_modrinth_database(&custom_dir)
+            {
                 let instance_root = if profile_path.is_absolute() {
                     profile_path
                 } else {
                     let direct = custom_dir.join(&profile_path);
-                    if direct.is_dir() { direct } else { custom_dir.join("profiles").join(profile_path) }
+                    if direct.is_dir() {
+                        direct
+                    } else {
+                        custom_dir.join("profiles").join(profile_path)
+                    }
                 };
-                if !instance_root.is_dir() { continue; }
+                if !instance_root.is_dir() {
+                    continue;
+                }
                 let game_dir = detect_external_game_dir(&instance_root);
-                let Ok(canonical_game_dir) = game_dir.canonicalize() else { continue; };
-                let Ok(allowed_root) = custom_dir.canonicalize() else { continue; };
-                if !seen.insert(canonical_game_dir.clone()) { continue; }
+                let Ok(canonical_game_dir) = game_dir.canonicalize() else {
+                    continue;
+                };
+                let Ok(allowed_root) = custom_dir.canonicalize() else {
+                    continue;
+                };
+                if !seen.insert(canonical_game_dir.clone()) {
+                    continue;
+                }
                 let icon_path = find_external_instance_icon(
                     &instance_root,
                     &game_dir,
@@ -2364,16 +2518,18 @@ fn discover_external_instances() -> (Vec<ExternalInstanceCandidate>, Option<Stri
         }
     }
 
-    candidates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    candidates.sort_by_cached_key(|candidate| candidate.name.to_lowercase());
     let error = if candidates.is_empty() {
-        Some("No compatible instances found. Make sure Prism Launcher or Modrinth App is installed and the profiles are fully installed.".into())
+        Some(crate::i18n::tr("editor.no_compatible_instances"))
     } else {
         None
     };
     (candidates, error)
 }
 
-fn parse_modrinth_database(app_dir: &Path) -> Vec<(PathBuf, String, String, Loader, Option<PathBuf>)> {
+fn parse_modrinth_database(
+    app_dir: &Path,
+) -> Vec<(PathBuf, String, String, Loader, Option<PathBuf>)> {
     let database = app_dir.join("app.db");
     if !database.is_file() {
         return Vec::new();
@@ -2396,9 +2552,19 @@ fn parse_modrinth_database(app_dir: &Path) -> Vec<(PathBuf, String, String, Load
         None => return Vec::new(),
     };
     let required_instance = ["id", "path", "name", "applied_content_set_id"];
-    let required_content = ["id", "instance_id", "game_version", "loader", "loader_version"];
-    if !required_instance.iter().all(|column| instance_columns.contains(*column))
-        || !required_content.iter().all(|column| content_columns.contains(*column))
+    let required_content = [
+        "id",
+        "instance_id",
+        "game_version",
+        "loader",
+        "loader_version",
+    ];
+    if !required_instance
+        .iter()
+        .all(|column| instance_columns.contains(*column))
+        || !required_content
+            .iter()
+            .all(|column| content_columns.contains(*column))
     {
         return Vec::new();
     }
@@ -2429,7 +2595,9 @@ fn parse_modrinth_database(app_dir: &Path) -> Vec<(PathBuf, String, String, Load
     let raw_profiles = rows.flatten().collect::<Vec<_>>();
     let mut profiles = Vec::new();
     for (path, name, game, loader_name, loader_version) in raw_profiles {
-        let Some(game_version) = game.filter(|value| !value.trim().is_empty()) else { continue };
+        let Some(game_version) = game.filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
         let Some(loader) = parse_modrinth_loader(
             loader_name.as_deref().unwrap_or("vanilla"),
             loader_version.unwrap_or_default(),
@@ -2439,9 +2607,15 @@ fn parse_modrinth_database(app_dir: &Path) -> Vec<(PathBuf, String, String, Load
         // Recent Modrinth App builds store the profile artwork in app.db as
         // profiles.icon_path, usually under caches/icons. Read it without
         // modifying the database and validate the resulting path later.
-        let database_icon = lookup_modrinth_database_icon(&connection, &path, &name)
-            .map(PathBuf::from);
-        profiles.push((PathBuf::from(path), name, game_version, loader, database_icon));
+        let database_icon =
+            lookup_modrinth_database_icon(&connection, &path, &name).map(PathBuf::from);
+        profiles.push((
+            PathBuf::from(path),
+            name,
+            game_version,
+            loader,
+            database_icon,
+        ));
     }
     profiles
 }
@@ -2508,7 +2682,8 @@ fn lookup_modrinth_database_icon(
             let query = format!(
                 "SELECT {icon_column} FROM {table} WHERE {column} = ?1 AND {icon_column} IS NOT NULL AND TRIM({icon_column}) <> '' LIMIT 1"
             );
-            if let Ok(icon) = connection.query_row(&query, [&value], |row| row.get::<_, String>(0)) {
+            if let Ok(icon) = connection.query_row(&query, [&value], |row| row.get::<_, String>(0))
+            {
                 return Some(icon);
             }
         }
@@ -2543,26 +2718,25 @@ fn lookup_modrinth_instance_id(
 
 fn sqlite_table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>> {
     // `table` is always one of the two hard-coded identifiers above.
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})")).ok()?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(1)).ok()?;
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?;
     Some(rows.flatten().collect())
 }
 
 fn parse_modrinth_loader(name: &str, version: String) -> Option<Loader> {
-    let normalized = name.to_ascii_lowercase().replace('-', "").replace('_', "");
-    if normalized.contains("quilt") {
-        return None;
-    }
-    if normalized.contains("fabric") {
-        Some(Loader::Fabric { version })
-    } else if normalized.contains("neoforge") {
-        Some(Loader::NeoForge { version })
-    } else if normalized.contains("forge") {
-        Some(Loader::Forge { version })
-    } else if normalized.is_empty() || normalized.contains("vanilla") || normalized == "none" {
-        Some(Loader::Vanilla)
-    } else {
-        None
+    let normalized = name.to_ascii_lowercase().replace(['-', '_'], "");
+    match normalized.as_str() {
+        _ if normalized.contains("quilt") => None,
+        _ if normalized.contains("fabric") => Some(Loader::Fabric { version }),
+        _ if normalized.contains("neoforge") => Some(Loader::NeoForge { version }),
+        _ if normalized.contains("forge") => Some(Loader::Forge { version }),
+        "" | "none" => Some(Loader::Vanilla),
+        _ if normalized.contains("vanilla") => Some(Loader::Vanilla),
+        _ => None,
     }
 }
 
@@ -2570,9 +2744,17 @@ fn detect_external_game_dir(root: &Path) -> PathBuf {
     for name in ["minecraft", ".minecraft", "game", "content"] {
         let candidate = root.join(name);
         if candidate.is_dir()
-            && (["mods", "config", "resourcepacks", "shaderpacks", "datapacks", "saves", "options.txt"])
-                .iter()
-                .any(|child| candidate.join(child).exists())
+            && ([
+                "mods",
+                "config",
+                "resourcepacks",
+                "shaderpacks",
+                "datapacks",
+                "saves",
+                "options.txt",
+            ])
+            .iter()
+            .any(|child| candidate.join(child).exists())
         {
             return candidate;
         }
@@ -2592,7 +2774,9 @@ fn find_external_instance_icon(
     if let Some(icon) = database_icon {
         let icon_value = icon.to_string_lossy().trim().to_owned();
         let raw_path = if icon_value.starts_with("file://") {
-            reqwest::Url::parse(&icon_value).ok().and_then(|url| url.to_file_path().ok())
+            reqwest::Url::parse(&icon_value)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
         } else {
             Some(PathBuf::from(&icon_value))
         };
@@ -2613,7 +2797,9 @@ fn find_external_instance_icon(
                 candidates.push(allowed_root.join("cache").join("icons").join(file_name));
             }
             for candidate in candidates {
-                let Ok(canonical) = candidate.canonicalize() else { continue };
+                let Ok(canonical) = candidate.canonicalize() else {
+                    continue;
+                };
                 // App cache icons must resolve inside the selected Modrinth
                 // data directory. This also rejects stale absolute paths from
                 // another profile location unless the same file is present
@@ -2622,16 +2808,26 @@ fn find_external_instance_icon(
                 if !inside_app_root || !canonical.is_file() {
                     continue;
                 }
-                let Ok(metadata) = std::fs::metadata(&canonical) else { continue };
+                let Ok(metadata) = std::fs::metadata(&canonical) else {
+                    continue;
+                };
                 if metadata.len() == 0 || metadata.len() > 16 * 1024 * 1024 {
                     continue;
                 }
                 // Modrinth App versions have used both extension-bearing and
                 // extensionless cache names. Trust the file signature instead
                 // of requiring a particular suffix.
-                let Ok(bytes) = std::fs::read(&canonical) else { continue };
+                let Ok(bytes) = std::fs::read(&canonical) else {
+                    continue;
+                };
                 if image::guess_format(&bytes).is_ok_and(|format| {
-                    matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif)
+                    matches!(
+                        format,
+                        image::ImageFormat::Png
+                            | image::ImageFormat::Jpeg
+                            | image::ImageFormat::WebP
+                            | image::ImageFormat::Gif
+                    )
                 }) {
                     return Some(canonical);
                 }
@@ -2643,8 +2839,13 @@ fn find_external_instance_icon(
     // image files are imported; remote profile URLs are deliberately ignored.
     for base in [root, game_dir] {
         for file in [
-            "icon.png", "icon.jpg", "icon.jpeg", "icon.webp",
-            "instance.png", "instance.jpg", "pack.png",
+            "icon.png",
+            "icon.jpg",
+            "icon.jpeg",
+            "icon.webp",
+            "instance.png",
+            "instance.jpg",
+            "pack.png",
         ] {
             let candidate = base.join(file);
             if candidate.is_file()
@@ -2667,16 +2868,30 @@ fn find_external_instance_icon(
     // profile.json. Remote URLs and data URIs are ignored intentionally.
     if let Ok(bytes) = std::fs::read(root.join("profile.json"))
         && let Ok(profile) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(icon_value) = profile.get("icon").and_then(Value::as_str)
-            .or_else(|| profile.get("metadata").and_then(|metadata| metadata.get("icon")).and_then(Value::as_str))
-            .or_else(|| profile.get("metadata").and_then(|metadata| metadata.get("icon_path")).and_then(Value::as_str))
+        && let Some(icon_value) = profile
+            .get("icon")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                profile
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("icon"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                profile
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("icon_path"))
+                    .and_then(Value::as_str)
+            })
         && icon_value.len() <= 1024
         && !icon_value.starts_with("http://")
         && !icon_value.starts_with("https://")
         && !icon_value.starts_with("data:")
     {
         let raw = if icon_value.starts_with("file://") {
-            reqwest::Url::parse(icon_value).ok().and_then(|url| url.to_file_path().ok())
+            reqwest::Url::parse(icon_value)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
         } else {
             Some(PathBuf::from(icon_value))
         };
@@ -2692,17 +2907,29 @@ fn find_external_instance_icon(
                 candidates.push(allowed_root.join("caches").join("icons").join(file_name));
             }
             for candidate in candidates {
-                let Ok(canonical) = candidate.canonicalize() else { continue };
+                let Ok(canonical) = candidate.canonicalize() else {
+                    continue;
+                };
                 let inside_root = canonical.starts_with(allowed_root);
                 if !inside_root || !canonical.is_file() {
                     continue;
                 }
-                if !std::fs::metadata(&canonical).is_ok_and(|meta| meta.len() > 0 && meta.len() <= 16 * 1024 * 1024) {
+                if !std::fs::metadata(&canonical)
+                    .is_ok_and(|meta| meta.len() > 0 && meta.len() <= 16 * 1024 * 1024)
+                {
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(&canonical) else { continue };
+                let Ok(bytes) = std::fs::read(&canonical) else {
+                    continue;
+                };
                 if image::guess_format(&bytes).is_ok_and(|format| {
-                    matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif)
+                    matches!(
+                        format,
+                        image::ImageFormat::Png
+                            | image::ImageFormat::Jpeg
+                            | image::ImageFormat::WebP
+                            | image::ImageFormat::Gif
+                    )
                 }) {
                     return Some(canonical);
                 }
@@ -2717,14 +2944,22 @@ fn find_external_instance_icon(
             line.strip_prefix("iconKey=")
                 .or_else(|| line.strip_prefix("IconKey="))
                 .map(str::trim)
-                .filter(|value| !value.is_empty() && value.len() <= 96
-                    && value.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_".contains(ch)))
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 96
+                        && value
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || "-_".contains(ch))
+                })
         });
         if let Some(icon_key) = icon_key {
             for extension in ["png", "jpg", "jpeg", "webp"] {
-                let candidate = allowed_root.join("icons").join(format!("{icon_key}.{extension}"));
+                let candidate = allowed_root
+                    .join("icons")
+                    .join(format!("{icon_key}.{extension}"));
                 if candidate.is_file()
-                    && std::fs::metadata(&candidate).is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+                    && std::fs::metadata(&candidate)
+                        .is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
                 {
                     return candidate.canonicalize().ok();
                 }
@@ -2735,7 +2970,8 @@ fn find_external_instance_icon(
 }
 
 fn parse_prism_instance(root: &Path) -> Option<(String, String, Loader)> {
-    let pack: Value = serde_json::from_slice(&std::fs::read(root.join("mmc-pack.json")).ok()?).ok()?;
+    let pack: Value =
+        serde_json::from_slice(&std::fs::read(root.join("mmc-pack.json")).ok()?).ok()?;
     let components = pack.get("components")?.as_array()?;
     let mut game = String::new();
     let mut loader = Loader::Vanilla;
@@ -2745,22 +2981,44 @@ fn parse_prism_instance(root: &Path) -> Option<(String, String, Loader)> {
         let Some(uid) = component.get("uid").and_then(Value::as_str) else {
             continue;
         };
-        let version = component.get("version").and_then(Value::as_str).unwrap_or("");
+        let version = component
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match uid {
             "net.minecraft" => game = version.to_owned(),
-            "net.fabricmc.fabric-loader" => loader = Loader::Fabric { version: version.to_owned() },
-            "net.minecraftforge" => loader = Loader::Forge { version: version.to_owned() },
-            "net.neoforged" => loader = Loader::NeoForge { version: version.to_owned() },
+            "net.fabricmc.fabric-loader" => {
+                loader = Loader::Fabric {
+                    version: version.to_owned(),
+                }
+            }
+            "net.minecraftforge" => {
+                loader = Loader::Forge {
+                    version: version.to_owned(),
+                }
+            }
+            "net.neoforged" => {
+                loader = Loader::NeoForge {
+                    version: version.to_owned(),
+                }
+            }
             "org.quiltmc.quilt-loader" => return None,
             _ => {}
         }
     }
-    if game.is_empty() { return None; }
+    if game.is_empty() {
+        return None;
+    }
     let mut name = root.file_name()?.to_string_lossy().to_string();
     if let Ok(config) = std::fs::read_to_string(root.join("instance.cfg")) {
         for line in config.lines() {
-            if let Some(value) = line.strip_prefix("name=").or_else(|| line.strip_prefix("Name=")) {
-                if !value.trim().is_empty() { name = value.trim().to_owned(); }
+            if let Some(value) = line
+                .strip_prefix("name=")
+                .or_else(|| line.strip_prefix("Name="))
+            {
+                if !value.trim().is_empty() {
+                    name = value.trim().to_owned();
+                }
             }
         }
     }
@@ -2768,37 +3026,61 @@ fn parse_prism_instance(root: &Path) -> Option<(String, String, Loader)> {
 }
 
 fn parse_modrinth_profile(root: &Path) -> Option<(String, String, Loader)> {
-    let profile: Value = serde_json::from_slice(&std::fs::read(root.join("profile.json")).ok()?).ok()?;
-    let name = profile.get("name").and_then(Value::as_str)
+    let profile: Value =
+        serde_json::from_slice(&std::fs::read(root.join("profile.json")).ok()?).ok()?;
+    let default_name = crate::i18n::tr("editor.modrinth_instance_default");
+    let name = profile
+        .get("name")
+        .and_then(Value::as_str)
         .or_else(|| profile.get("title").and_then(Value::as_str))
-        .unwrap_or_else(|| root.file_name().and_then(|v| v.to_str()).unwrap_or("Modrinth instance"))
+        .unwrap_or_else(|| {
+            root.file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or(default_name.as_str())
+        })
         .to_owned();
-    let game = ["gameVersion", "game_version", "minecraftVersion", "minecraft_version"]
-        .iter()
-        .find_map(|key| profile.get(*key).and_then(Value::as_str))
-        .or_else(|| profile.get("game").and_then(|value| value.get("version")).and_then(Value::as_str))?
-        .to_owned();
+    let game = [
+        "gameVersion",
+        "game_version",
+        "minecraftVersion",
+        "minecraft_version",
+    ]
+    .iter()
+    .find_map(|key| profile.get(*key).and_then(Value::as_str))
+    .or_else(|| {
+        profile
+            .get("game")
+            .and_then(|value| value.get("version"))
+            .and_then(Value::as_str)
+    })?
+    .to_owned();
     let loader_value = profile.get("loader").cloned().unwrap_or(Value::Null);
-    let loader_name = loader_value.as_str()
+    let loader_name = loader_value
+        .as_str()
         .or_else(|| loader_value.get("type").and_then(Value::as_str))
         .or_else(|| loader_value.get("name").and_then(Value::as_str))
         .unwrap_or("vanilla")
         .to_lowercase();
-    let loader_version = loader_value.get("version").and_then(Value::as_str)
+    let loader_version = loader_value
+        .get("version")
+        .and_then(Value::as_str)
         .or_else(|| profile.get("loaderVersion").and_then(Value::as_str))
         .unwrap_or("")
         .to_owned();
     if loader_name.contains("quilt") {
         return None;
     }
-    let loader = if loader_name.contains("fabric") {
-        Loader::Fabric { version: loader_version }
-    } else if loader_name.contains("neoforge") {
-        Loader::NeoForge { version: loader_version }
-    } else if loader_name.contains("forge") {
-        Loader::Forge { version: loader_version }
-    } else {
-        Loader::Vanilla
+    let loader = match loader_name.as_str() {
+        _ if loader_name.contains("fabric") => Loader::Fabric {
+            version: loader_version,
+        },
+        _ if loader_name.contains("neoforge") => Loader::NeoForge {
+            version: loader_version,
+        },
+        _ if loader_name.contains("forge") => Loader::Forge {
+            version: loader_version,
+        },
+        _ => Loader::Vanilla,
     };
     Some((name, game, loader))
 }
@@ -2816,14 +3098,13 @@ fn loader_description(loader: &Loader) -> String {
 /// Legacy full-page fallback retained for old navigation states.
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.heading("Create instance");
-        ui.label("The instance editor is now displayed as a modal dialog.");
-        if ui.button("Open creator").clicked() {
+        ui.heading(crate::i18n::tr("create.title"));
+        ui.label(crate::i18n::tr("editor.fallback_desc"));
+        if ui.button(crate::i18n::tr("editor.open_creator")).clicked() {
             open_chooser(state, core);
         }
     });
 }
-
 
 #[cfg(test)]
 mod modrinth_import_tests {
@@ -2833,19 +3114,21 @@ mod modrinth_import_tests {
     #[test]
     fn looks_up_modrinth_profile_icon_by_name_and_path() {
         let connection = Connection::open_in_memory().expect("in-memory SQLite");
-        connection.execute_batch(
-            "CREATE TABLE profiles (name TEXT NOT NULL, path TEXT, icon_path TEXT);
+        connection
+            .execute_batch(
+                "CREATE TABLE profiles (name TEXT NOT NULL, path TEXT, icon_path TEXT);
              INSERT INTO profiles (name, path, icon_path) VALUES
              ('Fabulously Optimized', 'profiles/profile-1', '/app/caches/icons/test-icon');",
-        )
-        .expect("create profile schema");
+            )
+            .expect("create profile schema");
 
         assert_eq!(
             lookup_modrinth_database_icon(
                 &connection,
                 "profiles/profile-1",
                 "Fabulously Optimized",
-            ).as_deref(),
+            )
+            .as_deref(),
             Some("/app/caches/icons/test-icon"),
         );
     }
@@ -2865,11 +3148,11 @@ mod modrinth_import_tests {
                 &connection,
                 "profiles/profile-1",
                 "Fabulously Optimized",
-            ).as_deref(),
+            )
+            .as_deref(),
             Some("/app/caches/icons/test-icon"),
         );
     }
-
 
     #[test]
     fn legacy_modrinth_profile_import_finds_icon_in_app_cache() {
@@ -2893,27 +3176,30 @@ mod modrinth_import_tests {
         fs::write(&icon_file, b"\x89PNG\r\n\x1a\n").expect("write icon signature");
 
         let database = Connection::open(app_dir.join("app.db")).expect("open app db");
-        database.execute_batch(
-            "CREATE TABLE profiles (name TEXT, path TEXT, icon_path TEXT);
+        database
+            .execute_batch(
+                "CREATE TABLE profiles (name TEXT, path TEXT, icon_path TEXT);
              INSERT INTO profiles (name, path, icon_path) VALUES
              ('Fabulously Optimized', 'profiles/profile-1', 'caches/icons/profile-icon');",
-        ).expect("create profiles table");
+            )
+            .expect("create profiles table");
         drop(database);
 
-        let icon_from_db = lookup_modrinth_icon_for_profile(
-            &app_dir,
-            &profile_dir,
-            "Fabulously Optimized",
-        ).expect("database icon path");
+        let icon_from_db =
+            lookup_modrinth_icon_for_profile(&app_dir, &profile_dir, "Fabulously Optimized")
+                .expect("database icon path");
         let allowed_root = app_dir.canonicalize().expect("canonical app root");
         let imported_icon = find_external_instance_icon(
             &profile_dir,
             &profile_dir,
             &allowed_root,
             Some(&icon_from_db),
-        ).expect("cached Modrinth icon");
-        assert_eq!(imported_icon, icon_file.canonicalize().expect("canonical icon"));
+        )
+        .expect("cached Modrinth icon");
+        assert_eq!(
+            imported_icon,
+            icon_file.canonicalize().expect("canonical icon")
+        );
         let _ = fs::remove_dir_all(&temp_root);
     }
-
 }

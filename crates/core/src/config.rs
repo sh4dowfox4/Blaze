@@ -1,5 +1,5 @@
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use stl_auth::{AuthEndpoints, TokenStore};
 use stl_meta::{Endpoints, Platform};
 
@@ -23,6 +23,9 @@ pub struct Settings {
     /// Home screen instance layout: `list` or `tiles`.
     #[serde(default = "default_home_instance_view")]
     pub home_instance_view: String,
+    /// Launcher interface style: `blaze` (default) or `prism`.
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
     /// Optional default Java executable path. Empty means automatic Blaze-managed Java.
     #[serde(default)]
     pub default_java_path: String,
@@ -58,15 +61,36 @@ pub struct Settings {
     pub default_wrapper_command: String,
 }
 
-fn default_memory_mb() -> u32 { 4096 }
-fn default_accent_color() -> [u8; 3] { [255, 146, 36] }
-fn default_home_instance_view() -> String { "list".into() }
-fn default_animations_enabled() -> bool { true }
-fn default_background_dim() -> f32 { 0.45 }
-fn default_java_distribution() -> String { "mojang".into() }
-fn default_java_version() -> u8 { 21 }
-fn default_java_vm() -> String { "hotspot".into() }
-fn default_gc() -> String { "auto".into() }
+fn default_memory_mb() -> u32 {
+    4096
+}
+fn default_accent_color() -> [u8; 3] {
+    [255, 146, 36]
+}
+fn default_home_instance_view() -> String {
+    "list".into()
+}
+fn default_ui_style() -> String {
+    "blaze".into()
+}
+fn default_animations_enabled() -> bool {
+    true
+}
+fn default_background_dim() -> f32 {
+    0.45
+}
+fn default_java_distribution() -> String {
+    "mojang".into()
+}
+fn default_java_version() -> u8 {
+    21
+}
+fn default_java_vm() -> String {
+    "hotspot".into()
+}
+fn default_gc() -> String {
+    "auto".into()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -78,6 +102,7 @@ impl Default for Settings {
             accent_color: default_accent_color(),
             instances_directory: String::new(),
             home_instance_view: default_home_instance_view(),
+            ui_style: default_ui_style(),
             default_java_path: String::new(),
             animations_enabled: default_animations_enabled(),
             offline_username: String::new(),
@@ -117,7 +142,6 @@ impl Config {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::Settings;
@@ -130,5 +154,6 @@ mod tests {
         .expect("older settings should still deserialize");
 
         assert_eq!(settings.home_instance_view, "list");
+        assert_eq!(settings.ui_style, "blaze");
     }
 }

@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -18,13 +18,31 @@ use crate::state::{Screen, State};
 // mark is hosted by a community download page because the official site does
 // not expose a documented standalone PNG logo URL.
 const LOADER_BRAND_ASSETS: [(&str, &str); 7] = [
-    ("loader:fabric", "https://raw.githubusercontent.com/FabricMC/fabric-loader/master/src/main/resources/assets/fabricloader/icon.png"),
-    ("loader:forge", "https://files.minecraftforge.net/static/images/apple-touch-icon.png"),
-    ("loader:neoforge", "https://raw.githubusercontent.com/neoforged/.github/main/art/neoforged_icon_16x16.png"),
-    ("loader:iris", "https://cdn.modrinth.com/data/YL57xq9U/18d0e7f076d3d6ed5bedd472b853909aac5da202_96.webp"),
-    ("loader:canvas", "https://cdn.modrinth.com/data/VOYxIjFI/6b2600c2673867207b38594a8b1e88989b284792_96.webp"),
+    (
+        "loader:fabric",
+        "https://raw.githubusercontent.com/FabricMC/fabric-loader/master/src/main/resources/assets/fabricloader/icon.png",
+    ),
+    (
+        "loader:forge",
+        "https://files.minecraftforge.net/static/images/apple-touch-icon.png",
+    ),
+    (
+        "loader:neoforge",
+        "https://raw.githubusercontent.com/neoforged/.github/main/art/neoforged_icon_16x16.png",
+    ),
+    (
+        "loader:iris",
+        "https://cdn.modrinth.com/data/YL57xq9U/18d0e7f076d3d6ed5bedd472b853909aac5da202_96.webp",
+    ),
+    (
+        "loader:canvas",
+        "https://cdn.modrinth.com/data/VOYxIjFI/6b2600c2673867207b38594a8b1e88989b284792_96.webp",
+    ),
     ("loader:optifine", "https://mine-go.com/optifine/icon.png"),
-    ("loader:minecraft", "https://blockrender.dev/render/block/grass_block.png?size=128"),
+    (
+        "loader:minecraft",
+        "https://blockrender.dev/render/block/grass_block.png?size=128",
+    ),
 ];
 
 const MAX_ANIMATED_CATALOG_IMAGES: usize = 3;
@@ -83,11 +101,13 @@ impl CatalogImageCache {
         self.animated.clear();
         self.textures.retain(|key, _| !key.starts_with("gallery:"));
         self.requested.retain(|key| !key.starts_with("gallery:"));
-        self.retry_after.retain(|key, _| !key.starts_with("gallery:"));
+        self.retry_after
+            .retain(|key, _| !key.starts_with("gallery:"));
     }
 
     fn refresh_description_cache(&mut self, state: &State) {
-        let Some(project) = state.catalog_selected_project.clone() else {
+        // Borrow the project instead of cloning it on every repaint.
+        let Some(project) = state.catalog_selected_project.as_ref() else {
             if self.description_cache_key.take().is_some() {
                 self.clear_gallery();
             }
@@ -132,31 +152,31 @@ impl CatalogImageCache {
         }
 
         let blocks = screens::content::parse_description_blocks(body, project.provider);
-        let mut seen = HashSet::new();
-        let image_urls = blocks
-            .iter()
-            .filter_map(|block| match block {
-                screens::content::DescriptionBlock::Image(url) if seen.insert(url.clone()) => {
-                    Some(url.clone())
-                }
-                screens::content::DescriptionBlock::ImageLink { image_url, .. }
-                    if seen.insert(image_url.clone()) =>
-                {
-                    Some(image_url.clone())
-                }
-                screens::content::DescriptionBlock::BadgeImage { image_url, .. }
-                    if !is_svg_image_path(image_url) && seen.insert(image_url.clone()) =>
-                {
-                    Some(image_url.clone())
-                }
-                screens::content::DescriptionBlock::BadgeLink { image_url, .. }
-                    if !is_svg_image_path(image_url) && seen.insert(image_url.clone()) =>
-                {
-                    Some(image_url.clone())
-                }
-                _ => None,
-            })
-            .collect();
+        // Borrowed keys avoid cloning every URL into the deduplication set.
+        let mut seen: HashSet<&str> = HashSet::with_capacity(blocks.len());
+        let mut image_urls = Vec::with_capacity(blocks.len());
+        image_urls.extend(blocks.iter().filter_map(|block| match block {
+            screens::content::DescriptionBlock::Image(url) if seen.insert(url.as_str()) => {
+                Some(url.clone())
+            }
+            screens::content::DescriptionBlock::ImageLink { image_url, .. }
+                if seen.insert(image_url.as_str()) =>
+            {
+                Some(image_url.clone())
+            }
+            screens::content::DescriptionBlock::BadgeImage { image_url, .. }
+                if !is_svg_image_path(image_url) && seen.insert(image_url.as_str()) =>
+            {
+                Some(image_url.clone())
+            }
+            screens::content::DescriptionBlock::BadgeLink { image_url, .. }
+                if !is_svg_image_path(image_url) && seen.insert(image_url.as_str()) =>
+            {
+                Some(image_url.clone())
+            }
+            _ => None,
+        }));
+        drop(seen);
         self.description_cache_key = Some(cache_key);
         self.description_blocks = blocks;
         self.description_image_urls = image_urls;
@@ -202,12 +222,14 @@ impl CatalogImageCache {
             }
         }
 
-        let mut active_card_keys = HashSet::new();
+        let mut active_card_keys = HashSet::with_capacity(state.catalog_results.len());
         for project in &state.catalog_results {
             let key = format!("{}:{}", project.provider.as_str(), project.project_id);
-            active_card_keys.insert(key.clone());
             if let Some(url) = project.icon_url.as_ref() {
+                active_card_keys.insert(key.clone());
                 assets.push((key, url.clone()));
+            } else {
+                active_card_keys.insert(key);
             }
         }
 
@@ -263,14 +285,13 @@ impl CatalogImageCache {
                         return Err("image redirected to an untrusted host".into());
                     }
                     const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-                    if response
-                        .content_length()
-                        .is_some_and(|length| length > MAX_IMAGE_BYTES)
-                    {
+                    let content_length = response.content_length().unwrap_or(0);
+                    if content_length > MAX_IMAGE_BYTES {
                         return Err("image is too large".into());
                     }
                     let mut limited = response.take(MAX_IMAGE_BYTES + 1);
-                    let mut bytes = Vec::new();
+                    let mut bytes =
+                        Vec::with_capacity(content_length.min(MAX_IMAGE_BYTES) as usize);
                     limited
                         .read_to_end(&mut bytes)
                         .map_err(|error| error.to_string())?;
@@ -298,7 +319,11 @@ impl CatalogImageCache {
             self.inflight.remove(&id);
             if id.starts_with("gallery:") {
                 let active_prefix = state.catalog_selected_project.as_ref().map(|project| {
-                    format!("gallery:{}:{}:", project.provider.as_str(), project.project_id)
+                    format!(
+                        "gallery:{}:{}:",
+                        project.provider.as_str(),
+                        project.project_id
+                    )
                 });
                 if !active_prefix
                     .as_ref()
@@ -581,6 +606,8 @@ pub(crate) fn catalog_image_url_allowed(url: &str) -> bool {
     };
     host == "cdn.modrinth.com"
         || host.ends_with(".modrinth.com")
+        || host == "api.stserver.ru"
+        || host == "horizon-rust.github.io"
         || host == "forgecdn.net"
         || host.ends_with(".forgecdn.net")
         || host == "curseforge.com"
@@ -630,8 +657,8 @@ pub(crate) fn round_icon_corners(image: &mut image::RgbaImage) {
             let py = y as f32 + 0.5;
             let cx = px.clamp(radius, width - radius);
             let cy = py.clamp(radius, height - radius);
-            let in_corner = (px < radius || px > width - radius)
-                && (py < radius || py > height - radius);
+            let in_corner =
+                (px < radius || px > width - radius) && (py < radius || py > height - radius);
 
             if in_corner {
                 let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
@@ -659,7 +686,10 @@ mod tests {
             catalog_project_key_from_description_cache_key("curseforge:123456:0x7ffd5678:2048"),
             Some("curseforge:123456".to_owned()),
         );
-        assert_eq!(catalog_project_key_from_description_cache_key("broken"), None);
+        assert_eq!(
+            catalog_project_key_from_description_cache_key("broken"),
+            None
+        );
     }
 
     #[test]
@@ -684,8 +714,12 @@ mod tests {
 
     #[test]
     fn svg_image_paths_are_detected_with_query_and_fragment() {
-        assert!(is_svg_image_path("https://img.shields.io/badge/a-b.svg?style=flat"));
+        assert!(is_svg_image_path(
+            "https://img.shields.io/badge/a-b.svg?style=flat"
+        ));
         assert!(is_svg_image_path("https://example.com/icon.SVGZ#top"));
-        assert!(!is_svg_image_path("https://cdn.modrinth.com/data/x/icon.png?v=1"));
+        assert!(!is_svg_image_path(
+            "https://cdn.modrinth.com/data/x/icon.png?v=1"
+        ));
     }
 }

@@ -5,7 +5,6 @@ use crate::state::{Account, State};
 use crate::theme;
 
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let russian = state.settings.language == "ru";
     let top_space = ((ui.available_height() - 360.0) * 0.32).max(24.0);
     ui.add_space(top_space);
 
@@ -29,13 +28,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             .color(egui::Color32::WHITE),
                     );
                     ui.label(
-                        RichText::new(if russian {
-                            "Вход в аккаунт Minecraft"
-                        } else {
-                            "Sign in to Minecraft"
-                        })
-                        .weak()
-                        .size(13.0),
+                        RichText::new(crate::i18n::tr("signin.subtitle"))
+                            .weak()
+                            .size(13.0),
                     );
 
                     if matches!(state.account, Account::SignedOut) {
@@ -45,11 +40,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             let msa_active = !state.sign_in_mode_offline;
                             if mode_pill(
                                 tabs,
-                                if russian {
-                                    "Лицензия (Microsoft)"
-                                } else {
-                                    "Microsoft Account"
-                                },
+                                &crate::i18n::tr("signin.microsoft_account"),
                                 msa_active,
                                 pill_w,
                             )
@@ -60,11 +51,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             }
                             if mode_pill(
                                 tabs,
-                                if russian {
-                                    "По нику (Оффлайн)"
-                                } else {
-                                    "Offline Nickname"
-                                },
+                                &crate::i18n::tr("signin.offline_nickname"),
                                 !msa_active,
                                 pill_w,
                             )
@@ -81,27 +68,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         Account::Checking => {
                             ui.add_space(8.0);
                             ui.spinner();
-                            ui.label(if russian {
-                                "Проверка аккаунта…"
-                            } else {
-                                "Checking your account…"
-                            });
+                            ui.label(crate::i18n::tr("signin.checking"));
                         }
                         Account::SignedOut => {
                             if state.sign_in_mode_offline {
                                 ui.label(
-                                    RichText::new(if russian {
-                                        "Введите ник (3–16 латинских букв, цифр или «_»):"
-                                    } else {
-                                        "Enter a nickname (3–16 letters, digits or '_'):"
-                                    })
-                                    .size(12.5)
-                                    .color(theme::TEXT_MUTED),
+                                    RichText::new(crate::i18n::tr("signin.offline_nick_label"))
+                                        .size(12.5)
+                                        .color(theme::TEXT_MUTED),
                                 );
                                 ui.add_sized(
                                     [ui.available_width().min(280.0), 36.0],
-                                    egui::TextEdit::singleline(&mut state.offline_nick_input).align(egui::Align2::LEFT_CENTER)
-                                        .hint_text("Steve")
+                                    egui::TextEdit::singleline(&mut state.offline_nick_input)
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .hint_text(crate::i18n::tr("signin.nick_hint"))
                                         .align(egui::Align2::CENTER_CENTER),
                                 );
                                 if let Some(error) = &state.sign_in_error {
@@ -111,11 +91,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                                 if ui
                                     .add_enabled(
                                         !nick.is_empty(),
-                                        theme::primary(if russian {
-                                            "Войти по нику"
-                                        } else {
-                                            "Continue offline"
-                                        }),
+                                        theme::primary(&crate::i18n::tr("signin.continue_offline")),
                                     )
                                     .clicked()
                                 {
@@ -124,25 +100,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                                 }
                             } else {
                                 ui.label(
-                                    RichText::new(if russian {
-                                        "Войдите с аккаунтом Microsoft, на котором куплен Minecraft: Java Edition."
-                                    } else {
-                                        "Sign in with the Microsoft account that owns Minecraft: Java Edition."
-                                    })
-                                    .size(12.5)
-                                    .color(theme::TEXT_MUTED),
+                                    RichText::new(crate::i18n::tr("signin.microsoft_desc"))
+                                        .size(12.5)
+                                        .color(theme::TEXT_MUTED),
                                 );
                                 if let Some(error) = &state.sign_in_error {
                                     ui.colored_label(theme::ERROR, error);
                                 }
                                 let label = if state.sign_in_error.is_some() {
-                                    if russian { "Попробовать снова" } else { "Try again" }
-                                } else if russian {
-                                    "Войти через Microsoft"
+                                    crate::i18n::tr("common.retry")
                                 } else {
-                                    "Sign in with Microsoft"
+                                    crate::i18n::tr("signin.sign_in_with_microsoft")
                                 };
-                                if ui.add(theme::primary(label)).clicked() {
+                                if ui.add(theme::primary(&label)).clicked() {
                                     state.sign_in_error = None;
                                     state.account = Account::Requesting;
                                     core.send(Command::SignIn);
@@ -153,16 +123,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             ui.add_space(6.0);
                             ui.spinner();
                             ui.label(
-                                RichText::new(if russian {
-                                    "Запрос кода авторизации…"
-                                } else {
-                                    "Requesting sign-in code…"
-                                })
-                                .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                                RichText::new(crate::i18n::tr("signin.requesting"))
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
                             );
                             if ui
-                                .add(theme::neutral(if russian { "Отмена" } else { "Cancel" }))
+                                .add(theme::neutral(crate::i18n::tr("common.cancel")))
                                 .clicked()
                             {
                                 core.send(Command::CancelSignIn);
@@ -171,13 +137,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         }
                         Account::Waiting { code, url } => {
                             ui.label(
-                                RichText::new(if russian {
-                                    "Введите этот код на странице Microsoft:"
-                                } else {
-                                    "Enter this code on the Microsoft sign-in page:"
-                                })
-                                .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                                RichText::new(crate::i18n::tr("signin.waiting_code"))
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
                             );
                             egui::Frame::new()
                                 .fill(theme::BG)
@@ -201,13 +163,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                                 btns.add_space(((btns.available_width() - w) * 0.5).max(0.0));
                                 if btns
                                     .add(
-                                        theme::neutral(if russian {
-                                            "Копировать код"
-                                        } else {
-                                            "Copy Code"
-                                        })
-                                        .corner_radius(egui::CornerRadius::same(8))
-                                        .min_size(egui::vec2(150.0, 32.0)),
+                                        theme::neutral(crate::i18n::tr("signin.copy_code"))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .min_size(egui::vec2(150.0, 32.0)),
                                     )
                                     .clicked()
                                 {
@@ -215,30 +173,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                                 }
                                 if btns
                                     .add(
-                                        theme::neutral(if russian {
-                                            "Копировать URL"
-                                        } else {
-                                            "Copy Link"
-                                        })
-                                        .corner_radius(egui::CornerRadius::same(8))
-                                        .min_size(egui::vec2(150.0, 32.0)),
+                                        theme::neutral(crate::i18n::tr("signin.copy_link"))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .min_size(egui::vec2(150.0, 32.0)),
                                     )
                                     .clicked()
                                 {
                                     btns.ctx().copy_text(url.clone());
                                 }
                             });
-                            ui.hyperlink_to(
-                                if russian {
-                                    "Открыть страницу входа Microsoft"
-                                } else {
-                                    "Open Microsoft sign-in page"
-                                },
-                                url,
-                            );
+                            ui.hyperlink_to(crate::i18n::tr("signin.open_microsoft_page"), url);
                             ui.spinner();
                             if ui
-                                .add(theme::neutral(if russian { "Отмена" } else { "Cancel" }))
+                                .add(theme::neutral(crate::i18n::tr("common.cancel")))
                                 .clicked()
                             {
                                 core.send(Command::CancelSignIn);
@@ -246,14 +193,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             }
                         }
                         Account::SignedIn { name, .. } => {
-                            ui.label(if russian {
-                                format!("Вход выполнен (Microsoft): {name}")
-                            } else {
-                                format!("Signed in as {name} (Microsoft).")
-                            });
+                            ui.label(
+                                crate::i18n::tr("signin.signed_in_ms").replace("{name}", name),
+                            );
                             if ui
                                 .add(theme::danger_soft(
-                                    RichText::new(if russian { "Выйти" } else { "Sign out" })
+                                    RichText::new(crate::i18n::tr("signin.sign_out"))
                                         .color(theme::ERROR),
                                 ))
                                 .clicked()
@@ -262,14 +207,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                             }
                         }
                         Account::Offline { name, .. } => {
-                            ui.label(if russian {
-                                format!("Оффлайн-аккаунт: {name}")
-                            } else {
-                                format!("Offline account: {name}")
-                            });
+                            ui.label(
+                                crate::i18n::tr("signin.offline_account").replace("{name}", name),
+                            );
                             if ui
                                 .add(theme::danger_soft(
-                                    RichText::new(if russian { "Выйти" } else { "Sign out" })
+                                    RichText::new(crate::i18n::tr("signin.sign_out"))
                                         .color(theme::ERROR),
                                 ))
                                 .clicked()

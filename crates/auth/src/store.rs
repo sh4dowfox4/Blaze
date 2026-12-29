@@ -16,14 +16,12 @@ pub enum TokenStore {
     None,
 }
 
-/// Keyring backends block, and some start their own executor, so they get a
-/// plain thread.
+/// Keyring backends block, so run them on tokio's blocking pool instead of
+/// spawning a fresh OS thread for every call.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || sender.send(work()));
-    receiver
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| anyhow!("keyring access failed"))?
 }
@@ -33,7 +31,7 @@ fn entry_for(service: &str, index: usize) -> keyring::Result<Entry> {
 }
 
 fn load_from(service: &str) -> Result<Option<String>> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(CHUNK);
     for index in 0..MAX_CHUNKS {
         match entry_for(service, index)?.get_secret() {
             Ok(part) => bytes.extend(part),

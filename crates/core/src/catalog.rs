@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Url};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::layout::Layout;
@@ -15,11 +16,19 @@ const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 /// This endpoint is a reverse proxy: the CurseForge API key must only live on
 /// api.stserver.ru, never in the launcher.
 pub const CURSEFORGE_PROXY_API: &str = "https://api.stserver.ru/v1";
+/// Origin of the Blaze launcher API (`api.stserver.ru`).
+pub const LAUNCHER_API_ORIGIN: &str = "https://api.stserver.ru";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogProvider {
     Modrinth,
     CurseForge,
+    /// Community modpacks shared through the Blaze API.
+    Custom,
+    /// Community modpacks uploaded from this launcher.
+    CustomMine,
+    /// Reviewed mods from the Horizon registry (horizon-rust.github.io).
+    Horizon,
 }
 
 impl CatalogProvider {
@@ -27,6 +36,9 @@ impl CatalogProvider {
         match self {
             Self::Modrinth => "modrinth",
             Self::CurseForge => "curseforge",
+            Self::Custom => "custom",
+            Self::CustomMine => "custom-mine",
+            Self::Horizon => "horizon",
         }
     }
 }
@@ -39,6 +51,8 @@ pub struct CatalogSearchRequest {
     pub game_version: String,
     pub loader: String,
     pub environment: String,
+    /// Signed-in account name, used to locate the user's own custom modpacks.
+    pub account: String,
     /// Number of projects requested for the current catalog page.
     pub limit: usize,
     /// Zero-based offset across all provider results.
@@ -51,6 +65,8 @@ pub struct CatalogSearchRequest {
 pub struct CatalogSearchResult {
     pub projects: Vec<CatalogProject>,
     pub total_hits: Option<usize>,
+    /// Game versions supported by the provider, used to populate filter menus.
+    pub available_game_versions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +133,12 @@ pub struct CatalogProject {
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub environment: String,
+    /// Whether the current client liked this project (Custom Modpacks).
+    pub liked: bool,
+    /// Latest version label for custom modpacks.
+    pub version: Option<String>,
+    /// Release channel of the latest custom modpack version.
+    pub version_type: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +149,7 @@ pub struct CatalogVersion {
     pub file_name: String,
     pub download_url: String,
     pub sha1: Option<String>,
+    pub sha256: Option<String>,
     pub size: Option<u64>,
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
@@ -149,16 +172,25 @@ pub struct CatalogInstallRequest {
 
 pub async fn search(
     client: &HttpClient,
+    layout: &Layout,
     request: &CatalogSearchRequest,
 ) -> Result<CatalogSearchResult> {
     match request.provider {
         CatalogProvider::Modrinth => search_modrinth(client.inner(), request).await,
         CatalogProvider::CurseForge => search_curseforge(client.inner(), request).await,
+        CatalogProvider::Custom => {
+            crate::custom_modpacks::search_custom_modpacks(client.inner(), layout, request).await
+        }
+        CatalogProvider::CustomMine => {
+            crate::custom_modpacks::search_my_custom_modpacks(client.inner(), layout, request).await
+        }
+        CatalogProvider::Horizon => crate::horizon::search(client.inner(), request).await,
     }
 }
 
 pub async fn versions(
     client: &HttpClient,
+    layout: &Layout,
     request: &CatalogVersionsRequest,
 ) -> Result<Vec<CatalogVersion>> {
     validate_project_id(&request.project_id)?;
@@ -166,11 +198,16 @@ pub async fn versions(
     match request.provider {
         CatalogProvider::Modrinth => get_modrinth_versions(client.inner(), request).await,
         CatalogProvider::CurseForge => get_curseforge_versions(client.inner(), request).await,
+        CatalogProvider::Custom | CatalogProvider::CustomMine => {
+            crate::custom_modpacks::custom_modpack_versions(client.inner(), layout, request).await
+        }
+        CatalogProvider::Horizon => crate::horizon::versions(client.inner(), request).await,
     }
 }
 
 pub async fn details(
     client: &HttpClient,
+    layout: &Layout,
     request: &CatalogDetailsRequest,
 ) -> Result<CatalogProjectDetails> {
     validate_project_id(&request.project_id)?;
@@ -178,10 +215,17 @@ pub async fn details(
     match request.provider {
         CatalogProvider::Modrinth => get_modrinth_details(client.inner(), request).await,
         CatalogProvider::CurseForge => get_curseforge_details(client.inner(), request).await,
+        CatalogProvider::Custom | CatalogProvider::CustomMine => {
+            crate::custom_modpacks::custom_modpack_details(client.inner(), layout, request).await
+        }
+        CatalogProvider::Horizon => crate::horizon::details(client.inner(), request).await,
     }
 }
 
-async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Result<CatalogSearchResult> {
+async fn search_modrinth(
+    client: &Client,
+    request: &CatalogSearchRequest,
+) -> Result<CatalogSearchResult> {
     let mut facets: Vec<Vec<String>> = Vec::new();
     let project_type = match request.kind.as_str() {
         "mods" => Some("project_type:mod"),
@@ -221,9 +265,11 @@ async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Res
         "updated" => "updated",
         _ => "relevance",
     };
-    let mut query = client
-        .get(format!("{MODRINTH_API}/search"))
-        .query(&[("limit", limit.to_string()), ("offset", offset.to_string()), ("index", index.to_owned())]);
+    let mut query = client.get(format!("{MODRINTH_API}/search")).query(&[
+        ("limit", limit.to_string()),
+        ("offset", offset.to_string()),
+        ("index", index.to_owned()),
+    ]);
     if !request.query.trim().is_empty() {
         query = query.query(&[("query", request.query.trim())]);
     }
@@ -245,13 +291,18 @@ async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Res
         .get("hits")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Modrinth response does not contain a hits array"))?;
-    let total_hits = response.get("total_hits").and_then(Value::as_u64).map(|value| value as usize);
+    let total_hits = response
+        .get("total_hits")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
 
-    let mut projects: Vec<CatalogProject> = hits.iter().filter_map(|hit| {
+    let mut projects: Vec<CatalogProject> = Vec::with_capacity(hits.len());
+    projects.extend(hits.iter().filter_map(|hit| {
         let project_id = string(hit, &["project_id", "id"])?;
         let title = string(hit, &["title", "name"])?;
         let published = string(hit, &["date_created", "dateCreated"]).unwrap_or_default();
-        let updated = string(hit, &["date_modified", "dateModified"]).unwrap_or_else(|| published.clone());
+        let updated =
+            string(hit, &["date_modified", "dateModified"]).unwrap_or_else(|| published.clone());
         let mut project_loaders = strings(hit, &["loaders"]);
         if request.kind == "shaders" {
             let mut candidates = strings(hit, &["categories"]);
@@ -285,15 +336,30 @@ async fn search_modrinth(client: &Client, request: &CatalogSearchRequest) -> Res
             categories: strings(hit, &["display_categories", "categories"]),
             game_versions: strings(hit, &["versions", "game_versions"]),
             loaders: project_loaders,
-            environment: environment_label(hit.get("environment").and_then(Value::as_array)
-                .and_then(|values| values.first()).and_then(Value::as_str).unwrap_or("")),
+            environment: environment_label(
+                hit.get("environment")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
+            liked: false,
+            version: None,
+            version_type: None,
         })
-    }).collect();
+    }));
     sort_catalog_projects(&mut projects, &request.sort);
-    Ok(CatalogSearchResult { projects, total_hits })
+    Ok(CatalogSearchResult {
+        projects,
+        total_hits,
+        available_game_versions: Vec::new(),
+    })
 }
 
-async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> Result<CatalogSearchResult> {
+async fn search_curseforge(
+    client: &Client,
+    request: &CatalogSearchRequest,
+) -> Result<CatalogSearchResult> {
     let class_id = curseforge_class_id(&request.kind);
     let url = format!("{}/mods/search", CURSEFORGE_PROXY_API.trim_end_matches('/'));
     let mut params = vec![
@@ -301,12 +367,15 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
         ("classId", class_id.to_owned()),
         ("pageSize", "50".to_owned()),
         ("index", request.offset.to_string()),
-        ("sortField", match request.sort.as_str() {
-            "downloads" => "6".to_owned(),
-            "updated" => "3".to_owned(),
-            "published" => "11".to_owned(),
-            _ => "1".to_owned(),
-        }),
+        (
+            "sortField",
+            match request.sort.as_str() {
+                "downloads" => "6".to_owned(),
+                "updated" => "3".to_owned(),
+                "published" => "11".to_owned(),
+                _ => "1".to_owned(),
+            },
+        ),
         ("sortOrder", "desc".to_owned()),
     ];
     if !request.query.trim().is_empty() {
@@ -368,18 +437,37 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
         }
     }
 
-    let mut projects: Vec<CatalogProject> = raw_items.iter().filter_map(|item| {
+    let mut projects: Vec<CatalogProject> = Vec::with_capacity(raw_items.len());
+    projects.extend(raw_items.iter().filter_map(|item| {
         let project_id = string(item, &["id", "projectId"])?;
         let title = string(item, &["name", "title"])?;
-        let published = string(item, &["dateReleased", "date_released", "dateCreated", "date_created", "datePublished"]).unwrap_or_default();
-        let updated = string(item, &["dateModified", "date_modified", "lastUpdated"]).unwrap_or_else(|| published.clone());
-        let author = item.get("authors").and_then(Value::as_array)
+        let published = string(
+            item,
+            &[
+                "dateReleased",
+                "date_released",
+                "dateCreated",
+                "date_created",
+                "datePublished",
+            ],
+        )
+        .unwrap_or_default();
+        let updated = string(item, &["dateModified", "date_modified", "lastUpdated"])
+            .unwrap_or_else(|| published.clone());
+        let author = item
+            .get("authors")
+            .and_then(Value::as_array)
             .and_then(|authors| authors.first())
             .and_then(|author| string(author, &["name", "username"]));
-        let icon_url = item.get("logo").and_then(|logo| string(logo, &["url"]))
+        let icon_url = item
+            .get("logo")
+            .and_then(|logo| string(logo, &["url"]))
             .or_else(|| string(item, &["iconUrl", "logoUrl"]));
-        let summary = item.get("links").and_then(|links| string(links, &["summary"]))
-            .or_else(|| string(item, &["summary", "description"])).unwrap_or_default();
+        let summary = item
+            .get("links")
+            .and_then(|links| string(links, &["summary"]))
+            .or_else(|| string(item, &["summary", "description"]))
+            .unwrap_or_default();
         let mut game_versions = Vec::new();
         let mut loaders = Vec::new();
         let mut tags = strings(item, &["gameVersions"]);
@@ -387,7 +475,11 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
             tags.extend(strings(item, &["loaders"]));
             tags.extend(strings(item, &["modLoaders"]));
             if let Some(categories) = item.get("categories").and_then(Value::as_array) {
-                tags.extend(categories.iter().filter_map(|category| string(category, &["name", "slug"])));
+                tags.extend(
+                    categories
+                        .iter()
+                        .filter_map(|category| string(category, &["name", "slug"])),
+                );
             }
         }
         for tag in tags {
@@ -401,7 +493,9 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
             } else {
                 let loader = normalized_loader(&tag);
                 if !loader.is_empty() && loader != "minecraft" {
-                    if !loaders.contains(&loader) { loaders.push(loader); }
+                    if !loaders.contains(&loader) {
+                        loaders.push(loader);
+                    }
                 } else if looks_like_minecraft_version(&tag) && !game_versions.contains(&tag) {
                     game_versions.push(tag);
                 }
@@ -419,16 +513,26 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
             follows: number(item, &["thumbsUpCount", "likes", "follows"]),
             published,
             updated,
-            categories: item.get("categories").and_then(Value::as_array).map(|values| {
-                values.iter().filter_map(|category| string(category, &["name", "slug"]))
-                    .take(4).collect()
-            }).unwrap_or_default(),
+            categories: item
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|category| string(category, &["name", "slug"]))
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default(),
             game_versions,
             loaders,
             // CurseForge search does not publish a reliable client/server flag.
             environment: "Unknown".into(),
+            liked: false,
+            version: None,
+            version_type: None,
         })
-    }).collect();
+    }));
 
     if request.kind == "shaders" && !request.loader.trim().is_empty() {
         let wanted = normalized_shader_loader(&request.loader);
@@ -441,7 +545,11 @@ async fn search_curseforge(client: &Client, request: &CatalogSearchRequest) -> R
         }
     }
     sort_catalog_projects(&mut projects, &request.sort);
-    Ok(CatalogSearchResult { projects, total_hits })
+    Ok(CatalogSearchResult {
+        projects,
+        total_hits,
+        available_game_versions: Vec::new(),
+    })
 }
 
 fn sort_catalog_projects(projects: &mut [CatalogProject], sort: &str) {
@@ -453,7 +561,10 @@ fn sort_catalog_projects(projects: &mut [CatalogProject], sort: &str) {
     }
 }
 
-async fn get_modrinth_details(client: &Client, request: &CatalogDetailsRequest) -> Result<CatalogProjectDetails> {
+async fn get_modrinth_details(
+    client: &Client,
+    request: &CatalogDetailsRequest,
+) -> Result<CatalogProjectDetails> {
     let response: Value = client
         .get(format!("{MODRINTH_API}/project/{}", request.project_id))
         .send()
@@ -476,18 +587,24 @@ async fn get_modrinth_details(client: &Client, request: &CatalogDetailsRequest) 
     let mut gallery = response
         .get("gallery")
         .and_then(Value::as_array)
-        .map(|images| images.iter().filter_map(|image| {
-            let url = string(image, &["url"])?;
-            let parsed = Url::parse(&url).ok()?;
-            if parsed.scheme() != "https" || parsed.host_str() != Some("cdn.modrinth.com") {
-                return None;
-            }
-            Some(CatalogGalleryImage {
-                url,
-                title: string(image, &["title"]).unwrap_or_default(),
-                description: string(image, &["description"]).unwrap_or_default(),
-            })
-        }).take(12).collect())
+        .map(|images| {
+            images
+                .iter()
+                .filter_map(|image| {
+                    let url = string(image, &["url"])?;
+                    let parsed = Url::parse(&url).ok()?;
+                    if parsed.scheme() != "https" || parsed.host_str() != Some("cdn.modrinth.com") {
+                        return None;
+                    }
+                    Some(CatalogGalleryImage {
+                        url,
+                        title: string(image, &["title"]).unwrap_or_default(),
+                        description: string(image, &["description"]).unwrap_or_default(),
+                    })
+                })
+                .take(12)
+                .collect()
+        })
         .unwrap_or_default();
     let body = string(&response, &["body"]).unwrap_or_default();
     append_description_images(&mut gallery, &body, CatalogProvider::Modrinth);
@@ -503,7 +620,10 @@ async fn get_modrinth_details(client: &Client, request: &CatalogDetailsRequest) 
     })
 }
 
-async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest) -> Result<CatalogProjectDetails> {
+async fn get_curseforge_details(
+    client: &Client,
+    request: &CatalogDetailsRequest,
+) -> Result<CatalogProjectDetails> {
     let base = CURSEFORGE_PROXY_API.trim_end_matches('/');
 
     // Project metadata and the full HTML description are separate proxy calls.
@@ -538,21 +658,32 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
     let mut gallery = data
         .get("screenshots")
         .and_then(Value::as_array)
-        .map(|images| images.iter().filter_map(|image| {
-            let url = string(image, &["url"])?;
-            let parsed = Url::parse(&url).ok()?;
-            let host = parsed.host_str().unwrap_or_default();
-            if parsed.scheme() != "https"
-                || !matches!(host, "media.forgecdn.net" | "mediafilez.forgecdn.net" | "mediafiles.forgecdn.net")
-            {
-                return None;
-            }
-            Some(CatalogGalleryImage {
-                url,
-                title: string(image, &["title"]).unwrap_or_default(),
-                description: string(image, &["description"]).unwrap_or_default(),
-            })
-        }).take(12).collect())
+        .map(|images| {
+            images
+                .iter()
+                .filter_map(|image| {
+                    let url = string(image, &["url"])?;
+                    let parsed = Url::parse(&url).ok()?;
+                    let host = parsed.host_str().unwrap_or_default();
+                    if parsed.scheme() != "https"
+                        || !matches!(
+                            host,
+                            "media.forgecdn.net"
+                                | "mediafilez.forgecdn.net"
+                                | "mediafiles.forgecdn.net"
+                        )
+                    {
+                        return None;
+                    }
+                    Some(CatalogGalleryImage {
+                        url,
+                        title: string(image, &["title"]).unwrap_or_default(),
+                        description: string(image, &["description"]).unwrap_or_default(),
+                    })
+                })
+                .take(12)
+                .collect()
+        })
         .unwrap_or_default();
 
     let website_url = data
@@ -560,8 +691,11 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
         .and_then(|links| string(links, &["websiteUrl"]))
         .and_then(|value| {
             let parsed = Url::parse(&value).ok()?;
-            matches!(parsed.host_str(), Some("curseforge.com" | "www.curseforge.com"))
-                .then_some(value)
+            matches!(
+                parsed.host_str(),
+                Some("curseforge.com" | "www.curseforge.com")
+            )
+            .then_some(value)
         });
 
     // The description endpoint is optional: a temporary proxy failure must not
@@ -588,8 +722,14 @@ async fn get_curseforge_details(client: &Client, request: &CatalogDetailsRequest
     })
 }
 
-async fn get_modrinth_versions(client: &Client, request: &CatalogVersionsRequest) -> Result<Vec<CatalogVersion>> {
-    let mut url = Url::parse(&format!("{MODRINTH_API}/project/{}/version", request.project_id))?;
+async fn get_modrinth_versions(
+    client: &Client,
+    request: &CatalogVersionsRequest,
+) -> Result<Vec<CatalogVersion>> {
+    let mut url = Url::parse(&format!(
+        "{MODRINTH_API}/project/{}/version",
+        request.project_id
+    ))?;
     if !request.game_version.trim().is_empty() {
         url.query_pairs_mut().append_pair(
             "game_versions",
@@ -602,7 +742,8 @@ async fn get_modrinth_versions(client: &Client, request: &CatalogVersionsRequest
         normalized_loader(&request.loader)
     };
     if !loader.is_empty() {
-        url.query_pairs_mut().append_pair("loaders", &serde_json::to_string(&vec![loader])?);
+        url.query_pairs_mut()
+            .append_pair("loaders", &serde_json::to_string(&vec![loader])?);
     }
     let response: Value = client
         .get(url)
@@ -614,26 +755,45 @@ async fn get_modrinth_versions(client: &Client, request: &CatalogVersionsRequest
         .json()
         .await
         .context("Modrinth returned invalid version data")?;
-    let versions = response.as_array().ok_or_else(|| anyhow!("Modrinth versions response is not an array"))?;
+    let versions = response
+        .as_array()
+        .ok_or_else(|| anyhow!("Modrinth versions response is not an array"))?;
 
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(versions.len());
     for version in versions {
-        let Some(id) = string(version, &["id"]) else { continue };
-        let Some(files) = version.get("files").and_then(Value::as_array) else { continue };
-        let file = files.iter().find(|file| file.get("primary").and_then(Value::as_bool) == Some(true))
+        let Some(id) = string(version, &["id"]) else {
+            continue;
+        };
+        let Some(files) = version.get("files").and_then(Value::as_array) else {
+            continue;
+        };
+        let file = files
+            .iter()
+            .find(|file| file.get("primary").and_then(Value::as_bool) == Some(true))
             .or_else(|| files.first());
         let Some(file) = file else { continue };
-        let Some(file_name) = string(file, &["filename", "fileName"]) else { continue };
-        let Some(download_url) = string(file, &["url", "downloadUrl"]) else { continue };
+        let Some(file_name) = string(file, &["filename", "fileName"]) else {
+            continue;
+        };
+        let Some(download_url) = string(file, &["url", "downloadUrl"]) else {
+            continue;
+        };
         let published = string(version, &["date_published"]).unwrap_or_default();
         let updated = string(version, &["date_updated"]).unwrap_or_else(|| published.clone());
         result.push(CatalogVersion {
             id,
-            name: string(version, &["name"]).unwrap_or_else(|| string(version, &["version_number"]).unwrap_or_else(|| "Version".into())),
+            name: string(version, &["name"]).unwrap_or_else(|| {
+                string(version, &["version_number"]).unwrap_or_else(|| "Version".into())
+            }),
             version_number: string(version, &["version_number"]).unwrap_or_default(),
             file_name,
             download_url,
-            sha1: file.get("hashes").and_then(|hashes| string(hashes, &["sha1"])),
+            sha1: file
+                .get("hashes")
+                .and_then(|hashes| string(hashes, &["sha1"])),
+            sha256: file
+                .get("hashes")
+                .and_then(|hashes| string(hashes, &["sha256"])),
             size: file.get("size").and_then(Value::as_u64),
             game_versions: strings(version, &["game_versions"]),
             loaders: strings(version, &["loaders"]),
@@ -658,11 +818,12 @@ async fn curseforge_json(
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         let body = body.trim();
-        let excerpt: String = body.chars().take(1_200).collect();
+        let mut chars = body.chars();
+        let excerpt: String = chars.by_ref().take(1_200).collect();
         if excerpt.is_empty() {
             bail!("{rejected_context}: HTTP {status} (empty response body)");
         }
-        let suffix = if body.chars().count() > 1_200 { "…" } else { "" };
+        let suffix = if chars.next().is_some() { "…" } else { "" };
         bail!("{rejected_context}: HTTP {status}: {excerpt}{suffix}");
     }
 
@@ -731,7 +892,10 @@ async fn curseforge_get_json_with_retry(
     bail!("{rejected_context}: exhausted retries")
 }
 
-async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsRequest) -> Result<Vec<CatalogVersion>> {
+async fn get_curseforge_versions(
+    client: &Client,
+    request: &CatalogVersionsRequest,
+) -> Result<Vec<CatalogVersion>> {
     let base = CURSEFORGE_PROXY_API.trim_end_matches('/');
     let url = format!("{base}/mods/{}/files", request.project_id);
     const MAX_FILES: usize = 10_000;
@@ -746,13 +910,19 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
     // files use a separate loader taxonomy (Iris/OptiFine/Canvas), not the
     // ModLoaderType enum, so fetch them once with Any and infer only from the
     // shader-loader tags actually present in the response.
-    let loader_queries: Vec<(&str, &str)> = if matches!(request.kind.as_str(), "shaders" | "modpacks" | "resourcepacks" | "datapacks") {
+    let loader_queries: Vec<(&str, &str)> = if matches!(
+        request.kind.as_str(),
+        "shaders" | "modpacks" | "resourcepacks" | "datapacks"
+    ) {
         // Do NOT pass modLoaderType=0 for non-mod projects; CurseForge treats
         // modLoaderType=0 as a strict "Any" filter that excludes Fabric/Forge
         // modpacks and returns an empty array.
         vec![("", "")]
     } else if !requested_loader.is_empty() {
-        vec![(requested_loader.as_str(), curseforge_loader_id(&requested_loader).unwrap_or("0"))]
+        vec![(
+            requested_loader.as_str(),
+            curseforge_loader_id(&requested_loader).unwrap_or("0"),
+        )]
     } else {
         vec![
             ("forge", "1"),
@@ -765,8 +935,8 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
         ]
     };
 
-    let mut files: Vec<(Value, Vec<String>)> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut files: Vec<(Value, Vec<String>)> = Vec::with_capacity(64);
+    let mut positions: HashMap<String, usize> = HashMap::with_capacity(64);
 
     for (query_loader, loader_id) in loader_queries {
         let mut index = 0usize;
@@ -774,10 +944,7 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
         let mut query_file_count = 0usize;
 
         loop {
-            let mut params = vec![
-                ("pageSize", "50".to_owned()),
-                ("index", index.to_string()),
-            ];
+            let mut params = vec![("pageSize", "50".to_owned()), ("index", index.to_string())];
             if !loader_id.is_empty() {
                 params.push(("modLoaderType", loader_id.to_owned()));
             }
@@ -794,11 +961,16 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
                 "CurseForge proxy returned invalid version data",
             )
             .await?;
-            let page = response.get("data").and_then(Value::as_array)
+            let page = response
+                .get("data")
+                .and_then(Value::as_array)
                 .or_else(|| response.as_array())
-                .ok_or_else(|| anyhow!("CurseForge versions response does not contain a data array"))?;
+                .ok_or_else(|| {
+                    anyhow!("CurseForge versions response does not contain a data array")
+                })?;
             let page_len = page.len();
-            if let Some(total) = response.get("pagination")
+            if let Some(total) = response
+                .get("pagination")
                 .and_then(|pagination| pagination.get("totalCount"))
                 .and_then(Value::as_u64)
             {
@@ -806,20 +978,21 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
             }
 
             for file in page {
-                let Some(id) = string(file, &["id", "fileId"]) else { continue };
+                let Some(id) = string(file, &["id", "fileId"]) else {
+                    continue;
+                };
                 if !id.chars().all(|character| character.is_ascii_digit()) {
                     continue;
                 }
                 query_file_count += 1;
-                let source_loader = query_loader.to_owned();
                 if let Some(position) = positions.get(&id).copied() {
                     let (_, loaders) = &mut files[position];
-                    if !loaders.contains(&source_loader) {
-                        loaders.push(source_loader);
+                    if !loaders.iter().any(|loader| loader == query_loader) {
+                        loaders.push(query_loader.to_owned());
                     }
                 } else {
                     positions.insert(id, files.len());
-                    files.push((file.clone(), vec![source_loader]));
+                    files.push((file.clone(), vec![query_loader.to_owned()]));
                 }
             }
 
@@ -843,18 +1016,33 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
         if file.get("isAvailable").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        let Some(id) = string(&file, &["id", "fileId"]) else { continue };
-        let Some(file_name) = string(&file, &["fileName", "filename"]) else { continue };
+        let Some(id) = string(&file, &["id", "fileId"]) else {
+            continue;
+        };
+        let Some(file_name) = string(&file, &["fileName", "filename"]) else {
+            continue;
+        };
         let name = string(&file, &["displayName", "name"]).unwrap_or_else(|| file_name.clone());
-        let sha1 = file.get("hashes").and_then(Value::as_array).and_then(|hashes| {
-            hashes.iter().find(|hash| hash.get("algo").and_then(Value::as_u64) == Some(1))
-                .and_then(|hash| string(hash, &["value"]))
-        });
+        let sha1 = file
+            .get("hashes")
+            .and_then(Value::as_array)
+            .and_then(|hashes| {
+                hashes
+                    .iter()
+                    .find(|hash| hash.get("algo").and_then(Value::as_u64) == Some(1))
+                    .and_then(|hash| string(hash, &["value"]))
+            });
         let mut raw_game_versions = strings(&file, &["gameVersions"]);
         if raw_game_versions.is_empty() {
-            raw_game_versions = file.get("sortableGameVersions")
+            raw_game_versions = file
+                .get("sortableGameVersions")
                 .and_then(Value::as_array)
-                .map(|values| values.iter().filter_map(|value| string(value, &["gameVersionName", "gameVersion"])).collect())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| string(value, &["gameVersionName", "gameVersion"]))
+                        .collect()
+                })
                 .unwrap_or_default();
         }
         let mut game_versions = Vec::new();
@@ -865,23 +1053,20 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
             } else {
                 normalized_loader(&tag)
             };
-            if !normalized.is_empty() && normalized != "minecraft" && !detected_loaders.contains(&normalized) {
+            if !normalized.is_empty()
+                && normalized != "minecraft"
+                && !detected_loaders.contains(&normalized)
+            {
                 detected_loaders.push(normalized);
             } else if looks_like_minecraft_version(&tag) && !game_versions.contains(&tag) {
                 game_versions.push(tag);
             }
         }
         if request.kind == "shaders" {
-            let mut explicit_shader_loaders = strings(&file, &["shaderLoaders", "shader_loaders", "loaders"])
-                .into_iter()
-                .filter_map(|loader| {
-                    let normalized = normalized_shader_loader(&loader);
-                    (!normalized.is_empty()).then_some(normalized)
-                })
-                .collect::<Vec<_>>();
-            for loader in explicit_shader_loaders.drain(..) {
-                if !detected_loaders.contains(&loader) {
-                    detected_loaders.push(loader);
+            for loader in strings(&file, &["shaderLoaders", "shader_loaders", "loaders"]) {
+                let normalized = normalized_shader_loader(&loader);
+                if !normalized.is_empty() && !detected_loaders.contains(&normalized) {
+                    detected_loaders.push(normalized);
                 }
             }
         } else {
@@ -908,7 +1093,8 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
         }
 
         let published = string(&file, &["fileDate", "datePublished"]).unwrap_or_default();
-        let updated = string(&file, &["dateUpdated", "date_updated"]).unwrap_or_else(|| published.clone());
+        let updated =
+            string(&file, &["dateUpdated", "date_updated"]).unwrap_or_else(|| published.clone());
         result.push(CatalogVersion {
             id: id.clone(),
             name: name.clone(),
@@ -917,6 +1103,7 @@ async fn get_curseforge_versions(client: &Client, request: &CatalogVersionsReque
             // The proxy streams the file so the API key remains server-side.
             download_url: format!("{base}/mods/{}/files/{id}/download", request.project_id),
             sha1,
+            sha256: None,
             size: file.get("fileLength").and_then(Value::as_u64),
             game_versions,
             loaders: detected_loaders,
@@ -962,7 +1149,12 @@ pub(crate) fn release_channel_priority(value: &str) -> u8 {
 }
 
 fn normalize_release_type(value: Option<&str>) -> String {
-    match value.unwrap_or("release").trim().to_ascii_lowercase().as_str() {
+    match value
+        .unwrap_or("release")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "alpha" => "alpha".into(),
         "beta" => "beta".into(),
         _ => "release".into(),
@@ -975,30 +1167,51 @@ fn append_description_images(
     provider: CatalogProvider,
 ) {
     for url in extract_description_image_urls(body) {
-        let Ok(parsed) = Url::parse(&url) else { continue };
-        let host = parsed.host_str().unwrap_or_default();
-        let allowed = parsed.scheme() == "https" && match provider {
-            CatalogProvider::Modrinth => host == "cdn.modrinth.com",
-            CatalogProvider::CurseForge => {
-                matches!(
-                    host,
-                    "media.forgecdn.net"
-                        | "mediafilez.forgecdn.net"
-                        | "mediafiles.forgecdn.net"
-                        | "cdn.modrinth.com"
-                        | "static-beta.curseforge.com"
-                        | "dcvke.github.io"
-                        | "raw.githubusercontent.com"
-                        | "user-images.githubusercontent.com"
-                        | "github.com"
-                ) || host.ends_with(".modrinth.com")
-                    || host.ends_with(".githubusercontent.com")
-                    || host.ends_with(".github.com")
-                    || host.ends_with(".github.io")
-            }
+        let Ok(parsed) = Url::parse(&url) else {
+            continue;
         };
-        let is_svg = parsed.path().to_ascii_lowercase().ends_with(".svg");
-        if !allowed || is_svg || gallery.iter().any(|image| image.url == url) || gallery.len() >= 100 {
+        let host = parsed.host_str().unwrap_or_default();
+        let allowed = parsed.scheme() == "https"
+            && match provider {
+                CatalogProvider::Modrinth => host == "cdn.modrinth.com",
+                CatalogProvider::Custom | CatalogProvider::CustomMine => host == "api.stserver.ru",
+                CatalogProvider::Horizon => {
+                    matches!(
+                        host,
+                        "horizon-rust.github.io"
+                            | "raw.githubusercontent.com"
+                            | "user-images.githubusercontent.com"
+                            | "github.com"
+                    ) || host.ends_with(".githubusercontent.com")
+                        || host.ends_with(".github.io")
+                }
+                CatalogProvider::CurseForge => {
+                    matches!(
+                        host,
+                        "media.forgecdn.net"
+                            | "mediafilez.forgecdn.net"
+                            | "mediafiles.forgecdn.net"
+                            | "cdn.modrinth.com"
+                            | "static-beta.curseforge.com"
+                            | "dcvke.github.io"
+                            | "raw.githubusercontent.com"
+                            | "user-images.githubusercontent.com"
+                            | "github.com"
+                    ) || host.ends_with(".modrinth.com")
+                        || host.ends_with(".githubusercontent.com")
+                        || host.ends_with(".github.com")
+                        || host.ends_with(".github.io")
+                }
+            };
+        let is_svg = parsed
+            .path()
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"));
+        if !allowed
+            || is_svg
+            || gallery.iter().any(|image| image.url == url)
+            || gallery.len() >= 100
+        {
             continue;
         }
         gallery.push(CatalogGalleryImage {
@@ -1016,9 +1229,13 @@ fn extract_description_image_urls(body: &str) -> Vec<String> {
     // Markdown images: ![alt text](https://...)
     while let Some(start) = rest.find("![") {
         let candidate = &rest[start + 2..];
-        let Some(close_alt) = candidate.find("](") else { break };
+        let Some(close_alt) = candidate.find("](") else {
+            break;
+        };
         let after = &candidate[close_alt + 2..];
-        let Some(close_url) = after.find(')') else { break };
+        let Some(close_url) = after.find(')') else {
+            break;
+        };
         let url = after[..close_url]
             .trim()
             .trim_matches('<')
@@ -1035,36 +1252,57 @@ fn extract_description_image_urls(body: &str) -> Vec<String> {
     }
 
     // HTML images: locate <img ... src="..."> tags without accepting arbitrary markup.
+    // Lowercase the body once and reuse matching offsets instead of re-allocating
+    // a lowercased copy for every `<img` tag.
+    let lower_body = body.to_ascii_lowercase();
     let mut html = body;
-    while let Some(start) = html.to_ascii_lowercase().find("<img") {
+    let mut lower_html = lower_body.as_str();
+    while let Some(start) = lower_html.find("<img") {
         let candidate = &html[start..];
-        let Some(end) = candidate.find('>') else { break };
+        let Some(end) = candidate.find('>') else {
+            break;
+        };
         let tag = &candidate[..=end];
+        let lower_tag = &lower_html[start..=start + end];
         for attribute in ["src", "data-src", "data-original"] {
-            if let Some(url) = html_attribute(tag, attribute)
+            if let Some(url) = html_attribute(tag, lower_tag, attribute)
                 && !urls.iter().any(|existing| existing == &url)
             {
                 urls.push(url);
             }
         }
-        html = &candidate[end + 1..];
+        let advance = end + 1;
+        html = &candidate[advance..];
+        lower_html = &lower_html[start + advance..];
     }
     urls
 }
 
-fn html_attribute(tag: &str, attribute: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let pattern = format!("{attribute}=");
-    let index = lower.find(&pattern)? + pattern.len();
-    let value = tag[index..].trim_start();
-    let quote = value.chars().next()?;
+fn html_attribute(tag: &str, lower_tag: &str, attribute: &str) -> Option<String> {
+    let mut search_from = 0;
+    let value_start = loop {
+        let offset = lower_tag[search_from..].find(attribute)?;
+        let start = search_from + offset;
+        let end = start + attribute.len();
+        let boundary = start == 0 || lower_tag.as_bytes()[start - 1].is_ascii_whitespace();
+        if boundary && lower_tag[end..].starts_with('=') {
+            break end + 1;
+        }
+        search_from = end;
+    };
+    let raw = &tag[value_start..];
+    let trimmed = raw.trim_start();
+    let value_offset = value_start + (raw.len() - trimmed.len());
+    let quote = trimmed.chars().next()?;
     if quote == '"' || quote == '\'' {
-        let rest = &value[1..];
+        let rest = &tag[value_offset + quote.len_utf8()..];
         let end = rest.find(quote)?;
         Some(rest[..end].replace("&amp;", "&"))
     } else {
-        Some(value.split(|character: char| character.is_whitespace() || character == '>')
-            .next()?.replace("&amp;", "&"))
+        let end = trimmed
+            .find(|character: char| character.is_whitespace() || character == '>')
+            .unwrap_or(trimmed.len());
+        Some(trimmed[..end].replace("&amp;", "&"))
     }
 }
 
@@ -1086,18 +1324,34 @@ pub async fn install_for_instance(
     if !is_plain_name(&instance_id) {
         bail!("invalid instance id");
     }
-    let (content_directory, extension, requires_mod_loader) = match request.kind.as_str() {
-        "mods" => ("mods", "jar", true),
-        "shaders" => ("shaderpacks", "zip", false),
-        "resourcepacks" => ("resourcepacks", "zip", false),
-        _ => bail!("only mods, shaderpacks, and resource packs can currently be installed from this catalog"),
+    let horizon_catalog = request.provider == CatalogProvider::Horizon;
+    let (content_directory, extensions, requires_mod_loader) = match request.kind.as_str() {
+        "mods" if horizon_catalog => ("horizon-mods", &["hmod"][..], false),
+        "mods" => ("mods", &["jar"][..], true),
+        "shaders" if horizon_catalog => ("shaderpacks", &["hshader", "zip"][..], false),
+        "shaders" => ("shaderpacks", &["zip"][..], false),
+        "resourcepacks" => ("resourcepacks", &["zip"][..], false),
+        _ => bail!(
+            "only mods, shaderpacks, and resource packs can currently be installed from this catalog"
+        ),
     };
     let instance = crate::instance::load(layout, &instance_id)?;
     if instance.version.is_empty() {
         bail!("the selected instance has no Minecraft version");
     }
-    if !request.version.game_versions.iter().any(|version| version == &instance.version) {
-        bail!("could not verify that this catalog file supports Minecraft {}", instance.version);
+    if !request
+        .version
+        .game_versions
+        .iter()
+        .any(|version| version == &instance.version)
+    {
+        bail!(
+            "could not verify that this catalog file supports Minecraft {}",
+            instance.version
+        );
+    }
+    if horizon_catalog && instance.loader.kind() != crate::instance::LoaderKind::Horizon {
+        bail!("Horizon catalog files require a Horizon instance");
     }
     if requires_mod_loader {
         let selected_loader = loader_for_instance(&instance.loader);
@@ -1112,7 +1366,16 @@ pub async fn install_for_instance(
         }
     }
 
-    let filename = safe_catalog_filename(&request.version.file_name, extension)?;
+    let filename = if horizon_catalog && request.kind == "mods" {
+        // Horizon's own launcher stores mods as horizon-mods/<id>.hmod and
+        // enables them through horizon-mods.txt.
+        format!("{}.hmod", request.project_id)
+    } else {
+        extensions
+            .iter()
+            .find_map(|extension| safe_catalog_filename(&request.version.file_name, extension).ok())
+            .ok_or_else(|| anyhow!("the selected catalog file has an invalid filename"))?
+    };
     let destination_directory = layout.instance(&instance.id).join(content_directory);
     tokio::fs::create_dir_all(&destination_directory)
         .await
@@ -1124,17 +1387,42 @@ pub async fn install_for_instance(
     }
     validate_download_url(request.provider, &request.version.download_url)?;
 
+    let expected_sha256 = request.version.sha256.clone();
     let item = Item::new(
         request.version.download_url,
-        destination,
+        destination.clone(),
         request.version.sha1.filter(|hash| is_sha1(hash)),
         request.version.size,
         false,
     );
-    let downloader = stl_fetch::Downloader { client, concurrency: 1 };
+    let downloader = stl_fetch::Downloader {
+        client,
+        concurrency: 1,
+    };
     downloader
         .ensure(vec![item], index.clone(), false, progress, cancel)
         .await?;
+    if let Some(expected) = expected_sha256.as_deref() {
+        let check_path = destination.clone();
+        let expected = expected.to_owned();
+        let check = tokio::task::spawn_blocking(move || verify_sha256_file(&check_path, &expected))
+            .await
+            .unwrap_or_else(|error| Err(anyhow!("SHA-256 verification task failed: {error}")));
+        if let Err(error) = check {
+            let _ = tokio::fs::remove_file(&destination).await;
+            return Err(error);
+        }
+    }
+    if horizon_catalog && request.kind == "mods" {
+        let destination_for_id = destination.clone();
+        let fallback_id = request.project_id.clone();
+        let mod_id = tokio::task::spawn_blocking(move || {
+            crate::instance::horizon_mod_id_from_package(&destination_for_id, &fallback_id)
+        })
+        .await
+        .unwrap_or_else(|_| request.project_id.clone());
+        crate::instance::set_horizon_mod_enabled(&layout.instance(&instance.id), &mod_id, true)?;
+    }
     let _ = tokio::task::spawn_blocking(move || index.save()).await;
     Ok(())
 }
@@ -1152,10 +1440,13 @@ pub async fn install_latest_for_instance(
         bail!("cancelled");
     }
     validate_project_id(&request.project_id)?;
+    let horizon_catalog = request.provider == CatalogProvider::Horizon;
     let requires_mod_loader = match request.kind.as_str() {
-        "mods" => true,
+        "mods" => !horizon_catalog,
         "shaders" | "resourcepacks" => false,
-        _ => bail!("only mods, shaderpacks, and resource packs can currently be installed from this catalog"),
+        _ => bail!(
+            "only mods, shaderpacks, and resource packs can currently be installed from this catalog"
+        ),
     };
     if !is_plain_name(&instance_id) {
         bail!("invalid instance id");
@@ -1165,6 +1456,9 @@ pub async fn install_latest_for_instance(
         bail!("the selected instance has no Minecraft version");
     }
     let loader = loader_for_instance(&instance.loader);
+    if horizon_catalog && instance.loader.kind() != crate::instance::LoaderKind::Horizon {
+        bail!("Horizon catalog files require a Horizon instance");
+    }
     if requires_mod_loader && matches!(loader.as_str(), "minecraft" | "horizon") {
         bail!("automatic mod installation requires a Fabric, Forge, or NeoForge instance");
     }
@@ -1184,13 +1478,16 @@ pub async fn install_latest_for_instance(
     };
     let available = tokio::select! {
         _ = cancel.cancelled() => bail!("cancelled"),
-        res = versions(&client, &versions_req) => res?,
+        res = versions(&client, layout, &versions_req) => res?,
     };
 
     let selected = available
         .into_iter()
         .filter(|version| {
-            let game_ok = version.game_versions.iter().any(|value| value == &instance.version);
+            let game_ok = version
+                .game_versions
+                .iter()
+                .any(|value| value == &instance.version);
             let loader_ok = !requires_mod_loader
                 || version.loaders.iter().any(|value| {
                     let value = normalized_loader(value);
@@ -1238,6 +1535,30 @@ pub async fn install_latest_for_instance(
     .await
 }
 
+fn verify_sha256_file(path: &std::path::Path, expected: &str) -> Result<()> {
+    use std::io::Read as _;
+    let expected = expected.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("the selected catalog file has an invalid SHA-256 hash");
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("cannot open downloaded file {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        bail!("the downloaded catalog file failed SHA-256 verification");
+    }
+    Ok(())
+}
+
 fn validate_project_id(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 128
@@ -1258,10 +1579,21 @@ pub(crate) fn validate_download_url(provider: CatalogProvider, value: &str) -> R
     let host = url.host_str().unwrap_or_default();
     let allowed = match provider {
         CatalogProvider::Modrinth => host == "cdn.modrinth.com",
-        CatalogProvider::CurseForge => host == "api.stserver.ru",
+        CatalogProvider::CurseForge | CatalogProvider::Custom | CatalogProvider::CustomMine => {
+            host == "api.stserver.ru"
+        }
+        CatalogProvider::Horizon => {
+            host == "github.com"
+                && url
+                    .path()
+                    .starts_with("/horizon-rust/horizon-mods/releases/download/")
+        }
     };
     if !allowed {
-        bail!("download URL is not from the trusted {} host", provider.as_str());
+        bail!(
+            "download URL is not from the trusted {} host",
+            provider.as_str()
+        );
     }
     Ok(())
 }
@@ -1281,6 +1613,8 @@ pub(crate) fn validate_image_url(value: &str) -> Result<()> {
             | "raw.githubusercontent.com"
             | "avatars.githubusercontent.com"
             | "static-beta.curseforge.com"
+            | "horizon-rust.github.io"
+            | "api.stserver.ru"
     );
     if !allowed {
         bail!("image URL host is not allowed: {host}");
@@ -1348,14 +1682,23 @@ fn normalized_shader_loader(loader: &str) -> String {
 fn looks_like_minecraft_version(value: &str) -> bool {
     let value = value.trim();
     value.len() >= 3
-        && value.as_bytes().first().is_some_and(|byte| byte.is_ascii_digit())
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_digit())
         && value.contains('.')
-        && value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
 }
 
-
 fn normalize_catalog_kind(value: Option<&str>, fallback: &str) -> String {
-    match value.unwrap_or(fallback).trim().to_ascii_lowercase().as_str() {
+    match value
+        .unwrap_or(fallback)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "mod" | "mods" => "mods".into(),
         "modpack" | "modpacks" => "modpacks".into(),
         "resourcepack" | "resourcepacks" => "resourcepacks".into(),
@@ -1378,7 +1721,9 @@ fn environment_label(value: &str) -> String {
     match value {
         "client_only" | "client_only_server_optional" => "Client".into(),
         "server_only" | "server_only_client_optional" | "dedicated_server_only" => "Server".into(),
-        "client_and_server" | "client_or_server" | "client_or_server_prefers_both" => "Client and Server".into(),
+        "client_and_server" | "client_or_server" | "client_or_server_prefers_both" => {
+            "Client and Server".into()
+        }
         _ => "Unknown".into(),
     }
 }
@@ -1419,15 +1764,25 @@ fn string(value: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn number(value: &Value, keys: &[&str]) -> u64 {
-    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_u64)).unwrap_or(0)
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn strings(value: &Value, keys: &[&str]) -> Vec<String> {
-    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_array))
-        .map(|values| values.iter().filter_map(|value| {
-            value.as_str().map(str::to_owned)
-                .or_else(|| string(value, &["name", "slug"]))
-        }).collect())
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_array))
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| string(value, &["name", "slug"]))
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1435,8 +1790,9 @@ fn strings(value: &Value, keys: &[&str]) -> Vec<String> {
 mod tests {
     use super::{
         CatalogProvider, curseforge_class_id, curseforge_loader_id, curseforge_mod_loader_name,
-        looks_like_minecraft_version, normalize_catalog_kind, normalized_loader, normalized_shader_loader,
-        release_channel_priority, safe_catalog_filename, validate_download_url,
+        looks_like_minecraft_version, normalize_catalog_kind, normalized_loader,
+        normalized_shader_loader, release_channel_priority, safe_catalog_filename,
+        validate_download_url,
     };
 
     #[test]
@@ -1477,8 +1833,14 @@ mod tests {
     fn normalizes_provider_project_types_for_installation() {
         assert_eq!(normalize_catalog_kind(Some("mod"), "mods"), "mods");
         assert_eq!(normalize_catalog_kind(Some("modpack"), "mods"), "modpacks");
-        assert_eq!(normalize_catalog_kind(Some("resourcepack"), "mods"), "resourcepacks");
-        assert_eq!(normalize_catalog_kind(Some("datapack"), "mods"), "datapacks");
+        assert_eq!(
+            normalize_catalog_kind(Some("resourcepack"), "mods"),
+            "resourcepacks"
+        );
+        assert_eq!(
+            normalize_catalog_kind(Some("datapack"), "mods"),
+            "datapacks"
+        );
         assert_eq!(normalize_catalog_kind(Some("shader"), "mods"), "shaders");
     }
 
@@ -1501,8 +1863,20 @@ mod tests {
 
     #[test]
     fn curseforge_download_must_stay_on_the_server_proxy() {
-        assert!(validate_download_url(CatalogProvider::CurseForge, "https://api.stserver.ru/v1/mods/1/files/2/download").is_ok());
-        assert!(validate_download_url(CatalogProvider::CurseForge, "https://edge.forgecdn.net/file.jar").is_err());
+        assert!(
+            validate_download_url(
+                CatalogProvider::CurseForge,
+                "https://api.stserver.ru/v1/mods/1/files/2/download"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                CatalogProvider::CurseForge,
+                "https://edge.forgecdn.net/file.jar"
+            )
+            .is_err()
+        );
     }
 
     #[test]

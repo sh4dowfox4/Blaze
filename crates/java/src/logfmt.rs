@@ -17,11 +17,7 @@ const CLOSE: &str = "</log4j:Event>";
 const MAX_EVENT: usize = 256 * 1024;
 
 impl LogFormatter {
-    pub fn push(
-        &mut self,
-        line: &str,
-        out: &mut impl FnMut(&str),
-    ) {
+    pub fn push(&mut self, line: &str, out: &mut impl FnMut(&str)) {
         if self.in_event {
             self.event.push('\n');
             self.event.push_str(line);
@@ -34,14 +30,8 @@ impl LogFormatter {
             return;
         }
 
-        if self.event.contains(CLOSE)
-            || self.event.len() > MAX_EVENT
-        {
-            format_event(
-                &self.event,
-                &mut self.rendered,
-                out,
-            );
+        if self.event.contains(CLOSE) || self.event.len() > MAX_EVENT {
+            format_event(&self.event, &mut self.rendered, out);
 
             // Retain capacity for the next event.
             self.event.clear();
@@ -50,17 +40,13 @@ impl LogFormatter {
     }
 }
 
-fn attribute<'a>(
-    text: &'a str,
-    name: &str,
-) -> Option<&'a str> {
+fn attribute<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let mut search_from = 0;
 
     while let Some(offset) = text[search_from..].find(name) {
         let start = search_from + offset;
 
-        let boundary = start == 0
-            || text.as_bytes()[start - 1].is_ascii_whitespace();
+        let boundary = start == 0 || text.as_bytes()[start - 1].is_ascii_whitespace();
 
         let value_start = start + name.len();
 
@@ -77,11 +63,7 @@ fn attribute<'a>(
     None
 }
 
-
-fn cdata<'a>(
-    text: &'a str,
-    tag: &str,
-) -> Option<&'a str> {
+fn cdata<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let marker = match tag {
         "Message" => "<log4j:Message><![CDATA[",
         "Throwable" => "<log4j:Throwable><![CDATA[",
@@ -94,19 +76,12 @@ fn cdata<'a>(
     Some(&text[start..start + len])
 }
 
-fn format_event(
-    event: &str,
-    rendered: &mut String,
-    out: &mut impl FnMut(&str),
-) {
-    let level = attribute(event, "level")
-        .unwrap_or("INFO");
+fn format_event(event: &str, rendered: &mut String, out: &mut impl FnMut(&str)) {
+    let level = attribute(event, "level").unwrap_or("INFO");
 
-    let thread = attribute(event, "thread")
-        .unwrap_or("?");
+    let thread = attribute(event, "thread").unwrap_or("?");
 
-    let message = cdata(event, "Message")
-        .unwrap_or("");
+    let message = cdata(event, "Message").unwrap_or("");
 
     let mut lines = message.lines();
 

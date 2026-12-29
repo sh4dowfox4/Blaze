@@ -3,15 +3,16 @@ use std::path::PathBuf;
 
 use stl_meta::VersionEntry;
 
+use crate::catalog::{
+    CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogInstallRequest, CatalogProject,
+    CatalogProjectDetails, CatalogSearchRequest, CatalogVersion, CatalogVersionsRequest,
+};
 use crate::config::Settings;
-use crate::instance::{ExternalInstanceImport, Instance, InstanceFile, LoaderKind, LoaderVersion};
+use crate::instance::{
+    ExternalInstanceImport, Instance, InstanceFile, InstanceTreeEntry, LoaderKind, LoaderVersion,
+};
 use crate::season::SeasonManifest;
 use crate::updater::UpdateInfo;
-use crate::catalog::{
-    CatalogAutoInstallRequest, CatalogDetailsRequest, CatalogInstallRequest,
-    CatalogProject, CatalogProjectDetails, CatalogSearchRequest, CatalogVersion,
-    CatalogVersionsRequest,
-};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -20,7 +21,10 @@ pub enum Command {
     CancelSignIn,
     SignOut,
     LoadVersions,
-    SearchCatalog { request_id: u64, request: CatalogSearchRequest },
+    SearchCatalog {
+        request_id: u64,
+        request: CatalogSearchRequest,
+    },
     LoadCatalogDetails(CatalogDetailsRequest),
     LoadCatalogVersions(CatalogVersionsRequest),
     InstallCatalogAuto {
@@ -37,19 +41,34 @@ pub enum Command {
         request_id: u64,
         request: CatalogAutoInstallRequest,
     },
+    /// Reinstalls the latest version of a modpack into an existing instance.
+    UpdateCatalogModpack {
+        request_id: u64,
+        instance: String,
+        request: CatalogAutoInstallRequest,
+    },
     InstallCatalogModpackVersion {
         request_id: u64,
         request: CatalogInstallRequest,
         icon_url: Option<String>,
     },
     /// Available versions for a mod loader and Minecraft version.
-    LoadLoaders { game_version: String, loader: LoaderKind },
+    LoadLoaders {
+        game_version: String,
+        loader: LoaderKind,
+    },
     /// Supported Minecraft game versions for a given loader.
     LoadLoaderGameVersions(LoaderKind),
     SaveSettings(Settings),
     RefreshInstanceFiles(String),
-    ToggleInstanceFile { instance: String, file: String },
-    DeleteInstanceFile { instance: String, file: String },
+    ToggleInstanceFile {
+        instance: String,
+        file: String,
+    },
+    DeleteInstanceFile {
+        instance: String,
+        file: String,
+    },
     SetInstanceFilesEnabled {
         instance: String,
         files: Vec<InstanceFile>,
@@ -59,11 +78,70 @@ pub enum Command {
         instance: String,
         files: Vec<InstanceFile>,
     },
-    AddPlaytime { instance: String, seconds: u64 },
+    AddPlaytime {
+        instance: String,
+        seconds: u64,
+    },
     SaveInstance(Instance),
+    CopyInstance(String),
     ImportExternalInstances(Vec<ExternalInstanceImport>),
-    InstallMrpack { archive: PathBuf, instance: Instance },
+    InstallMrpack {
+        archive: PathBuf,
+        instance: Instance,
+    },
     DeleteInstance(String),
+    /// Lists the instance's user-content tree for the share dialog.
+    LoadInstanceTree {
+        instance: String,
+    },
+    /// Imports files/folders dropped into an instance content tab.
+    ImportDroppedFiles {
+        instance: String,
+        category: String,
+        paths: Vec<PathBuf>,
+    },
+    /// Exports selected instance files into a local `.mrpack` archive.
+    ExportCustomModpack {
+        request_id: u64,
+        instance: String,
+        selection: Vec<String>,
+        name: String,
+        description: String,
+        destination: PathBuf,
+    },
+    /// Exports selected instance files and uploads the `.mrpack` to the API.
+    ShareCustomModpack {
+        request_id: u64,
+        instance: String,
+        selection: Vec<String>,
+        name: String,
+        description: String,
+        author: String,
+        version: String,
+        version_type: String,
+    },
+    /// Rebuilds and uploads a new version of a modpack the user uploaded earlier.
+    UpdateCustomModpack {
+        request_id: u64,
+        pack_id: String,
+        instance: String,
+        selection: Vec<String>,
+        name: String,
+        description: String,
+        author: String,
+        version: String,
+        version_type: String,
+    },
+    /// Deletes a modpack the user uploaded earlier.
+    DeleteCustomModpack {
+        request_id: u64,
+        pack_id: String,
+    },
+    /// Toggles the client's like on a shared custom modpack.
+    ToggleCustomModpackLike {
+        request_id: u64,
+        project_id: String,
+    },
     LoadSeasonManifest(String),
     InstallSeason(SeasonManifest),
     Play(String),
@@ -80,7 +158,9 @@ pub enum Command {
         version: u8,
         vm: String,
     },
-    CheckForUpdate { manual: bool },
+    CheckForUpdate {
+        manual: bool,
+    },
     InstallUpdate(UpdateInfo),
     CancelJob,
     CancelDownloadTask(u64),
@@ -104,7 +184,10 @@ pub enum Event {
     /// Local bootstrap and the initial account-restore grace period have completed.
     StartupReady,
     Settings(Settings),
-    InstanceFiles { instance: String, files: Vec<InstanceFile> },
+    InstanceFiles {
+        instance: String,
+        files: Vec<InstanceFile>,
+    },
     InstanceFileHashUpdated {
         instance: String,
         category: String,
@@ -133,7 +216,44 @@ pub enum Event {
     },
     Instances(Vec<Instance>),
     InstanceSaved(String),
+    InstanceCopied {
+        result: Result<(String, String), String>,
+    },
     InstancesImported(Result<Vec<String>, String>),
+    InstanceTree {
+        instance: String,
+        entries: Result<Vec<InstanceTreeEntry>, String>,
+    },
+    DroppedFilesImported {
+        instance: String,
+        category: String,
+        imported: usize,
+        skipped: Vec<String>,
+        errors: Vec<String>,
+    },
+    CustomModpackExported {
+        request_id: u64,
+        result: Result<PathBuf, String>,
+    },
+    CustomModpackShared {
+        request_id: u64,
+        result: Result<String, String>,
+    },
+    CustomModpackUpdated {
+        request_id: u64,
+        pack_id: String,
+        result: Result<String, String>,
+    },
+    CustomModpackDeleted {
+        request_id: u64,
+        pack_id: String,
+        result: Result<(), String>,
+    },
+    CustomModpackLiked {
+        request_id: u64,
+        project_id: String,
+        result: Result<(u64, bool), String>,
+    },
     SeasonManifestLoaded {
         manifest: Option<SeasonManifest>,
         error: Option<String>,
@@ -147,14 +267,40 @@ pub enum Event {
         request_id: u64,
         results: Vec<CatalogProject>,
         total_hits: Option<usize>,
+        available_game_versions: Vec<String>,
     },
-    CatalogSearchFailed { request_id: u64, error: String },
-    CatalogDetailsLoaded { request_key: String, details: CatalogProjectDetails },
-    CatalogDetailsFailed { request_key: String, error: String },
-    CatalogVersionsLoaded { request_key: String, versions: Vec<CatalogVersion> },
-    CatalogVersionsFailed { request_key: String, error: String },
-    CatalogInstallStarted { request_id: u64, instance: String, project_title: String },
+    CatalogSearchFailed {
+        request_id: u64,
+        error: String,
+    },
+    CatalogDetailsLoaded {
+        request_key: String,
+        details: CatalogProjectDetails,
+    },
+    CatalogDetailsFailed {
+        request_key: String,
+        error: String,
+    },
+    CatalogVersionsLoaded {
+        request_key: String,
+        versions: Vec<CatalogVersion>,
+    },
+    CatalogVersionsFailed {
+        request_key: String,
+        error: String,
+    },
+    CatalogInstallStarted {
+        request_id: u64,
+        instance: String,
+        project_title: String,
+    },
     CatalogInstallFinished {
+        request_id: u64,
+        instance: String,
+        project_title: String,
+        result: Result<(), String>,
+    },
+    CatalogModpackUpdated {
         request_id: u64,
         instance: String,
         project_title: String,
@@ -199,8 +345,13 @@ pub enum Event {
     Error(String),
     UpdateCheckStarted,
     UpdateAvailable(UpdateInfo),
-    UpdateUpToDate { manual: bool },
-    UpdateCheckFailed { manual: bool, error: String },
+    UpdateUpToDate {
+        manual: bool,
+    },
+    UpdateCheckFailed {
+        manual: bool,
+        error: String,
+    },
     UpdateDownloadStarted,
     UpdateInstallReadyToRestart,
     UpdateInstallFailed(String),

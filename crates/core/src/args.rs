@@ -8,7 +8,7 @@ use stl_meta::{Argument, Platform, allowed};
 
 /// Keeps the arguments whose rules match the platform.
 pub(crate) fn select(arguments: &[Argument], platform: Platform) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arguments.len());
     for argument in arguments {
         match argument {
             Argument::Plain(value) => out.push(value.clone()),
@@ -45,7 +45,7 @@ pub(crate) fn substitute(template: &str, values: &HashMap<&str, String>) -> Stri
 /// Splits user-entered JVM arguments on whitespace, honouring quotes.
 /// Backslashes are literal so that Windows paths work.
 pub(crate) fn split(text: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(text.split_whitespace().count().max(1));
     let mut current: Option<String> = None;
     let mut quote = None;
     for c in text.chars() {

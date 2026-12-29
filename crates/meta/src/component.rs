@@ -47,7 +47,6 @@ pub struct ComponentProfile {
     pub tweakers: Vec<String>,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,7 +70,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(index.versions[0].requires[0].equals.as_deref(), Some("1.20.4"));
+        assert_eq!(
+            index.versions[0].requires[0].equals.as_deref(),
+            Some("1.20.4")
+        );
         assert_eq!(index.versions[0].requires[1].equals.as_deref(), None);
     }
 
@@ -88,10 +90,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(profile.main_class, "io.github.zekerzhayard.forgewrapper.installer.Main");
+        assert_eq!(
+            profile.main_class,
+            "io.github.zekerzhayard.forgewrapper.installer.Main"
+        );
         assert_eq!(profile.maven_files.len(), 1);
         assert!(profile.tweakers.is_empty());
-        assert!(profile.minecraft_arguments.as_deref().unwrap().contains("--launchTarget"));
+        assert!(
+            profile
+                .minecraft_arguments
+                .as_deref()
+                .unwrap()
+                .contains("--launchTarget")
+        );
     }
 
     #[test]

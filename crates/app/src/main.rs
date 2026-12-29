@@ -3,12 +3,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod allocator;
 mod app;
 mod catalog_images;
 mod i18n;
+mod loader_icons;
 mod screens;
-mod state;
 mod season_config;
+mod state;
 mod theme;
 mod ui;
 
@@ -16,6 +18,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 use eframe::egui;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: allocator::TrackingAllocator = allocator::TrackingAllocator;
 
 fn data_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("BLAZE_DATA") {
@@ -80,22 +85,64 @@ fn blaze_window_icon() -> egui::IconData {
     for dir in [-1.0_f32, 1.0_f32] {
         let rx = cx + dir * 10.6 * s;
         let ry = cy + 2.2 * s;
-        fill_rect(&mut rgba, rx - 1.3 * s, ry - 4.8 * s, rx + 1.3 * s, ry + 4.8 * s, deep_orange);
+        fill_rect(
+            &mut rgba,
+            rx - 1.3 * s,
+            ry - 4.8 * s,
+            rx + 1.3 * s,
+            ry + 4.8 * s,
+            deep_orange,
+        );
     }
     // Inner floating Blaze rods
     for dir in [-1.0_f32, 1.0_f32] {
         let rx = cx + dir * 7.2 * s;
         let ry = cy - 0.8 * s;
-        fill_rect(&mut rgba, rx - 1.3 * s, ry - 6.5 * s, rx + 1.3 * s, ry + 6.5 * s, gold);
+        fill_rect(
+            &mut rgba,
+            rx - 1.3 * s,
+            ry - 6.5 * s,
+            rx + 1.3 * s,
+            ry + 6.5 * s,
+            gold,
+        );
     }
     // Blaze head + golden crown
-    fill_rect(&mut rgba, cx - 5.3 * s, cy - 5.5 * s, cx + 5.3 * s, cy + 5.1 * s, accent);
-    fill_rect(&mut rgba, cx - 5.3 * s, cy - 5.5 * s, cx + 5.3 * s, cy - 2.3 * s, gold);
+    fill_rect(
+        &mut rgba,
+        cx - 5.3 * s,
+        cy - 5.5 * s,
+        cx + 5.3 * s,
+        cy + 5.1 * s,
+        accent,
+    );
+    fill_rect(
+        &mut rgba,
+        cx - 5.3 * s,
+        cy - 5.5 * s,
+        cx + 5.3 * s,
+        cy - 2.3 * s,
+        gold,
+    );
     // Dark brow + bright yellow glowing eyes
-    fill_rect(&mut rgba, cx - 4.6 * s, cy - 0.8 * s, cx + 4.6 * s, cy + 2.0 * s, brow);
+    fill_rect(
+        &mut rgba,
+        cx - 4.6 * s,
+        cy - 0.8 * s,
+        cx + 4.6 * s,
+        cy + 2.0 * s,
+        brow,
+    );
     for dir in [-1.0_f32, 1.0_f32] {
         let ex = cx + dir * 2.5 * s;
-        fill_rect(&mut rgba, ex - 1.35 * s, cy - 0.4 * s, ex + 1.35 * s, cy + 1.6 * s, eye);
+        fill_rect(
+            &mut rgba,
+            ex - 1.35 * s,
+            cy - 0.4 * s,
+            ex + 1.35 * s,
+            cy + 1.6 * s,
+            eye,
+        );
     }
     // Bottom ember diamond
     for dy in 0..7 {
@@ -114,23 +161,42 @@ fn blaze_window_icon() -> egui::IconData {
 fn main() -> Result<()> {
     let data = data_dir()?;
     i18n::init(&data);
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("blaze")
             .with_icon(std::sync::Arc::new(blaze_window_icon()))
             .with_inner_size([1220.0, 780.0])
             .with_min_inner_size([900.0, 620.0])
             .with_decorations(false)
-            .with_resizable(true),
+            .with_resizable(true)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(target_os = "linux")]
+    {
+        // winit's Wayland backend does not implement file drag-and-drop; use X11
+        // (XWayland on Wayland desktops) whenever an X display is available.
+        let has_x11 = std::env::var("DISPLAY")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if has_x11 {
+            options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11 as _;
+                builder.with_x11();
+            }));
+        }
+    }
+    let print_alloc_stats = std::env::var_os("BLAZE_ALLOC_STATS").is_some();
+    let result = eframe::run_native(
         "Blaze",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::App::new(cc.egui_ctx.clone(), data)?))
         }),
-    )
-    .map_err(|e| anyhow!("{e}"))
+    );
+    if print_alloc_stats {
+        eprintln!("allocator: {}", allocator::report());
+    }
+    result.map_err(|e| anyhow!("{e}"))
 }

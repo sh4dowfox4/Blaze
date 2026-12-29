@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
@@ -206,8 +206,12 @@ mod tests {
         assert!(index.dirty.load(Ordering::Acquire));
 
         // Second check hits cache without needing to re-record, including uppercase SHA-1.
-        let (ok2, new_hash2) =
-            index.verify_without_recording(&file, Some(&hash.to_ascii_uppercase()), Some(11), false);
+        let (ok2, new_hash2) = index.verify_without_recording(
+            &file,
+            Some(&hash.to_ascii_uppercase()),
+            Some(11),
+            false,
+        );
         assert!(ok2);
         assert!(new_hash2.is_none());
 

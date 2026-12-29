@@ -53,18 +53,19 @@ pub struct RuntimeFiles {
 
 pub fn java_executable(java_dir: &Path, component: &str, platform: Platform) -> PathBuf {
     let root = java_dir.join(component);
-    if platform.os == "windows" {
-        return root.join("bin").join("javaw.exe");
-    }
-    if platform.os == "osx" {
-        let bundle = root.join("jre.bundle/Contents/Home/bin/java");
-        let direct = root.join("bin").join("java");
-        if direct.exists() && !bundle.exists() {
-            return direct;
+    match platform.os {
+        "windows" => root.join("bin").join("javaw.exe"),
+        "osx" => {
+            let bundle = root.join("jre.bundle/Contents/Home/bin/java");
+            let direct = root.join("bin").join("java");
+            if direct.exists() && !bundle.exists() {
+                direct
+            } else {
+                bundle
+            }
         }
-        return bundle;
+        _ => root.join("bin").join("java"),
     }
-    root.join("bin").join("java")
 }
 
 /// Resolves a runtime component (named by the version metadata) to its files.
@@ -79,16 +80,16 @@ pub async fn runtime_files(
     if !is_plain_name(component) {
         bail!("invalid runtime name: {component:?}");
     }
-    
+
     type All = HashMap<String, HashMap<String, Vec<Release>>>;
-    
+
     let url = &endpoints.java_runtimes;
     let all: All = if refresh {
         cache.latest(url, "java/all.json").await?.0
     } else {
         cache.cached(url, "java/all.json").await?
     };
-    
+
     let (key, release) = platform
         .runtime_keys()
         .iter()
@@ -100,7 +101,7 @@ pub async fn runtime_files(
                 .map(|release| (candidate, release))
         })
         .with_context(|| format!("no Java runtime {component} for {}", platform.runtime_key()))?;
-    
+
     let name = format!("java/{component}-{key}.json");
     let remote = &release.manifest;
     let manifest: Manifest = cache.pinned(&remote.url, &name, &remote.sha1).await?;
@@ -108,24 +109,25 @@ pub async fn runtime_files(
     let root = java_dir.join(component);
 
     let (item_count, dir_count, link_count) =
-        manifest.files.values().fold(
-            (0usize, 0usize, 0usize),
-            |(items, dirs, links), entry| {
-                match entry.kind.as_str() {
+        manifest
+            .files
+            .values()
+            .fold(
+                (0usize, 0usize, 0usize),
+                |(items, dirs, links), entry| match entry.kind.as_str() {
                     "file" => (items + 1, dirs, links),
                     "directory" => (items, dirs + 1, links),
                     "link" => (items, dirs, links + 1),
                     _ => (items, dirs, links),
-                }
-            },
-        );
-    
+                },
+            );
+
     let mut out = RuntimeFiles {
         items: Vec::with_capacity(item_count),
         dirs: Vec::with_capacity(dir_count),
         links: Vec::with_capacity(link_count),
     };
-    
+
     for (rel, entry) in manifest.files {
         let path = safe_join(&root, &rel)?;
         match entry.kind.as_str() {

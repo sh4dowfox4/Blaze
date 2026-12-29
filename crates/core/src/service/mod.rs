@@ -5,9 +5,9 @@ mod accounts;
 mod jobs;
 mod messages;
 
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -49,6 +49,7 @@ struct Shared {
     game: Mutex<Option<(String, CancellationToken)>>,
     sign_in: Mutex<Option<CancellationToken>>,
     files_refresh: Mutex<Option<CancellationToken>>,
+    account_name: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -80,7 +81,10 @@ impl Shared {
         progress: Arc<Progress>,
         cancel: Option<CancellationToken>,
     ) -> u64 {
-        let id = self.next_download_task_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let id = self
+            .next_download_task_id
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
         self.logger.log(&format!("download task started: {title}"));
         let can_cancel = cancel.is_some();
         self.download_tasks.lock().unwrap().insert(
@@ -109,7 +113,8 @@ impl Shared {
 
     pub(super) fn finish_download_task(&self, id: u64) {
         if let Some((task, _)) = self.download_tasks.lock().unwrap().remove(&id) {
-            self.logger.log(&format!("download task ended: {}", task.title));
+            self.logger
+                .log(&format!("download task ended: {}", task.title));
         }
         (self.notify)();
     }
@@ -134,6 +139,17 @@ impl Shared {
     fn send_instances(&self) {
         self.emit(Event::Instances(crate::instance::list(&self.layout)));
     }
+
+    pub(super) fn set_account_name(&self, name: Option<String>) {
+        *self.account_name.lock().unwrap() = name;
+    }
+
+    pub(super) fn account_name(&self) -> Option<String> {
+        self.account_name.lock().unwrap().clone().or_else(|| {
+            let nickname = self.settings.lock().unwrap().offline_username.clone();
+            (!nickname.trim().is_empty()).then_some(nickname)
+        })
+    }
 }
 
 /// Handle held by the interface. None of its methods block on I/O.
@@ -150,11 +166,7 @@ impl Core {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (sender, events) = std_mpsc::channel();
         let settings = Settings::default();
-        let auth = Auth::new(
-            client.inner().clone(),
-            config.auth,
-            config.tokens,
-        );
+        let auth = Auth::new(client.inner().clone(), config.auth, config.tokens);
         let shared = Arc::new(Shared {
             planner: Planner {
                 layout: layout.clone(),
@@ -183,6 +195,7 @@ impl Core {
             game: Mutex::default(),
             sign_in: Mutex::default(),
             files_refresh: Mutex::default(),
+            account_name: Mutex::new(None),
             layout,
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -322,10 +335,15 @@ async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Comman
         && saved.schema == SETTINGS_SCHEMA
     {
         if !saved.instances_directory.trim().is_empty() {
-            match shared.layout.use_instances_directory(std::path::Path::new(&saved.instances_directory)) {
+            match shared
+                .layout
+                .use_instances_directory(std::path::Path::new(&saved.instances_directory))
+            {
                 Ok(path) => saved.instances_directory = path.display().to_string(),
                 Err(error) => {
-                    shared.logger.log(&format!("Cannot restore custom instances directory: {error:#}"));
+                    shared.logger.log(&format!(
+                        "Cannot restore custom instances directory: {error:#}"
+                    ));
                     saved.instances_directory.clear();
                 }
             }
@@ -334,6 +352,7 @@ async fn serve(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Comman
     }
     let settings = shared.settings.lock().unwrap().clone();
     shared.emit(Event::Settings(settings));
+    jobs::sync_horizon_instance_versions(&shared);
     shared.send_instances();
 
     // Index loading and Microsoft session restore run fully in the background
@@ -396,10 +415,14 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
         let pending = files
             .into_iter()
             .filter(|file| {
-                let active_name = file.filename.strip_suffix(".disabled").unwrap_or(&file.filename);
+                let active_name = file
+                    .filename
+                    .strip_suffix(".disabled")
+                    .unwrap_or(&file.filename);
+                let lower = active_name.to_ascii_lowercase();
                 match file.category.as_str() {
-                    "mods" => active_name.to_ascii_lowercase().ends_with(".jar"),
-                    "shaderpacks" => active_name.to_ascii_lowercase().ends_with(".zip"),
+                    "mods" => lower.ends_with(".jar") || lower.ends_with(".hmod"),
+                    "shaderpacks" => lower.ends_with(".zip"),
                     _ => false,
                 }
             })
@@ -408,7 +431,6 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
             return;
         }
 
-        let instance_root = worker.layout.instance(&instance);
         // Metadata is surfaced as soon as providers respond. Icon downloads
         // run separately with their own small concurrency limit so a slow CDN
         // cannot hold up author/version labels for the rest of the mods.
@@ -419,23 +441,52 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                 let instance = instance.clone();
                 let icon_slots = icon_slots.clone();
                 let cancel = cancel.clone();
-                let jar_path = instance_root.join(&file.category).join(&file.filename);
                 async move {
                     if cancel.is_cancelled() {
                         return;
                     }
-                    let hash_path = jar_path.clone();
-                    let sha1 = match tokio::task::spawn_blocking(move || stl_fetch::sha1_file(&hash_path)).await {
-                        Ok(Ok(sha1)) => sha1,
-                        Ok(Err(error)) => {
-                            worker.logger.log(&format!("could not hash mod {}: {error}", file.filename));
-                            return;
-                        }
+                    let jar_path = match crate::instance::content_file_path(
+                        &worker.layout,
+                        &instance,
+                        &file.category,
+                        &file.filename,
+                    ) {
+                        Ok(path) => path,
                         Err(error) => {
-                            worker.logger.log(&format!("mod hash worker failed for {}: {error}", file.filename));
+                            if !cancel.is_cancelled() {
+                                worker.logger.log(&format!(
+                                    "could not resolve content path for {}: {error:#}",
+                                    file.filename
+                                ));
+                            }
                             return;
                         }
                     };
+                    let hash_path = jar_path.clone();
+                    let sha1 =
+                        match tokio::task::spawn_blocking(move || stl_fetch::sha1_file(&hash_path))
+                            .await
+                        {
+                            Ok(Ok(sha1)) => sha1,
+                            Ok(Err(error)) => {
+                                if !cancel.is_cancelled() {
+                                    worker.logger.log(&format!(
+                                        "could not hash mod {}: {error}",
+                                        file.filename
+                                    ));
+                                }
+                                return;
+                            }
+                            Err(error) => {
+                                if !cancel.is_cancelled() {
+                                    worker.logger.log(&format!(
+                                        "mod hash worker failed for {}: {error}",
+                                        file.filename
+                                    ));
+                                }
+                                return;
+                            }
+                        };
                     if cancel.is_cancelled() {
                         return;
                     }
@@ -445,6 +496,63 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                         filename: file.filename.clone(),
                         sha1: sha1.clone(),
                     });
+                    let active_name = file
+                        .filename
+                        .strip_suffix(".disabled")
+                        .unwrap_or(&file.filename);
+                    if active_name.to_ascii_lowercase().ends_with(".hmod") {
+                        let mut icon_path = match crate::mod_lookup::extract_horizon_mod_icon(
+                            &worker.layout,
+                            &file.category,
+                            &sha1,
+                            &jar_path,
+                        )
+                        .await
+                        {
+                            Ok(path) => path,
+                            Err(error) => {
+                                worker.logger.log(&format!(
+                                    "Horizon mod icon extraction failed for {}: {error:#}",
+                                    file.filename
+                                ));
+                                None
+                            }
+                        };
+                        if icon_path.is_none()
+                            && let Some(project_id) = file.project_id.as_deref()
+                            && let Some(icon_url) =
+                                crate::horizon::project_icon_url(worker.client.inner(), project_id)
+                                    .await
+                        {
+                            match crate::mod_lookup::download_installed_project_icon(
+                                &worker.client,
+                                &worker.layout,
+                                &file.category,
+                                &sha1,
+                                &icon_url,
+                            )
+                            .await
+                            {
+                                Ok(path) => icon_path = path,
+                                Err(error) => worker.logger.log(&format!(
+                                    "Horizon registry icon download failed for {}: {error:#}",
+                                    file.filename
+                                )),
+                            }
+                        }
+                        if let Some(icon_path) = icon_path
+                            && !cancel.is_cancelled()
+                        {
+                            worker.emit(Event::InstanceFileIconUpdated {
+                                instance: instance.clone(),
+                                category: file.category.clone(),
+                                filename: file.filename.clone(),
+                                sha1: sha1.clone(),
+                                icon_path,
+                            });
+                        }
+                        return;
+                    }
                     let mut lookup_file = file.clone();
                     lookup_file.mod_sha1 = Some(sha1.clone());
                     match crate::mod_lookup::resolve_installed_project(
@@ -452,7 +560,9 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                         &worker.layout,
                         &lookup_file,
                         &jar_path,
-                    ).await {
+                    )
+                    .await
+                    {
                         Ok(Some(metadata)) => {
                             if cancel.is_cancelled() {
                                 return;
@@ -494,7 +604,9 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                                         &icon_category,
                                         &icon_sha1,
                                         &icon_url,
-                                    ).await {
+                                    )
+                                    .await
+                                    {
                                         Ok(Some(icon_path)) => {
                                             if !icon_cancel.is_cancelled() {
                                                 icon_worker.emit(Event::InstanceFileIconUpdated {
@@ -506,9 +618,10 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                                                 });
                                             }
                                         }
-                                        Ok(None) => {},
+                                        Ok(None) => {}
                                         Err(error) => icon_worker.logger.log(&format!(
-                                            "mod icon download failed for {}: {error:#}", icon_filename
+                                            "mod icon download failed for {}: {error:#}",
+                                            icon_filename
                                         )),
                                     }
                                 });
@@ -516,7 +629,8 @@ fn refresh_instance_files(shared: &Arc<Shared>, instance: String) {
                         }
                         Ok(None) => {}
                         Err(error) => worker.logger.log(&format!(
-                            "mod metadata lookup failed for {}: {error:#}", file.filename
+                            "mod metadata lookup failed for {}: {error:#}",
+                            file.filename
                         )),
                     }
                 }
@@ -532,14 +646,18 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::CancelSignIn => accounts::cancel(shared),
         Command::SignOut => accounts::sign_out(shared).await,
         Command::LoadVersions => jobs::load_versions(shared.clone()),
-        Command::SearchCatalog { request_id, request } => {
+        Command::SearchCatalog {
+            request_id,
+            request,
+        } => {
             let shared = shared.clone();
             tokio::spawn(async move {
-                match crate::catalog::search(&shared.client, &request).await {
+                match crate::catalog::search(&shared.client, &shared.layout, &request).await {
                     Ok(result) => shared.emit(Event::CatalogSearchResults {
                         request_id,
                         results: result.projects,
                         total_hits: result.total_hits,
+                        available_game_versions: result.available_game_versions,
                     }),
                     Err(error) => shared.emit(Event::CatalogSearchFailed {
                         request_id,
@@ -552,7 +670,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let request_key = request.request_key.clone();
-                match crate::catalog::details(&shared.client, &request).await {
+                match crate::catalog::details(&shared.client, &shared.layout, &request).await {
                     Ok(details) => shared.emit(Event::CatalogDetailsLoaded {
                         request_key,
                         details,
@@ -568,7 +686,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let request_key = request.request_key.clone();
-                match crate::catalog::versions(&shared.client, &request).await {
+                match crate::catalog::versions(&shared.client, &shared.layout, &request).await {
                     Ok(versions) => shared.emit(Event::CatalogVersionsLoaded {
                         request_key,
                         versions,
@@ -580,7 +698,11 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                 }
             });
         }
-        Command::InstallCatalogAuto { request_id, instance, request } => {
+        Command::InstallCatalogAuto {
+            request_id,
+            instance,
+            request,
+        } => {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let project_title = request.project_title.clone();
@@ -619,7 +741,11 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                 });
             });
         }
-        Command::InstallCatalogVersion { request_id, instance, request } => {
+        Command::InstallCatalogVersion {
+            request_id,
+            instance,
+            request,
+        } => {
             let shared = shared.clone();
             tokio::spawn(async move {
                 let project_title = request.project_title.clone();
@@ -636,7 +762,10 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     _ => "mod",
                 };
                 let task_id = shared.begin_cancellable_download_task(
-                    format!("Installing {install_label}: {} · {}", project_title, instance),
+                    format!(
+                        "Installing {install_label}: {} · {}",
+                        project_title, instance
+                    ),
                     progress.clone(),
                     cancel.clone(),
                 );
@@ -704,8 +833,18 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::ImportExternalInstances(imports) => {
             jobs::import_external_instances(shared.clone(), imports);
         }
-        Command::InstallCatalogModpack { request_id, request } => {
+        Command::InstallCatalogModpack {
+            request_id,
+            request,
+        } => {
             jobs::install_catalog_modpack(shared.clone(), request_id, request);
+        }
+        Command::UpdateCatalogModpack {
+            request_id,
+            instance,
+            request,
+        } => {
+            jobs::update_catalog_modpack(shared.clone(), request_id, instance, request);
         }
         Command::InstallCatalogModpackVersion {
             request_id,
@@ -717,6 +856,287 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
         Command::InstallMrpack { archive, instance } => {
             jobs::install_mrpack(shared.clone(), archive, instance);
         }
+        Command::LoadInstanceTree { instance } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let layout = shared.layout.clone();
+                let lookup = instance.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || crate::instance::tree(&layout, &lookup))
+                        .await
+                        .map_err(|error| format!("instance tree task failed: {error}"))
+                        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                shared.emit(Event::InstanceTree {
+                    instance,
+                    entries: result,
+                });
+            });
+        }
+        Command::ImportDroppedFiles {
+            instance,
+            category,
+            paths,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let layout = shared.layout.clone();
+                let lookup = instance.clone();
+                let import_category = category.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::instance::import_dropped_files(
+                        &layout,
+                        &lookup,
+                        &import_category,
+                        &paths,
+                    )
+                })
+                .await;
+                let (imported, skipped, errors) = match result {
+                    Ok(Ok(summary)) => (summary.imported, summary.skipped, summary.errors),
+                    Ok(Err(error)) => (0, Vec::new(), vec![format!("{error:#}")]),
+                    Err(error) => (
+                        0,
+                        Vec::new(),
+                        vec![format!("drop import task failed: {error}")],
+                    ),
+                };
+                if imported > 0 {
+                    refresh_instance_files(&shared, instance.clone());
+                }
+                shared.emit(Event::DroppedFilesImported {
+                    instance,
+                    category,
+                    imported,
+                    skipped,
+                    errors,
+                });
+            });
+        }
+        Command::ExportCustomModpack {
+            request_id,
+            instance,
+            selection,
+            name,
+            description,
+            destination,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let result = crate::custom_modpacks::export_instance_mrpack(
+                    &shared.layout,
+                    &shared.client,
+                    &instance,
+                    &selection,
+                    &name,
+                    &description,
+                    &destination,
+                )
+                .await
+                .map_err(|error| format!("{error:#}"));
+                shared.emit(Event::CustomModpackExported { request_id, result });
+            });
+        }
+        Command::ShareCustomModpack {
+            request_id,
+            instance,
+            selection,
+            name,
+            description,
+            author,
+            version,
+            version_type,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let temp_dir = shared.layout.root.join("updates");
+                let temp_path = temp_dir.join(format!(
+                    "custom-modpack-{}-{request_id}.mrpack",
+                    std::process::id()
+                ));
+                let icon_path = crate::instance::load(&shared.layout, &instance)
+                    .ok()
+                    .and_then(|draft| draft.icon_path);
+                let exported = crate::custom_modpacks::export_instance_mrpack(
+                    &shared.layout,
+                    &shared.client,
+                    &instance,
+                    &selection,
+                    &name,
+                    &description,
+                    &temp_path,
+                )
+                .await;
+                let result = match exported {
+                    Ok(archive) => {
+                        let uploaded = crate::custom_modpacks::upload_custom_modpack(
+                            &shared.client,
+                            &archive,
+                            icon_path.as_deref(),
+                            &name,
+                            &description,
+                            &author,
+                            &version,
+                            &version_type,
+                        )
+                        .await;
+                        match uploaded {
+                            Ok(pack) => {
+                                if !pack.owner_token.trim().is_empty() {
+                                    crate::custom_modpacks::remember_owned_custom_modpack(
+                                        &shared.layout,
+                                        &pack.dto.id,
+                                        &pack.owner_token,
+                                    );
+                                }
+                                Ok(pack.dto.id)
+                            }
+                            Err(error) => Err(format!("{error:#}")),
+                        }
+                    }
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                shared.emit(Event::CustomModpackShared { request_id, result });
+            });
+        }
+        Command::UpdateCustomModpack {
+            request_id,
+            pack_id,
+            instance,
+            selection,
+            name,
+            description,
+            author,
+            version,
+            version_type,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let temp_dir = shared.layout.root.join("updates");
+                let temp_path = temp_dir.join(format!(
+                    "custom-modpack-{}-{request_id}.mrpack",
+                    std::process::id()
+                ));
+                let icon_path = crate::instance::load(&shared.layout, &instance)
+                    .ok()
+                    .and_then(|draft| draft.icon_path);
+                let owner_token =
+                    crate::custom_modpacks::owned_custom_modpack_token(&shared.layout, &pack_id)
+                        .unwrap_or_default();
+                let owner_author = shared.account_name().unwrap_or_default();
+                if owner_token.trim().is_empty() && owner_author.trim().is_empty() {
+                    shared.emit(Event::CustomModpackUpdated {
+                        request_id,
+                        pack_id,
+                        result: Err(
+                            "This modpack was not uploaded from this launcher, so it cannot be updated here."
+                                .into(),
+                        ),
+                    });
+                    return;
+                }
+                let exported = crate::custom_modpacks::export_instance_mrpack(
+                    &shared.layout,
+                    &shared.client,
+                    &instance,
+                    &selection,
+                    &name,
+                    &description,
+                    &temp_path,
+                )
+                .await;
+                let result = match exported {
+                    Ok(archive) => crate::custom_modpacks::update_custom_modpack(
+                        &shared.client,
+                        &pack_id,
+                        &owner_token,
+                        &owner_author,
+                        &archive,
+                        icon_path.as_deref(),
+                        &name,
+                        &description,
+                        &author,
+                        &version,
+                        &version_type,
+                    )
+                    .await
+                    .map(|pack| {
+                        if !pack.owner_token.trim().is_empty() {
+                            crate::custom_modpacks::remember_owned_custom_modpack(
+                                &shared.layout,
+                                &pack.dto.id,
+                                &pack.owner_token,
+                            );
+                        }
+                        pack.dto.id
+                    })
+                    .map_err(|error| format!("{error:#}")),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                shared.emit(Event::CustomModpackUpdated {
+                    request_id,
+                    pack_id,
+                    result,
+                });
+            });
+        }
+        Command::DeleteCustomModpack {
+            request_id,
+            pack_id,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let owner_token =
+                    crate::custom_modpacks::owned_custom_modpack_token(&shared.layout, &pack_id)
+                        .unwrap_or_default();
+                let owner_author = shared.account_name().unwrap_or_default();
+                if owner_token.trim().is_empty() && owner_author.trim().is_empty() {
+                    shared.emit(Event::CustomModpackDeleted {
+                        request_id,
+                        pack_id,
+                        result: Err("This modpack was not uploaded from this launcher.".into()),
+                    });
+                    return;
+                }
+                let result = crate::custom_modpacks::delete_custom_modpack(
+                    &shared.client,
+                    &pack_id,
+                    &owner_token,
+                    &owner_author,
+                )
+                .await
+                .map_err(|error| format!("{error:#}"));
+                if result.is_ok() {
+                    crate::custom_modpacks::forget_owned_custom_modpack(&shared.layout, &pack_id);
+                }
+                shared.emit(Event::CustomModpackDeleted {
+                    request_id,
+                    pack_id,
+                    result,
+                });
+            });
+        }
+        Command::ToggleCustomModpackLike {
+            request_id,
+            project_id,
+        } => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let result = crate::custom_modpacks::toggle_like(
+                    &shared.client,
+                    &shared.layout,
+                    &project_id,
+                )
+                .await
+                .map_err(|error| format!("{error:#}"));
+                shared.emit(Event::CustomModpackLiked {
+                    request_id,
+                    project_id,
+                    result,
+                });
+            });
+        }
         Command::SaveInstance(instance) => match crate::instance::save(&shared.layout, instance) {
             Ok(saved) => {
                 shared.send_instances();
@@ -724,6 +1144,19 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             }
             Err(e) => shared.fail(e),
         },
+        Command::CopyInstance(id) => {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let result = crate::instance::copy(&shared.layout, &id)
+                    .map(|instance| (instance.id, instance.name))
+                    .map_err(|error| format!("{error:#}"));
+                let copied = result.is_ok();
+                shared.emit(Event::InstanceCopied { result });
+                if copied {
+                    shared.send_instances();
+                }
+            });
+        }
         Command::DeleteInstance(id) => jobs::delete(shared, &id),
         Command::RefreshInstanceFiles(id) => {
             refresh_instance_files(shared, id);
@@ -744,15 +1177,13 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
             instance,
             files,
             enabled,
-        } => {
-            match crate::instance::set_files_enabled(&shared.layout, &instance, &files, enabled) {
-                Ok(()) => refresh_instance_files(shared, instance),
-                Err(error) => {
-                    shared.fail(error);
-                    refresh_instance_files(shared, instance);
-                }
+        } => match crate::instance::set_files_enabled(&shared.layout, &instance, &files, enabled) {
+            Ok(()) => refresh_instance_files(shared, instance),
+            Err(error) => {
+                shared.fail(error);
+                refresh_instance_files(shared, instance);
             }
-        }
+        },
         Command::DeleteInstanceFiles { instance, files } => {
             match crate::instance::delete_files(&shared.layout, &instance, &files) {
                 Ok(()) => refresh_instance_files(shared, instance),
@@ -796,7 +1227,9 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     Ok(None) => shared.emit(Event::UpdateUpToDate { manual }),
                     Err(error) => {
                         let message = format!("{error:#}");
-                        shared.logger.log(&format!("update check failed: {message}"));
+                        shared
+                            .logger
+                            .log(&format!("update check failed: {message}"));
                         shared.emit(Event::UpdateCheckFailed {
                             manual,
                             error: message,
@@ -829,7 +1262,9 @@ async fn handle(shared: &Arc<Shared>, command: Command) {
                     }
                     Err(error) => {
                         let message = format!("{error:#}");
-                        shared.logger.log(&format!("update install failed: {message}"));
+                        shared
+                            .logger
+                            .log(&format!("update install failed: {message}"));
                         shared.emit(Event::UpdateInstallFailed(message));
                     }
                 }

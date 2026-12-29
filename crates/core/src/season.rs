@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stl_fetch::{Progress, read_json, safe_join, write_atomic, write_json};
+use stl_fetch::{Progress, read_json, safe_join, write_atomic_async, write_json};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -280,8 +280,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 fn validate_https_url(value: &str, label: &str) -> Result<()> {
-    let url = reqwest::Url::parse(value)
-        .with_context(|| format!("invalid {label} URL"))?;
+    let url = reqwest::Url::parse(value).with_context(|| format!("invalid {label} URL"))?;
     if url.scheme() != "https" || url.host_str().is_none() {
         bail!("{label} URL must use HTTPS and include a host");
     }
@@ -293,20 +292,21 @@ fn validate_relative_path(value: &str) -> Result<()> {
         bail!("invalid relative path: {value:?}");
     }
 
-    let mut parts = Vec::new();
+    let mut normalized = String::with_capacity(value.len());
     for component in Path::new(value).components() {
         match component {
             Component::Normal(part) => {
-                let part = part
-                    .to_str()
-                    .context("relative path is not valid UTF-8")?;
-                parts.push(part);
+                let part = part.to_str().context("relative path is not valid UTF-8")?;
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(part);
             }
             _ => bail!("unsafe relative path: {value:?}"),
         }
     }
 
-    if parts.is_empty() || parts.join("/") != value {
+    if normalized.is_empty() || normalized != value {
         bail!("relative path must be normalized: {value:?}");
     }
 
@@ -383,7 +383,7 @@ pub(crate) async fn download_icon(
         }
         bytes.extend_from_slice(&chunk);
     }
-    write_atomic(destination, &bytes)?;
+    write_atomic_async(destination, bytes).await?;
     Ok(())
 }
 
@@ -412,7 +412,7 @@ pub(crate) async fn install_content(
         client,
         instance_dir.to_path_buf(),
         staging_dir.clone(),
-        content.to_vec(),
+        content,
         progress,
         cancel,
         log,
@@ -423,11 +423,12 @@ pub(crate) async fn install_content(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_and_apply(
     client: reqwest::Client,
     instance_dir: PathBuf,
     staging_dir: PathBuf,
-    content: Vec<SeasonContent>,
+    content: &[SeasonContent],
     progress: Arc<Progress>,
     cancel: CancellationToken,
     log: Arc<dyn Fn(String) + Send + Sync>,
@@ -436,7 +437,7 @@ async fn stage_and_apply(
     tokio::fs::create_dir_all(&extracted_root).await?;
 
     let mut staged_files = Vec::new();
-    let mut target_paths = HashSet::new();
+    let mut target_paths = HashSet::with_capacity(content.len());
 
     for (index, archive) in content.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -475,9 +476,7 @@ async fn stage_and_apply(
             }
             staged_files.push(file);
         }
-        progress
-            .files_done
-            .fetch_add(1, Ordering::Relaxed);
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
         log(format!(
             "{} archive is ready ({extracted_count} files)",
             archive_id
@@ -489,8 +488,7 @@ async fn stage_and_apply(
     }
 
     log("Applying downloaded season files".into());
-    tokio::task::spawn_blocking(move || apply_staged_files(&instance_dir, &staged_files))
-        .await??;
+    tokio::task::spawn_blocking(move || apply_staged_files(&instance_dir, &staged_files)).await??;
 
     Ok(content.len())
 }
@@ -571,8 +569,10 @@ fn extract_archive(
         bail!("season archive {} contains too many entries", content.id);
     }
 
-    let mut staged_files = Vec::new();
+    let mut staged_files = Vec::with_capacity(archive.len().min(MAX_ARCHIVE_ENTRIES));
     let mut extracted_size = 0_u64;
+    // Reuse a single stack buffer for every archive entry.
+    let mut buffer = [0_u8; 64 * 1024];
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -608,7 +608,6 @@ fn extract_archive(
             fs::create_dir_all(parent)?;
         }
         let mut output = File::create(&staged_path)?;
-        let mut buffer = [0_u8; 64 * 1024];
 
         loop {
             let count = entry.read(&mut buffer)?;
@@ -618,7 +617,10 @@ fn extract_archive(
 
             extracted_size = extracted_size.saturating_add(count as u64);
             if extracted_size > MAX_EXTRACTED_SIZE {
-                bail!("season archive {} expands beyond the 8 GB limit", content.id);
+                bail!(
+                    "season archive {} expands beyond the 8 GB limit",
+                    content.id
+                );
             }
 
             output.write_all(&buffer[..count])?;
@@ -634,26 +636,27 @@ fn extract_archive(
 }
 
 fn normalized_relative_path(path: &Path) -> Result<String> {
-    let mut parts = Vec::new();
+    let mut out = String::with_capacity(path.as_os_str().len());
     for component in path.components() {
         match component {
             Component::Normal(value) => {
-                let value = value
-                    .to_str()
-                    .context("archive path is not valid UTF-8")?;
+                let value = value.to_str().context("archive path is not valid UTF-8")?;
                 if value.contains(['\\', ':', '\0']) {
                     bail!("unsafe path in season archive");
                 }
-                parts.push(value.to_owned());
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(value);
             }
             Component::CurDir => {}
             _ => bail!("unsafe path in season archive"),
         }
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         bail!("empty path in season archive");
     }
-    Ok(parts.join("/"))
+    Ok(out)
 }
 
 fn apply_staged_files(instance_dir: &Path, staged_files: &[StagedFile]) -> Result<()> {
@@ -685,9 +688,8 @@ fn apply_staged_files(instance_dir: &Path, staged_files: &[StagedFile]) -> Resul
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&file.staged_path, &destination).with_context(|| {
-            format!("cannot install season file {}", file.relative_path)
-        })?;
+        fs::copy(&file.staged_path, &destination)
+            .with_context(|| format!("cannot install season file {}", file.relative_path))?;
     }
 
     write_json(&marker_path, &ManagedFiles { files: next })?;
@@ -731,7 +733,6 @@ fn ensure_no_symlink_parent(instance_dir: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,7 +766,9 @@ mod tests {
             }"#,
         )
         .expect("example season JSON should parse");
-        manifest.validate().expect("example manifest should be valid");
+        manifest
+            .validate()
+            .expect("example manifest should be valid");
     }
 
     #[test]

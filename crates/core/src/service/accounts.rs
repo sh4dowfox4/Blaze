@@ -25,20 +25,26 @@ fn persist_offline_username(shared: &Shared, username: String) {
 pub(super) async fn restore(shared: Arc<Shared>) {
     let result = shared.auth.lock().await.session().await;
     match result {
-        Ok(Some(session)) => shared.emit(Event::SignedIn {
-            name: session.name().into(),
-            uuid: session.uuid().into(),
-        }),
+        Ok(Some(session)) => {
+            let name: String = session.name().into();
+            shared.set_account_name(Some(name.clone()));
+            shared.emit(Event::SignedIn {
+                name,
+                uuid: session.uuid().into(),
+            });
+        }
         Ok(None) => {
             let offline_nick = shared.settings.lock().unwrap().offline_username.clone();
             if !offline_nick.trim().is_empty()
                 && let Ok(player) = crate::player::Player::offline(&offline_nick)
             {
+                shared.set_account_name(Some(player.name.clone()));
                 shared.emit(Event::SignedInOffline {
                     name: player.name,
                     uuid: player.uuid,
                 });
             } else {
+                shared.set_account_name(None);
                 shared.emit(Event::SignedOut);
             }
         }
@@ -48,11 +54,13 @@ pub(super) async fn restore(shared: Arc<Shared>) {
             if !offline_nick.trim().is_empty()
                 && let Ok(player) = crate::player::Player::offline(&offline_nick)
             {
+                shared.set_account_name(Some(player.name.clone()));
                 shared.emit(Event::SignedInOffline {
                     name: player.name,
                     uuid: player.uuid,
                 });
             } else {
+                shared.set_account_name(None);
                 shared.emit(Event::SignInFailed(format!("{e:#}")));
             }
         }
@@ -66,6 +74,7 @@ pub(super) async fn sign_in_offline(shared: Arc<Shared>, nickname: String) {
             // Clear any stored Microsoft session so offline login always takes precedence.
             let _ = shared.auth.lock().await.sign_out().await;
             persist_offline_username(&shared, player.name.clone());
+            shared.set_account_name(Some(player.name.clone()));
             shared.emit(Event::SignedInOffline {
                 name: player.name,
                 uuid: player.uuid,
@@ -103,8 +112,10 @@ pub(super) fn sign_in(shared: Arc<Shared>) {
         match result {
             Ok((session, warning)) => {
                 persist_offline_username(&shared, String::new());
+                let name: String = session.name().into();
+                shared.set_account_name(Some(name.clone()));
                 shared.emit(Event::SignedIn {
-                    name: session.name().into(),
+                    name,
                     uuid: session.uuid().into(),
                 });
                 if let Some(warning) = warning {
@@ -129,6 +140,7 @@ pub(super) async fn sign_out(shared: &Shared) {
     cancel(shared);
     persist_offline_username(shared, String::new());
     let result = shared.auth.lock().await.sign_out().await;
+    shared.set_account_name(None);
     shared.emit(Event::SignedOut);
     if let Err(e) = result {
         shared.fail(e);

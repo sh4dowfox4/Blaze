@@ -15,14 +15,20 @@ pub struct Layout {
 impl Layout {
     pub fn new(root: PathBuf) -> Self {
         let instances_dir = Arc::new(RwLock::new(root.join("instances")));
-        Self { root, instances_dir }
+        Self {
+            root,
+            instances_dir,
+        }
     }
 
     pub fn meta(&self) -> PathBuf {
         self.root.join("meta")
     }
     pub fn instances(&self) -> PathBuf {
-        self.instances_dir.read().map(|p| p.clone()).unwrap_or_else(|_| self.root.join("instances"))
+        self.instances_dir
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| self.root.join("instances"))
     }
     pub fn instance(&self, id: &str) -> PathBuf {
         self.instances().join(id)
@@ -58,7 +64,10 @@ impl Layout {
         }
         fs::create_dir_all(requested)?;
         let path = requested.canonicalize()?;
-        *self.instances_dir.write().map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? = path.clone();
+        *self
+            .instances_dir
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? = path.clone();
         Ok(path)
     }
 
@@ -77,15 +86,20 @@ impl Layout {
         let current = current.canonicalize()?;
 
         if current == target {
-            *self.instances_dir.write().map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? = target.clone();
+            *self
+                .instances_dir
+                .write()
+                .map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? =
+                target.clone();
             return Ok(target);
         }
         if target.starts_with(&current) || current.starts_with(&target) {
-            bail!("Choose a separate folder for instances, not a parent or child of the current instances folder.");
+            bail!(
+                "Choose a separate folder for instances, not a parent or child of the current instances folder."
+            );
         }
 
-        let entries = fs::read_dir(&current)?
-            .collect::<std::io::Result<Vec<_>>>()?;
+        let entries = fs::read_dir(&current)?.collect::<std::io::Result<Vec<_>>>()?;
         let mut entries_to_copy = Vec::new();
         for entry in &entries {
             let destination = target.join(entry.file_name());
@@ -95,7 +109,10 @@ impl Layout {
                 if destination.is_dir() && destination.join("instance.json").is_file() {
                     continue;
                 }
-                bail!("Cannot move instances: {} already exists in the selected folder.", destination.display());
+                bail!(
+                    "Cannot move instances: {} already exists in the selected folder.",
+                    destination.display()
+                );
             }
             entries_to_copy.push(entry);
         }
@@ -118,7 +135,11 @@ impl Layout {
             }
         }
 
-        *self.instances_dir.write().map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? = target.clone();
+        *self
+            .instances_dir
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance directory lock is unavailable"))? =
+            target.clone();
         Ok(target)
     }
 
@@ -135,7 +156,10 @@ impl Layout {
 fn copy_path_without_symlinks(source: &Path, destination: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
-        bail!("symbolic links cannot be migrated safely: {}", source.display());
+        bail!(
+            "symbolic links cannot be migrated safely: {}",
+            source.display()
+        );
     }
     if metadata.is_dir() {
         fs::create_dir(destination)?;

@@ -34,22 +34,17 @@ impl Platform {
     };
 
     pub fn current() -> Self {
-        if cfg!(target_os = "windows") {
-            if cfg!(target_arch = "aarch64") {
-                Self::WINDOWS_ARM64
-            } else {
-                Self::WINDOWS
-            }
-        } else if cfg!(target_os = "macos") {
-            if cfg!(target_arch = "aarch64") {
-                Self::MACOS_ARM64
-            } else {
-                Self::MACOS_X64
-            }
-        } else if cfg!(target_arch = "aarch64") {
-            Self::LINUX_ARM64
-        } else {
-            Self::LINUX
+        match (
+            cfg!(target_os = "windows"),
+            cfg!(target_os = "macos"),
+            cfg!(target_arch = "aarch64"),
+        ) {
+            (true, _, true) => Self::WINDOWS_ARM64,
+            (true, _, false) => Self::WINDOWS,
+            (false, true, true) => Self::MACOS_ARM64,
+            (false, true, false) => Self::MACOS_X64,
+            (false, false, true) => Self::LINUX_ARM64,
+            (false, false, false) => Self::LINUX,
         }
     }
 

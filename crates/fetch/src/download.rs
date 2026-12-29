@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +13,7 @@ use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::{FileIndex, HttpClient, hash::hex};
+use crate::{FileIndex, HttpClient, hash::hex_encode};
 
 const RETRIES: u32 = 3;
 
@@ -80,19 +81,22 @@ impl Downloader {
         let checker = index.clone();
         let stop = cancel.clone();
         let missing: Vec<Item> = tokio::task::spawn_blocking(move || {
-            let mut seen = HashSet::new();
-            let unique: Vec<Item> = items
-                .into_iter()
-                .filter(|i| seen.insert(i.dest.clone()))
-                .collect();
+            let mut seen = HashSet::with_capacity(items.len());
+            let mut unique = Vec::with_capacity(items.len());
+            unique.extend(items.into_iter().filter(|i| seen.insert(i.dest.clone())));
+            drop(seen);
             let outcomes: Vec<(Option<Item>, Option<(PathBuf, String)>)> = unique
                 .into_par_iter()
                 .map(|i| {
                     if stop.is_cancelled() {
                         return (None, None);
                     }
-                    let (ok, newly_verified) =
-                        checker.verify_without_recording(&i.dest, i.sha1.as_deref(), i.size, rehash);
+                    let (ok, newly_verified) = checker.verify_without_recording(
+                        &i.dest,
+                        i.sha1.as_deref(),
+                        i.size,
+                        rehash,
+                    );
                     if ok {
                         set_executable(&i);
                         let record = newly_verified.map(|hash| (i.dest, hash));
@@ -102,8 +106,9 @@ impl Downloader {
                     }
                 })
                 .collect();
-            let mut missing = Vec::new();
-            let mut newly_verified = Vec::new();
+            let outcome_count = outcomes.len();
+            let mut missing = Vec::with_capacity(outcome_count);
+            let mut newly_verified = Vec::with_capacity(outcome_count);
             for (miss, rec) in outcomes {
                 if let Some(item) = miss {
                     missing.push(item);
@@ -188,14 +193,24 @@ impl Downloader {
                 let mut received = 0;
                 let mut added_total = 0;
                 match self
-                    .fetch_once(item, url, progress, &part.0, &mut received, &mut added_total, cancel)
+                    .fetch_once(
+                        item,
+                        url,
+                        progress,
+                        &part.0,
+                        &mut received,
+                        &mut added_total,
+                        cancel,
+                    )
                     .await
                 {
                     Ok(sha1) => return Ok(sha1),
                     Err(AttemptError { error, retry_after }) => {
                         progress.bytes_done.fetch_sub(received, Ordering::Relaxed);
                         if added_total > 0 {
-                            progress.bytes_total.fetch_sub(added_total, Ordering::Relaxed);
+                            progress
+                                .bytes_total
+                                .fetch_sub(added_total, Ordering::Relaxed);
                         }
                         if cancel.is_cancelled() {
                             bail!("cancelled");
@@ -284,7 +299,7 @@ impl Downloader {
             .map_err(|e| AttemptError::plain(e.into()))?;
         drop(file);
 
-        let sha1 = hex(&hasher.finalize());
+        let sha1 = hex_encode(&hasher.finalize());
         let wrong_size = item.size.is_some_and(|s| s != *received);
         let wrong_hash = item
             .sha1
@@ -339,12 +354,9 @@ fn part_path(dest: &Path) -> PathBuf {
     let id = PART_ID.fetch_add(1, Ordering::Relaxed);
 
     let mut name = dest.as_os_str().to_owned();
-
-    name.push(format!(
-        ".{}.{}.part",
-        std::process::id(),
-        id
-    ));
+    let mut suffix = String::with_capacity(32);
+    let _ = write!(suffix, ".{}.{}.part", std::process::id(), id);
+    name.push(suffix);
 
     name.into()
 }
@@ -421,7 +433,8 @@ mod tests {
 
     #[test]
     fn item_deserializes_without_fallback_urls() {
-        let raw = r#"{"url":"https://a.example/x.jar","dest":"/tmp/x.jar","sha1":null,"size":null}"#;
+        let raw =
+            r#"{"url":"https://a.example/x.jar","dest":"/tmp/x.jar","sha1":null,"size":null}"#;
         let item: Item = serde_json::from_str(raw).expect("deserialize");
         assert!(item.fallback_urls.is_empty());
         assert!(!item.executable);

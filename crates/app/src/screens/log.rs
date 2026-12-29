@@ -33,7 +33,6 @@ fn classify_line(line: &str) -> LogLevel {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
-    let ru = state.settings.language == "ru";
     let instance_id = state.log_instance_id.clone();
     let buffer = instance_id
         .as_deref()
@@ -53,7 +52,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
 
                 if row
                     .add(
-                        theme::outline(RichText::new(if ru { "← Назад" } else { "← Back" }).size(13.0))
+                        theme::outline(RichText::new(crate::i18n::tr("log.back")).size(13.0))
                             .corner_radius(egui::CornerRadius::same(8))
                             .min_size(egui::vec2(82.0, 34.0)),
                     )
@@ -75,19 +74,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         let title = instance_id
                             .as_deref()
                             .map(|id| {
-                                if ru {
-                                    format!("{} — Логи", state.instance_name(id))
-                                } else {
-                                    format!("{} — Logs", state.instance_name(id))
-                                }
+                                crate::i18n::tr("log.title_instance")
+                                    .replace("{name}", &state.instance_name(id))
                             })
-                            .unwrap_or_else(|| {
-                                if ru {
-                                    "Логи игры".into()
-                                } else {
-                                    "Game logs".into()
-                                }
-                            });
+                            .unwrap_or_else(|| crate::i18n::tr("log.title"));
                         ui::truncated_label(
                             title_col,
                             &title,
@@ -98,45 +88,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         );
                         let (badge_text, badge_color) = match (&state.running, state.exit_code) {
                             (Some(id), _) => (
-                                if ru {
-                                    format!("● Запущена · {}", state.instance_name(id))
-                                } else {
-                                    format!("● Running · {}", state.instance_name(id))
-                                },
+                                crate::i18n::tr("log.status_running")
+                                    .replace("{name}", &state.instance_name(id)),
                                 theme::accent(),
                             ),
                             (None, Some(Some(0))) => (
-                                if ru {
-                                    "✓ Завершена (код 0)".to_owned()
-                                } else {
-                                    "✓ Exited cleanly (code 0)".to_owned()
-                                },
+                                crate::i18n::tr("log.status_exited_clean"),
                                 egui::Color32::from_rgb(74, 222, 128),
                             ),
                             (None, Some(Some(code))) => (
-                                if ru {
-                                    format!("✕ Завершена с ошибкой (код {code})")
-                                } else {
-                                    format!("✕ Exited with code {code}")
-                                },
+                                crate::i18n::tr("log.status_exited_code")
+                                    .replace("{code}", &code.to_string()),
                                 theme::ERROR,
                             ),
-                            (None, Some(None)) => (
-                                if ru {
-                                    "■ Остановлена пользователем".to_owned()
-                                } else {
-                                    "■ Stopped by user".to_owned()
-                                },
-                                theme::WARNING,
-                            ),
-                            (None, None) => (
-                                if ru {
-                                    "Ожидание запуска".to_owned()
-                                } else {
-                                    "Idle".to_owned()
-                                },
-                                theme::TEXT_MUTED,
-                            ),
+                            (None, Some(None)) => {
+                                (crate::i18n::tr("log.status_stopped"), theme::WARNING)
+                            }
+                            (None, None) => (crate::i18n::tr("log.status_idle"), theme::TEXT_MUTED),
                         };
                         ui::truncated_label(
                             title_col,
@@ -154,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         if right
                             .add(
                                 theme::danger(
-                                    RichText::new(if ru { "■ Стоп" } else { "■ Stop" })
+                                    RichText::new(format!("■ {}", crate::i18n::tr("home.stop")))
                                         .strong()
                                         .size(13.5)
                                         .color(egui::Color32::WHITE),
@@ -171,18 +139,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                         if right
                             .add_enabled(
                                 idle,
-                                theme::primary(if ru { "Запустить" } else { "Play" })
+                                theme::primary(&crate::i18n::tr("home.play"))
                                     .min_size(egui::vec2(104.0, 36.0)),
                             )
                             .clicked()
                         {
                             if !state.account.is_signed_in() {
-                                let msg = if ru {
-                                    "Для запуска игры войдите в аккаунт (Microsoft или по нику) в Настройках → Основные."
-                                } else {
-                                    "Sign in (Microsoft or offline nickname) in Settings → General to launch the game."
-                                };
-                                state.push_notice(crate::state::Notice::error(msg.to_owned()));
+                                let msg = crate::i18n::tr("log.sign_in_notice");
+                                state.push_notice(crate::state::Notice::error(msg));
                                 if !state.settings_open {
                                     state.settings_snapshot = Some(state.settings.clone());
                                 }
@@ -245,11 +209,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                     [search_width, 32.0],
                     egui::TextEdit::singleline(&mut state.log_search)
                         .align(egui::Align2::LEFT_CENTER)
-                        .hint_text(if ru {
-                            "Поиск по логам…"
-                        } else {
-                            "Search logs…"
-                        }),
+                        .hint_text(crate::i18n::tr("log.search_hint")),
                 );
                 if search.changed() {
                     state.log_copied = false;
@@ -257,7 +217,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
 
                 if level_pill(
                     row,
-                    &format!("{} ({total_count})", if ru { "Все" } else { "All" }),
+                    &format!("{} ({total_count})", crate::i18n::tr("log.filter_all")),
                     state.log_level_filter == 0,
                     theme::accent(),
                 )
@@ -267,7 +227,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 }
                 if level_pill(
                     row,
-                    &format!("WARN ({warn_count})"),
+                    &format!("{} ({warn_count})", crate::i18n::tr("log.filter_warn")),
                     state.log_level_filter == 1,
                     theme::WARNING,
                 )
@@ -277,7 +237,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 }
                 if level_pill(
                     row,
-                    &format!("ERROR ({err_count})"),
+                    &format!("{} ({err_count})", crate::i18n::tr("log.filter_error")),
                     state.log_level_filter == 2,
                     theme::ERROR,
                 )
@@ -289,11 +249,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 let auto_scroll = !state.log_auto_scroll_disabled;
                 if level_pill(
                     row,
-                    if ru {
-                        "Автопрокрутка"
-                    } else {
-                        "Auto-scroll"
-                    },
+                    &crate::i18n::tr("log.auto_scroll"),
                     auto_scroll,
                     theme::accent(),
                 )
@@ -303,11 +259,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 }
 
                 let copy_text = if state.log_copied {
-                    if ru { "Скопировано" } else { "Copied" }
-                } else if ru {
-                    "Копировать"
+                    crate::i18n::tr("notice.copied")
                 } else {
-                    "Copy"
+                    crate::i18n::tr("log.copy")
                 };
                 if row
                     .add(
@@ -317,18 +271,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                     )
                     .clicked()
                 {
-                    let content = filtered
-                        .iter()
-                        .map(|(_, _, line)| line.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut content = String::with_capacity(filtered.len() * 80);
+                    for (index, (_, _, line)) in filtered.iter().enumerate() {
+                        if index > 0 {
+                            content.push('\n');
+                        }
+                        content.push_str(line);
+                    }
                     row.ctx().copy_text(content);
                     state.log_copied = true;
                 }
 
                 if row
                     .add(
-                        theme::neutral(if ru { "Очистить" } else { "Clear" })
+                        theme::neutral(crate::i18n::tr("log.clear"))
                             .min_size(egui::vec2(84.0, 32.0))
                             .corner_radius(egui::CornerRadius::same(8)),
                     )
@@ -359,15 +315,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 term.centered_and_justified(|empty| {
                     empty.label(
                         RichText::new(if total_count == 0 {
-                            if ru {
-                                "Вывод игры появится здесь после запуска."
-                            } else {
-                                "Game output will appear here once launched."
-                            }
-                        } else if ru {
-                            "Нет строк, подходящих под текущий фильтр."
+                            crate::i18n::tr("log.empty")
                         } else {
-                            "No log lines match the current filter."
+                            crate::i18n::tr("log.empty_filtered")
                         })
                         .color(theme::TEXT_MUTED)
                         .size(13.0),
@@ -376,7 +326,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, core: &Core) {
                 return;
             }
 
-            let row_height = term.text_style_height(&egui::TextStyle::Monospace).max(16.0);
+            let row_height = term
+                .text_style_height(&egui::TextStyle::Monospace)
+                .max(16.0);
             egui::ScrollArea::both()
                 .id_salt("blaze-instance-logs-scroll")
                 .auto_shrink([false, false])

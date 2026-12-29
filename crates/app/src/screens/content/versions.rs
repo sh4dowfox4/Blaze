@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Align, Layout, RichText};
 use stl_core::{
-    CatalogProject, CatalogVersion, CatalogVersionsRequest, Command, Core, Instance, LoaderKind,
+    CatalogProject, CatalogProvider, CatalogVersion, CatalogVersionsRequest, Command, Core,
+    Instance, LoaderKind,
 };
 
 use crate::state::State;
@@ -21,9 +22,12 @@ pub(super) fn draw_project_versions(
     core: &Core,
     project: &CatalogProject,
     icons: &HashMap<String, egui::TextureHandle>,
-    russian: bool,
 ) {
-    let request_key = format!("detail:{}:{}", project.provider.as_str(), project.project_id);
+    let request_key = format!(
+        "detail:{}:{}",
+        project.provider.as_str(),
+        project.project_id
+    );
     if state.catalog_versions_for.as_deref() != Some(request_key.as_str()) {
         state.catalog_versions_for = Some(request_key.clone());
         state.catalog_versions.clear();
@@ -49,29 +53,31 @@ pub(super) fn draw_project_versions(
     if state.catalog_versions_loading {
         ui.horizontal(|row| {
             row.spinner();
-            row.label(if russian { "Загружаем все версии…" } else { "Loading all versions…" });
+            row.label(crate::i18n::tr("versions.loading_versions"));
         });
         return;
     }
     if let Some(error) = state.catalog_versions_error.as_ref() {
         ui.colored_label(theme::ERROR, error);
-        if ui.button(if russian { "Повторить" } else { "Retry" }).clicked() {
+        if ui.button(crate::i18n::tr("common.retry")).clicked() {
             state.catalog_versions_for = None;
         }
         return;
     }
     if state.catalog_versions.is_empty() {
-        ui.label(if russian { "Версии не найдены." } else { "No versions found." });
+        ui.label(crate::i18n::tr("versions.no_versions"));
         return;
     }
 
     let versions = state.catalog_versions.clone();
-    let mut game_versions: Vec<String> = versions.iter()
+    let mut game_versions: Vec<String> = versions
+        .iter()
         .flat_map(|version| version.game_versions.iter().cloned())
         .collect();
     game_versions.sort_by(|left, right| compare_game_versions_desc(left, right));
     game_versions.dedup();
-    let mut loaders: Vec<String> = versions.iter()
+    let mut loaders: Vec<String> = versions
+        .iter()
         .flat_map(|version| version.loaders.iter().cloned())
         .filter(|loader| normalized_loader(loader) != "quilt")
         .collect();
@@ -86,14 +92,26 @@ pub(super) fn draw_project_versions(
         egui::ComboBox::from_id_salt("catalog-version-sort")
             .truncate()
             .selected_text(match state.catalog_versions_sort.as_str() {
-                "downloads" => if russian { "По загрузкам" } else { "Downloads" },
-                "name" => if russian { "По имени" } else { "Name" },
-                _ => if russian { "Дата обновления / публикации" } else { "Updated / published" },
+                "downloads" => crate::i18n::tr("versions.sort_downloads"),
+                "name" => crate::i18n::tr("versions.sort_name"),
+                _ => crate::i18n::tr("versions.sort_updated_published"),
             })
             .show_ui(toolbar, |menu| {
-                menu.selectable_value(&mut state.catalog_versions_sort, "published".into(), if russian { "Дата обновления / публикации" } else { "Updated / published" });
-                menu.selectable_value(&mut state.catalog_versions_sort, "downloads".into(), if russian { "По загрузкам" } else { "Downloads" });
-                menu.selectable_value(&mut state.catalog_versions_sort, "name".into(), if russian { "По имени" } else { "Name" });
+                menu.selectable_value(
+                    &mut state.catalog_versions_sort,
+                    "published".into(),
+                    crate::i18n::tr("versions.sort_updated_published"),
+                );
+                menu.selectable_value(
+                    &mut state.catalog_versions_sort,
+                    "downloads".into(),
+                    crate::i18n::tr("versions.sort_downloads"),
+                );
+                menu.selectable_value(
+                    &mut state.catalog_versions_sort,
+                    "name".into(),
+                    crate::i18n::tr("versions.sort_name"),
+                );
             });
 
         toolbar.add_space(10.0);
@@ -106,7 +124,7 @@ pub(super) fn draw_project_versions(
         let refresh_clicked = response.clicked();
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if russian { "Обновить версии" } else { "Refresh versions" });
+            .on_hover_text(crate::i18n::tr("versions.refresh_versions"));
         let icon_color = if refresh_hovered {
             theme::accent()
         } else {
@@ -120,7 +138,7 @@ pub(super) fn draw_project_versions(
 
     ui.horizontal(|filters| {
         let game_filter_label = if state.catalog_versions_game_filter.trim().is_empty() {
-            if russian { "Все версии игры".to_owned() } else { "All game versions".to_owned() }
+            crate::i18n::tr("versions.all_game_versions")
         } else {
             state.catalog_versions_game_filter.clone()
         };
@@ -130,15 +148,19 @@ pub(super) fn draw_project_versions(
             .truncate()
             .show_ui(filters, |menu| {
                 menu.add(
-                    egui::TextEdit::singleline(&mut state.catalog_versions_game_filter).align(egui::Align2::LEFT_CENTER)
-                        .hint_text(if russian { "Найти или ввести версию…" } else { "Search or enter a version…" })
+                    egui::TextEdit::singleline(&mut state.catalog_versions_game_filter)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text(crate::i18n::tr("versions.search_game_version_hint"))
                         .desired_width(210.0),
                 );
-                let game_query = state.catalog_versions_game_filter.trim().to_ascii_lowercase();
+                let game_query = state
+                    .catalog_versions_game_filter
+                    .trim()
+                    .to_ascii_lowercase();
                 menu.selectable_value(
                     &mut state.catalog_versions_game_filter,
                     String::new(),
-                    if russian { "Все версии игры" } else { "All game versions" },
+                    crate::i18n::tr("versions.all_game_versions"),
                 );
                 for version in &game_versions {
                     if game_query.is_empty() || version.to_ascii_lowercase().contains(&game_query) {
@@ -151,54 +173,81 @@ pub(super) fn draw_project_versions(
                 }
             });
 
-        let all_loaders_label = if project.kind == "shaders" {
-            if russian { "Все шейдерные загрузчики" } else { "All shader loaders" }
-        } else if russian {
-            "Все загрузчики"
-        } else {
-            "All mod loaders"
-        };
-        let owned_labels: Vec<(String, String)> = std::iter::once((String::new(), all_loaders_label.to_owned()))
-            .chain(loaders.iter().map(|l| (l.clone(), loader_display(l))))
-            .collect();
-        let borrowed_options: Vec<(&str, &str)> = owned_labels
-            .iter()
-            .map(|(v, l)| (v.as_str(), l.as_str()))
-            .collect();
-        draw_loader_dropdown(
-            filters,
-            "catalog-version-loader-filter",
-            &mut state.catalog_versions_loader_filter,
-            &borrowed_options,
-            all_loaders_label,
-            210.0,
-            icons,
-        );
+        if project.provider != CatalogProvider::Horizon {
+            let all_loaders_label = if project.kind == "shaders" {
+                crate::i18n::tr("versions.all_shader_loaders")
+            } else {
+                crate::i18n::tr("versions.all_mod_loaders")
+            };
+            let owned_labels: Vec<(String, String)> =
+                std::iter::once((String::new(), all_loaders_label.to_owned()))
+                    .chain(loaders.iter().map(|l| (l.clone(), loader_display(l))))
+                    .collect();
+            let borrowed_options: Vec<(&str, &str)> = owned_labels
+                .iter()
+                .map(|(v, l)| (v.as_str(), l.as_str()))
+                .collect();
+            draw_loader_dropdown(
+                filters,
+                "catalog-version-loader-filter",
+                &mut state.catalog_versions_loader_filter,
+                &borrowed_options,
+                &all_loaders_label,
+                210.0,
+                icons,
+            );
+        }
         filters.with_layout(Layout::right_to_left(Align::Center), |right| {
-            right.label(RichText::new(if russian { "R — релиз   B — бета   A — альфа" } else { "R — release   B — beta   A — alpha" }).weak().size(13.5));
+            right.label(
+                RichText::new(crate::i18n::tr("versions.channel_legend"))
+                    .weak()
+                    .size(13.5),
+            );
         });
     });
-    if filters_before != (
-        state.catalog_versions_game_filter.clone(),
-        state.catalog_versions_loader_filter.clone(),
-    ) {
+    if filters_before
+        != (
+            state.catalog_versions_game_filter.clone(),
+            state.catalog_versions_loader_filter.clone(),
+        )
+    {
         state.catalog_versions_page = 0;
     }
     ui.add_space(8.0);
 
-    let game_filter = state.catalog_versions_game_filter.trim().to_ascii_lowercase();
+    let game_filter = state
+        .catalog_versions_game_filter
+        .trim()
+        .to_ascii_lowercase();
     let loader_filter = state.catalog_versions_loader_filter.clone();
-    let mut filtered: Vec<&CatalogVersion> = versions.iter().filter(|version| {
-        let matches_game = game_filter.is_empty()
-            || version.game_versions.iter().any(|value| value.to_ascii_lowercase().contains(&game_filter));
-        let matches_loader = loader_filter.is_empty()
-            || version.loaders.iter().any(|value| normalized_loader(value) == normalized_loader(&loader_filter));
-        matches_game && matches_loader
-    }).collect();
+    let mut filtered: Vec<&CatalogVersion> = versions
+        .iter()
+        .filter(|version| {
+            let matches_game = game_filter.is_empty()
+                || version
+                    .game_versions
+                    .iter()
+                    .any(|value| value.to_ascii_lowercase().contains(&game_filter));
+            let matches_loader = loader_filter.is_empty()
+                || version
+                    .loaders
+                    .iter()
+                    .any(|value| normalized_loader(value) == normalized_loader(&loader_filter));
+            matches_game && matches_loader
+        })
+        .collect();
     match state.catalog_versions_sort.as_str() {
-        "downloads" => filtered.sort_by(|left, right| right.downloads.cmp(&left.downloads)
-            .then_with(|| right.updated.cmp(&left.updated))),
-        "name" => filtered.sort_by(|left, right| left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())),
+        "downloads" => filtered.sort_by(|left, right| {
+            right
+                .downloads
+                .cmp(&left.downloads)
+                .then_with(|| right.updated.cmp(&left.updated))
+        }),
+        "name" => filtered.sort_by(|left, right| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+        }),
         _ => filtered.sort_by(|left, right| right.updated.cmp(&left.updated)),
     }
 
@@ -210,11 +259,17 @@ pub(super) fn draw_project_versions(
     let start = page * PAGE_SIZE;
     let end = (start + PAGE_SIZE).min(total);
     ui.horizontal(|summary| {
-        summary.label(RichText::new(if russian {
-            format!("Показано {}–{} из {} версий", if total == 0 { 0 } else { start + 1 }, end, total)
-        } else {
-            format!("Showing {}–{} of {} versions", if total == 0 { 0 } else { start + 1 }, end, total)
-        }).weak().size(13.0));
+        let first_shown = if total == 0 { 0 } else { start + 1 };
+        summary.label(
+            RichText::new(
+                crate::i18n::tr("versions.showing_range")
+                    .replace("{start}", &first_shown.to_string())
+                    .replace("{end}", &end.to_string())
+                    .replace("{total}", &total.to_string()),
+            )
+            .weak()
+            .size(13.0),
+        );
         summary.with_layout(Layout::right_to_left(Align::Center), |right| {
             let arrow_radius = egui::CornerRadius::same(theme::RADIUS_CONTROL);
             if right
@@ -253,13 +308,11 @@ pub(super) fn draw_project_versions(
                 if right
                     .add(
                         theme::tonal(
-                            RichText::new(number)
-                                .strong()
-                                .color(if target == page {
-                                    theme::accent()
-                                } else {
-                                    theme::TEXT_MUTED
-                                }),
+                            RichText::new(number).strong().color(if target == page {
+                                theme::accent()
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
                             target == page,
                             theme::SURFACE,
                             theme::accent(),
@@ -286,30 +339,31 @@ pub(super) fn draw_project_versions(
         });
     });
 
-    let instances = state.instances.clone();
+    let horizon_project = project.provider == CatalogProvider::Horizon;
+    let instances: Vec<Instance> = state
+        .instances
+        .iter()
+        .filter(|instance| !horizon_project || instance.loader.kind() == LoaderKind::Horizon)
+        .cloned()
+        .collect();
     let installing = state.is_catalog_installing(&project.title);
     if project.kind == "shaders" {
         if total == 0 {
-            ui.label(RichText::new(if russian { "По этим фильтрам ничего не найдено." } else { "No versions match these filters." }).weak());
+            ui.label(RichText::new(crate::i18n::tr("versions.no_match_filters")).weak());
         } else {
             draw_shader_versions_table(
-                ui,
-                state,
-                core,
-                project,
-                icons,
-                russian,
-                &filtered,
-                start,
-                PAGE_SIZE,
-                &instances,
+                ui, state, core, project, icons, &filtered, start, PAGE_SIZE, &instances,
                 installing,
             );
         }
         return;
     }
     egui::ScrollArea::horizontal()
-        .id_salt(("catalog-versions-horizontal", project.provider.as_str(), project.project_id.as_str()))
+        .id_salt((
+            "catalog-versions-horizontal",
+            project.provider.as_str(),
+            project.project_id.as_str(),
+        ))
         .auto_shrink([false, false])
         .show(ui, |table| {
             const CELL_GAP: f32 = 8.0;
@@ -336,20 +390,20 @@ pub(super) fn draw_project_versions(
                 .show(table, |header| {
                     header.set_min_width(inner_width);
                     header.set_max_width(inner_width);
-                    let (header_rect, _) = header.allocate_exact_size(
-                        egui::vec2(inner_width, 30.0),
-                        egui::Sense::hover(),
-                    );
+                    let (header_rect, _) = header
+                        .allocate_exact_size(egui::vec2(inner_width, 30.0), egui::Sense::hover());
                     let headings = [
-                        if russian { "Версия" } else { "Version" },
-                        if russian { "Версия игры" } else { "Game version" },
+                        crate::i18n::tr("game_content.version"),
+                        crate::i18n::tr("content.game_version"),
                         if project.kind == "shaders" {
-                            if russian { "Шейдерный загрузчик" } else { "Shader loader" }
-                        } else if russian { "Загрузчик" } else { "Loader" },
-                        if russian { "Опубликовано / обновлено" } else { "Published / updated" },
-                        if russian { "Вес" } else { "Size" },
-                        if russian { "Загрузки" } else { "Downloads" },
-                        "",
+                            crate::i18n::tr("content.shader_loader")
+                        } else {
+                            crate::i18n::tr("versions.col_loader")
+                        },
+                        crate::i18n::tr("versions.col_published_updated"),
+                        crate::i18n::tr("versions.col_size"),
+                        crate::i18n::tr("versions.col_downloads"),
+                        String::new(),
                     ];
                     for index in 0..7 {
                         let rect = version_cell_rect(header_rect, &widths, CELL_GAP, index);
@@ -361,7 +415,7 @@ pub(super) fn draw_project_versions(
                                 let width = cell.available_width();
                                 ui::truncated_label(
                                     cell,
-                                    headings[index],
+                                    &headings[index],
                                     14.5,
                                     true,
                                     None,
@@ -373,7 +427,11 @@ pub(super) fn draw_project_versions(
                 });
 
             egui::ScrollArea::vertical()
-                .id_salt(("catalog-versions", project.provider.as_str(), project.project_id.as_str()))
+                .id_salt((
+                    "catalog-versions",
+                    project.provider.as_str(),
+                    project.project_id.as_str(),
+                ))
                 .auto_shrink([false, false])
                 .show(table, |list| {
                     for version in filtered.iter().skip(start).take(PAGE_SIZE) {
@@ -444,8 +502,12 @@ pub(super) fn draw_project_versions(
                                     |cell| {
                                         cell.horizontal_wrapped(|badges| {
                                             badges.spacing_mut().item_spacing.x = 4.0;
-                                            let visible_loaders: Vec<&String> = version.loaders.iter()
-                                                .filter(|loader| normalized_loader(loader) != "quilt")
+                                            let visible_loaders: Vec<&String> = version
+                                                .loaders
+                                                .iter()
+                                                .filter(|loader| {
+                                                    normalized_loader(loader) != "quilt"
+                                                })
                                                 .collect();
                                             if visible_loaders.is_empty() {
                                                 badges.label(RichText::new("—").size(14.5));
@@ -453,14 +515,18 @@ pub(super) fn draw_project_versions(
                                                 for loader in visible_loaders.iter().take(2) {
                                                     draw_loader_icon(badges, loader, 17.0, icons);
                                                     badges.label(
-                                                        RichText::new(loader_display(loader)).size(14.0),
+                                                        RichText::new(loader_display(loader))
+                                                            .size(14.0),
                                                     );
                                                 }
                                                 if visible_loaders.len() > 2 {
                                                     badges.label(
-                                                        RichText::new(format!("+{}", visible_loaders.len() - 2))
-                                                            .weak()
-                                                            .size(13.0),
+                                                        RichText::new(format!(
+                                                            "+{}",
+                                                            visible_loaders.len() - 2
+                                                        ))
+                                                        .weak()
+                                                        .size(13.0),
                                                     );
                                                 }
                                             }
@@ -481,7 +547,6 @@ pub(super) fn draw_project_versions(
                                             &format_publish_date(
                                                 &version.published,
                                                 &version.updated,
-                                                russian,
                                             ),
                                             14.5,
                                             false,
@@ -519,9 +584,7 @@ pub(super) fn draw_project_versions(
                                         } else {
                                             "—".into()
                                         };
-                                        cell.label(
-                                            RichText::new(downloads).weak().size(14.5),
-                                        );
+                                        cell.label(RichText::new(downloads).weak().size(14.5));
                                     },
                                 );
 
@@ -560,7 +623,11 @@ pub(super) fn draw_project_versions(
                                             } else {
                                                 cell.visuals().widgets.inactive.fg_stroke.color
                                             };
-                                            cell.painter().circle_filled(button_rect.center(), 17.0, bg);
+                                            cell.painter().circle_filled(
+                                                button_rect.center(),
+                                                17.0,
+                                                bg,
+                                            );
                                             cell.painter().circle_stroke(
                                                 button_rect.center(),
                                                 16.5,
@@ -570,68 +637,114 @@ pub(super) fn draw_project_versions(
                                             if project.kind == "modpacks" {
                                                 let resp = response
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(if russian {
-                                                        "Установить эту версию сборки"
-                                                    } else {
-                                                        "Install this modpack version"
-                                                    });
+                                                    .on_hover_text(crate::i18n::tr(
+                                                        "versions.install_modpack_version",
+                                                    ));
                                                 if resp.clicked() && !installing {
                                                     state.catalog_next_install_request_id = state
                                                         .catalog_next_install_request_id
                                                         .wrapping_add(1)
                                                         .max(1);
-                                                    core.send(Command::InstallCatalogModpackVersion {
-                                                        request_id: state.catalog_next_install_request_id,
-                                                        request: stl_core::CatalogInstallRequest {
-                                                            provider: project.provider,
-                                                            project_id: project.project_id.clone(),
-                                                            project_title: project.title.clone(),
-                                                            kind: project.kind.clone(),
-                                                            version: (*version).clone(),
+                                                    core.send(
+                                                        Command::InstallCatalogModpackVersion {
+                                                            request_id: state
+                                                                .catalog_next_install_request_id,
+                                                            request:
+                                                                stl_core::CatalogInstallRequest {
+                                                                    provider: project.provider,
+                                                                    project_id: project
+                                                                        .project_id
+                                                                        .clone(),
+                                                                    project_title: project
+                                                                        .title
+                                                                        .clone(),
+                                                                    kind: project.kind.clone(),
+                                                                    version: (*version).clone(),
+                                                                },
+                                                            icon_url: project.icon_url.clone(),
                                                         },
-                                                        icon_url: project.icon_url.clone(),
-                                                    });
+                                                    );
                                                 }
                                             } else {
-                                                let requires_mod_loader = project.kind == "mods";
+                                                let requires_mod_loader =
+                                                    project.kind == "mods" && !horizon_project;
                                                 egui::Popup::menu(&response).show(|menu| {
                                                     let menu_width = 320.0;
                                                     menu.set_min_width(menu_width);
                                                     menu.set_max_width(menu_width);
                                                     if instances.is_empty() {
-                                                        menu.label(if russian { "Нет инстансов." } else { "No instances." });
+                                                        menu.label(if horizon_project {
+                                                            crate::i18n::tr(
+                                                                "content.no_horizon_instances_dot",
+                                                            )
+                                                        } else {
+                                                            crate::i18n::tr("versions.no_instances")
+                                                        });
                                                     }
                                                     for instance in &instances {
-                                                        let game_ok = version.game_versions.iter().any(|value| value == &instance.version);
-                                                        let loader_ok = !requires_mod_loader
-                                                            || (!matches!(instance.loader.kind(), LoaderKind::Vanilla | LoaderKind::Horizon)
-                                                                && version.loaders.iter().any(|value| loader_matches(value, instance.loader.kind())));
+                                                        let game_ok =
+                                                            version.game_versions.iter().any(
+                                                                |value| value == &instance.version,
+                                                            );
+                                                        let loader_ok = if horizon_project {
+                                                            instance.loader.kind()
+                                                                == LoaderKind::Horizon
+                                                        } else {
+                                                            !requires_mod_loader
+                                                                || (!matches!(
+                                                                    instance.loader.kind(),
+                                                                    LoaderKind::Vanilla
+                                                                        | LoaderKind::Horizon
+                                                                ) && version
+                                                                    .loaders
+                                                                    .iter()
+                                                                    .any(|value| {
+                                                                        loader_matches(
+                                                                            value,
+                                                                            instance.loader.kind(),
+                                                                        )
+                                                                    }))
+                                                        };
                                                         let compatible = game_ok && loader_ok;
                                                         let enabled = compatible && !installing;
                                                         let item_resp = menu.add_enabled(
                                                             enabled,
-                                                            theme::neutral(format!("{}  ·  {}", instance.name, instance.version))
-                                                                .truncate()
-                                                                .min_size(egui::vec2(menu.available_width(), 30.0)),
+                                                            theme::neutral(format!(
+                                                                "{}  ·  {}",
+                                                                instance.name, instance.version
+                                                            ))
+                                                            .truncate()
+                                                            .min_size(egui::vec2(
+                                                                menu.available_width(),
+                                                                30.0,
+                                                            )),
                                                         );
                                                         let clicked = item_resp.clicked();
                                                         item_resp.on_hover_text(&instance.name);
                                                         if clicked {
-                                                            send_manual_install(state, core, project, version, &instance.id);
+                                                            send_manual_install(
+                                                                state,
+                                                                core,
+                                                                project,
+                                                                version,
+                                                                &instance.id,
+                                                            );
                                                             menu.close();
                                                         }
                                                         if !compatible {
-                                                            let note = if russian {
-                                                                format!("{}: несовместимо", instance.name)
-                                                            } else {
-                                                                format!("{}: incompatible", instance.name)
-                                                            };
+                                                            let note = crate::i18n::tr(
+                                                                "versions.incompatible_instance",
+                                                            )
+                                                            .replace("{name}", &instance.name);
                                                             ui::wrap_elided_label(
                                                                 menu,
                                                                 &note,
                                                                 10.5,
                                                                 false,
-                                                                Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
+                                                                Some(
+                                                                    theme::TEXT_MUTED
+                                                                        .gamma_multiply(0.85),
+                                                                ),
                                                                 menu.available_width(),
                                                                 2,
                                                             );
@@ -640,11 +753,9 @@ pub(super) fn draw_project_versions(
                                                 });
                                                 response
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(if russian {
-                                                        "Установить эту версию"
-                                                    } else {
-                                                        "Install this version"
-                                                    });
+                                                    .on_hover_text(crate::i18n::tr(
+                                                        "versions.install_version",
+                                                    ));
                                             }
                                         }
                                     },
@@ -654,10 +765,9 @@ pub(super) fn draw_project_versions(
                 });
         });
     if total == 0 {
-        ui.label(RichText::new(if russian { "По этим фильтрам ничего не найдено." } else { "No versions match these filters." }).weak());
+        ui.label(RichText::new(crate::i18n::tr("versions.no_match_filters")).weak());
     }
 }
-
 
 fn draw_shader_versions_table(
     ui: &mut egui::Ui,
@@ -665,7 +775,6 @@ fn draw_shader_versions_table(
     core: &Core,
     project: &CatalogProject,
     icons: &HashMap<String, egui::TextureHandle>,
-    russian: bool,
     filtered: &[&CatalogVersion],
     start: usize,
     page_size: usize,
@@ -700,11 +809,11 @@ fn draw_shader_versions_table(
                         egui::Sense::hover(),
                     );
                     let headings = [
-                        if russian { "Версия" } else { "Version" },
-                        if russian { "Версия игры" } else { "Game version" },
-                        if russian { "Шейдерный загрузчик" } else { "Shader loader" },
-                        if russian { "Обновлено" } else { "Updated" },
-                        if russian { "Установка" } else { "Install" },
+                        crate::i18n::tr("game_content.version"),
+                        crate::i18n::tr("content.game_version"),
+                        crate::i18n::tr("content.shader_loader"),
+                        crate::i18n::tr("versions.col_updated"),
+                        crate::i18n::tr("versions.col_install"),
                     ];
                     for index in 0..5 {
                         let cell_rect = version_cell_rect(header_rect, &widths, GAP, index);
@@ -716,7 +825,7 @@ fn draw_shader_versions_table(
                                 let width = cell.available_width();
                                 ui::truncated_label(
                                     cell,
-                                    headings[index],
+                                    &headings[index],
                                     13.5,
                                     true,
                                     None,
@@ -848,7 +957,8 @@ fn draw_shader_versions_table(
                                         .max_rect(cell_rect)
                                         .layout(Layout::left_to_right(Align::Center)),
                                     |cell| {
-                                        let text = format_publish_date(&version.published, &version.updated, russian);
+                                        let text =
+                                            format_publish_date(&version.published, &version.updated);
                                         cell.add(egui::Label::new(RichText::new(text).weak().size(12.5)).truncate());
                                     },
                                 );
@@ -864,26 +974,20 @@ fn draw_shader_versions_table(
                                         if installing {
                                             cell.add_enabled(
                                                 false,
-                                                theme::neutral(if russian {
-                                                    "Загрузка…"
-                                                } else {
-                                                    "Installing…"
-                                                }),
+                                                theme::neutral(crate::i18n::tr(
+                                                    "versions.installing",
+                                                )),
                                             );
                                         } else {
                                             let menu_response = cell.menu_button(
-                                                if russian { "Установить" } else { "Install" },
+                                                crate::i18n::tr("versions.install"),
                                                 |menu| {
                                                     let menu_width = 320.0;
                                                     menu.set_min_width(menu_width);
                                                     menu.set_max_width(menu_width);
                                                     ui::wrap_elided_label(
                                                         menu,
-                                                        if russian {
-                                                            "Выбери инстанс с подходящей версией Minecraft"
-                                                        } else {
-                                                            "Choose an instance with a matching Minecraft version"
-                                                        },
+                                                        &crate::i18n::tr("versions.shader_choose_instance"),
                                                         11.5,
                                                         true,
                                                         None,
@@ -892,11 +996,7 @@ fn draw_shader_versions_table(
                                                     );
                                                     ui::wrap_elided_label(
                                                         menu,
-                                                        if russian {
-                                                            "Для работы шейдеров нужен Iris, OptiFine или Canvas."
-                                                        } else {
-                                                            "A compatible Iris, OptiFine, or Canvas renderer is required."
-                                                        },
+                                                        &crate::i18n::tr("versions.shader_renderer_required"),
                                                         10.5,
                                                         false,
                                                         Some(theme::TEXT_MUTED.gamma_multiply(0.85)),
@@ -905,7 +1005,9 @@ fn draw_shader_versions_table(
                                                     );
                                                     menu.separator();
                                                     if instances.is_empty() {
-                                                        menu.label(if russian { "Нет созданных инстансов." } else { "No instances available." });
+                                                        menu.label(crate::i18n::tr(
+                                                            "versions.no_instances_available",
+                                                        ));
                                                     }
                                                     for instance in instances {
                                                         let compatible = version.game_versions.iter()
@@ -923,11 +1025,10 @@ fn draw_shader_versions_table(
                                                             menu.close();
                                                         }
                                                         if !compatible {
-                                                            let note = if russian {
-                                                                format!("{}: другая версия Minecraft", instance.name)
-                                                            } else {
-                                                                format!("{}: different Minecraft version", instance.name)
-                                                            };
+                                                            let note = crate::i18n::tr(
+                                                                "versions.different_minecraft_version",
+                                                            )
+                                                            .replace("{name}", &instance.name);
                                                             ui::wrap_elided_label(
                                                                 menu,
                                                                 &note,
@@ -941,11 +1042,9 @@ fn draw_shader_versions_table(
                                                     }
                                                 },
                                             );
-                                            menu_response.response.on_hover_text(if russian {
-                                                "Установить этот шейдерпак в инстанс"
-                                            } else {
-                                                "Install this shaderpack into an instance"
-                                            });
+                                            menu_response.response.on_hover_text(crate::i18n::tr(
+                                                "versions.install_shaderpack",
+                                            ));
                                         }
                                     },
                                 );
@@ -956,12 +1055,7 @@ fn draw_shader_versions_table(
         });
 }
 
-fn paint_version_table_separators(
-    ui: &egui::Ui,
-    row_rect: egui::Rect,
-    widths: &[f32],
-    gap: f32,
-) {
+fn paint_version_table_separators(ui: &egui::Ui, row_rect: egui::Rect, widths: &[f32], gap: f32) {
     let stroke = egui::Stroke::new(1.0, theme::TEXT_MUTED.gamma_multiply(0.20));
     let top = row_rect.top() + 8.0;
     let bottom = row_rect.bottom() - 8.0;
@@ -971,20 +1065,30 @@ fn paint_version_table_separators(
     let mut x = row_rect.left();
     for width in widths.iter().take(widths.len().saturating_sub(1)) {
         x += *width + gap * 0.5;
-        ui.painter().line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
+        ui.painter()
+            .line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
         x += gap * 0.5;
     }
 }
 
 fn draw_compact_version_channel(ui: &mut egui::Ui, version_type: &str) {
     let (letter, color, description) = match version_type {
-        "alpha" => ("A", egui::Color32::from_rgb(165, 112, 190), "Alpha"),
-        "beta" => ("B", egui::Color32::from_rgb(203, 145, 59), "Beta"),
+        "alpha" => (
+            "A",
+            egui::Color32::from_rgb(165, 112, 190),
+            crate::i18n::tr("versions.channel_alpha"),
+        ),
+        "beta" => (
+            "B",
+            egui::Color32::from_rgb(203, 145, 59),
+            crate::i18n::tr("versions.channel_beta"),
+        ),
         _ => return,
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
     response.on_hover_text(description);
-    ui.painter().circle_filled(rect.center(), 10.0, color.gamma_multiply(0.24));
+    ui.painter()
+        .circle_filled(rect.center(), 10.0, color.gamma_multiply(0.24));
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -994,15 +1098,8 @@ fn draw_compact_version_channel(ui: &mut egui::Ui, version_type: &str) {
     );
 }
 
-fn version_cell_rect(
-    row_rect: egui::Rect,
-    widths: &[f32],
-    gap: f32,
-    index: usize,
-) -> egui::Rect {
-    let left = row_rect.left()
-        + widths.iter().take(index).sum::<f32>()
-        + gap * index as f32;
+fn version_cell_rect(row_rect: egui::Rect, widths: &[f32], gap: f32, index: usize) -> egui::Rect {
+    let left = row_rect.left() + widths.iter().take(index).sum::<f32>() + gap * index as f32;
     egui::Rect::from_min_size(
         egui::pos2(left, row_rect.top()),
         egui::vec2(widths[index], row_rect.height()),
@@ -1014,12 +1111,45 @@ fn paint_download_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::C
     let stroke = egui::Stroke::new(1.8, color);
     let top = center.y - 8.0;
     let bottom = center.y + 3.0;
-    painter.line_segment([egui::pos2(center.x, top), egui::pos2(center.x, bottom)], stroke);
-    painter.line_segment([egui::pos2(center.x - 4.5, bottom - 4.0), egui::pos2(center.x, bottom + 0.5)], stroke);
-    painter.line_segment([egui::pos2(center.x + 4.5, bottom - 4.0), egui::pos2(center.x, bottom + 0.5)], stroke);
-    painter.line_segment([egui::pos2(center.x - 8.0, center.y + 8.0), egui::pos2(center.x + 8.0, center.y + 8.0)], stroke);
-    painter.line_segment([egui::pos2(center.x - 8.0, center.y + 4.5), egui::pos2(center.x - 8.0, center.y + 8.0)], stroke);
-    painter.line_segment([egui::pos2(center.x + 8.0, center.y + 4.5), egui::pos2(center.x + 8.0, center.y + 8.0)], stroke);
+    painter.line_segment(
+        [egui::pos2(center.x, top), egui::pos2(center.x, bottom)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 4.5, bottom - 4.0),
+            egui::pos2(center.x, bottom + 0.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x + 4.5, bottom - 4.0),
+            egui::pos2(center.x, bottom + 0.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 8.0, center.y + 8.0),
+            egui::pos2(center.x + 8.0, center.y + 8.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 8.0, center.y + 4.5),
+            egui::pos2(center.x - 8.0, center.y + 8.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x + 8.0, center.y + 4.5),
+            egui::pos2(center.x + 8.0, center.y + 8.0),
+        ],
+        stroke,
+    );
 }
 
 fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
@@ -1045,9 +1175,15 @@ fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
     }
 }
 
-fn compare_game_versions_desc(left: &str, right: &str) -> std::cmp::Ordering {
-    let left_parts: Vec<&str> = left.split(|character: char| !character.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect();
-    let right_parts: Vec<&str> = right.split(|character: char| !character.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect();
+pub(super) fn compare_game_versions_desc(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_parts: Vec<&str> = left
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let right_parts: Vec<&str> = right
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
     for (a, b) in left_parts.iter().zip(right_parts.iter()) {
         let order = match (a.parse::<u64>(), b.parse::<u64>()) {
             (Ok(a), Ok(b)) => a.cmp(&b),
@@ -1061,7 +1197,11 @@ fn compare_game_versions_desc(left: &str, right: &str) -> std::cmp::Ordering {
     }
     let common = left_parts.len().min(right_parts.len());
     if left_parts.len() != right_parts.len() {
-        let longer = if left_parts.len() > common { &left_parts[common..] } else { &right_parts[common..] };
+        let longer = if left_parts.len() > common {
+            &left_parts[common..]
+        } else {
+            &right_parts[common..]
+        };
         let is_prerelease = longer.iter().any(|part| {
             let qualifier = part.to_ascii_lowercase();
             ["alpha", "beta", "pre", "preview", "rc", "snapshot"]
@@ -1069,7 +1209,11 @@ fn compare_game_versions_desc(left: &str, right: &str) -> std::cmp::Ordering {
                 .any(|prefix| qualifier.starts_with(prefix))
         });
         let natural_order = if left_parts.len() > right_parts.len() {
-            if is_prerelease { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }
+            if is_prerelease {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
         } else if is_prerelease {
             std::cmp::Ordering::Greater
         } else {
@@ -1082,43 +1226,62 @@ fn compare_game_versions_desc(left: &str, right: &str) -> std::cmp::Ordering {
 
 fn draw_version_channel(ui: &mut egui::Ui, version_type: &str) {
     let (letter, color, description) = match version_type {
-        "alpha" => ("A", egui::Color32::from_rgb(165, 112, 190), "Alpha"),
-        "beta" => ("B", egui::Color32::from_rgb(203, 145, 59), "Beta"),
-        _ => ("R", egui::Color32::from_rgb(35, 135, 84), "Release"),
+        "alpha" => (
+            "A",
+            egui::Color32::from_rgb(165, 112, 190),
+            crate::i18n::tr("versions.channel_alpha"),
+        ),
+        "beta" => (
+            "B",
+            egui::Color32::from_rgb(203, 145, 59),
+            crate::i18n::tr("versions.channel_beta"),
+        ),
+        _ => (
+            "R",
+            egui::Color32::from_rgb(35, 135, 84),
+            crate::i18n::tr("versions.channel_release"),
+        ),
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 30.0), egui::Sense::hover());
     response.on_hover_text(description);
-    ui.painter().circle_filled(rect.center(), 14.0, color.gamma_multiply(0.24));
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(14.0), color);
+    ui.painter()
+        .circle_filled(rect.center(), 14.0, color.gamma_multiply(0.24));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(14.0),
+        color,
+    );
 }
 
 fn format_file_size(size: Option<u64>) -> String {
-    let Some(size) = size else { return "—".into() };
-    if size >= 1024 * 1024 * 1024 {
-        format!("{:.1} GB", size as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else if size >= 1024 * 1024 {
-        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-    } else if size >= 1024 {
-        format!("{:.0} KB", size as f64 / 1024.0)
-    } else {
-        format!("{size} B")
+    let Some(size) = size else {
+        return "—".into();
+    };
+    match size {
+        size if size >= 1024 * 1024 * 1024 => {
+            format!("{:.1} GB", size as f64 / (1024.0 * 1024.0 * 1024.0))
+        }
+        size if size >= 1024 * 1024 => format!("{:.1} MB", size as f64 / (1024.0 * 1024.0)),
+        size if size >= 1024 => format!("{:.0} KB", size as f64 / 1024.0),
+        size => format!("{size} B"),
     }
 }
 
-fn format_publish_date(published: &str, updated: &str, russian: bool) -> String {
+fn format_publish_date(published: &str, updated: &str) -> String {
     let published = published.trim();
     let updated = updated.trim();
     if !updated.is_empty() && updated != published {
         let date = updated.split('T').next().unwrap_or(updated);
-        return format!("{} {date}", if russian { "Обновлено" } else { "Updated" });
+        return crate::i18n::tr("versions.date_updated").replace("{date}", date);
     }
     if published.is_empty() {
         return "—".into();
     }
     let date = published.split('T').next().unwrap_or(published);
-    format!("{} {date}", if russian { "Опубликовано" } else { "Published" })
+    crate::i18n::tr("versions.date_published").replace("{date}", date)
 }
-
 
 pub(super) fn normalized_loader(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -1161,29 +1324,39 @@ pub(super) fn loader_display(value: &str) -> String {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn sorts_game_versions_from_newest_to_oldest() {
-        let mut versions = vec!["1.20.1".to_owned(), "1.21.1".to_owned(), "1.21.10".to_owned(), "1.21".to_owned()];
-        versions.sort_by(|left, right| compare_game_versions_desc(left, right));
-        assert_eq!(versions, vec![
-            "1.21.10".to_owned(),
-            "1.21.1".to_owned(),
-            "1.21".to_owned(),
+        let mut versions = vec![
             "1.20.1".to_owned(),
-        ]);
+            "1.21.1".to_owned(),
+            "1.21.10".to_owned(),
+            "1.21".to_owned(),
+        ];
+        versions.sort_by(|left, right| compare_game_versions_desc(left, right));
+        assert_eq!(
+            versions,
+            vec![
+                "1.21.10".to_owned(),
+                "1.21.1".to_owned(),
+                "1.21".to_owned(),
+                "1.20.1".to_owned(),
+            ]
+        );
     }
 
     #[test]
     fn version_date_prefers_last_update_and_falls_back_to_published() {
-        assert_eq!(format_publish_date("2026-01-01T00:00:00Z", "2026-02-03T00:00:00Z", false), "Updated 2026-02-03");
-        assert_eq!(format_publish_date("2026-01-01T00:00:00Z", "", false), "Published 2026-01-01");
-        assert_eq!(format_publish_date("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", true), "Опубликовано 2026-01-01");
+        assert_eq!(
+            format_publish_date("2026-01-01T00:00:00Z", "2026-02-03T00:00:00Z"),
+            "Updated 2026-02-03"
+        );
+        assert_eq!(
+            format_publish_date("2026-01-01T00:00:00Z", ""),
+            "Published 2026-01-01"
+        );
     }
-
 }

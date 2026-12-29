@@ -38,11 +38,12 @@ pub fn merge(mut base: VersionInfo, child: FabricProfile) -> Result<VersionInfo>
             base.id
         );
     }
-    let mut taken = HashSet::new();
+    let mut taken = HashSet::with_capacity(child.libraries.len());
     for library in &child.libraries {
         taken.insert(Coordinate::parse(&library.name)?.key());
     }
     let mut libraries = child.libraries;
+    libraries.reserve(base.libraries.len());
     for library in base.libraries {
         if !taken.contains(&Coordinate::parse(&library.name)?.key()) {
             libraries.push(library);
@@ -50,7 +51,9 @@ pub fn merge(mut base: VersionInfo, child: FabricProfile) -> Result<VersionInfo>
     }
     base.libraries = libraries;
     base.main_class = child.main_class;
+    base.arguments.game.reserve(child.arguments.game.len());
     base.arguments.game.extend(child.arguments.game);
+    base.arguments.jvm.reserve(child.arguments.jvm.len());
     base.arguments.jvm.extend(child.arguments.jvm);
     Ok(base)
 }

@@ -113,7 +113,9 @@ fn asset_arch_tag(lower_name: &str) -> Option<&'static str> {
         || lower_name.contains("win64")
     {
         Some("x86_64")
-    } else if lower_name.contains("i686") || lower_name.contains("x86") || lower_name.contains("win32")
+    } else if lower_name.contains("i686")
+        || lower_name.contains("x86")
+        || lower_name.contains("win32")
     {
         Some("x86")
     } else {
@@ -191,7 +193,11 @@ pub async fn check_for_update(client: &HttpClient) -> Result<Option<UpdateInfo>>
         .unwrap_or(release.tag_name.trim())
         .to_owned();
 
-    let asset = select_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH);
+    let asset = select_asset(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
     let release_name = release
         .name
         .filter(|s| !s.trim().is_empty())
@@ -304,7 +310,9 @@ pub async fn download_and_apply_update(
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (client, updates_dir, info, progress);
-        bail!("automatic in-place updates are only supported on Windows (.exe) and Linux (.AppImage); please download from GitHub Releases");
+        bail!(
+            "automatic in-place updates are only supported on Windows (.exe) and Linux (.AppImage); please download from GitHub Releases"
+        );
     }
 }
 
@@ -316,18 +324,13 @@ fn resolved_update_target(old_target: &Path, asset_name: Option<&str>) -> PathBu
     if raw.contains("..") || raw.contains('\0') {
         return old_target.to_path_buf();
     }
-    let Some(name) = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && *s != "."
-                && *s != ".."
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        })
-    else {
+    let Some(name) = raw.rsplit(['/', '\\']).next().map(str::trim).filter(|s| {
+        !s.is_empty()
+            && *s != "."
+            && *s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }) else {
         return old_target.to_path_buf();
     };
     match old_target.parent() {
@@ -339,9 +342,12 @@ fn resolved_update_target(old_target: &Path, asset_name: Option<&str>) -> PathBu
 #[cfg(any(target_os = "windows", test))]
 fn escape_windows_batch_path(path: &Path) -> Result<String> {
     let s = path.display().to_string();
-    if s.chars()
-        .any(|c| matches!(c, '"' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '!' | '\0'))
-    {
+    if s.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '!' | '\0'
+        )
+    }) {
         bail!("update path contains characters unsafe for the Windows update script");
     }
     Ok(s.replace('%', "%%"))
@@ -425,7 +431,12 @@ async fn apply_linux_update(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .with_context(|| format!("downloaded AppImage to {}, but failed to launch it", dest.display()))?;
+            .with_context(|| {
+                format!(
+                    "downloaded AppImage to {}, but failed to launch it",
+                    dest.display()
+                )
+            })?;
         Ok(())
     }
 }
@@ -493,8 +504,12 @@ async fn apply_windows_update(
              del \"%~f0\" >nul 2>&1\r\n"
         )
     };
-    std::fs::write(&script_path, script)
-        .with_context(|| format!("failed to write update helper script {}", script_path.display()))?;
+    std::fs::write(&script_path, script).with_context(|| {
+        format!(
+            "failed to write update helper script {}",
+            script_path.display()
+        )
+    })?;
 
     std::process::Command::new("cmd")
         .args(["/C", &script_path.to_string_lossy()])
@@ -544,8 +559,12 @@ mod tests {
         assert!(!is_allowed_github_download_url(
             "http://github.com/sh4dowfox4/Blaze/releases/download/v0.2.0/blaze.exe"
         ));
-        assert!(!is_allowed_github_download_url("https://evil.example/blaze.exe"));
-        assert!(!is_allowed_github_download_url("https://notgithub.com/blaze.exe"));
+        assert!(!is_allowed_github_download_url(
+            "https://evil.example/blaze.exe"
+        ));
+        assert!(!is_allowed_github_download_url(
+            "https://notgithub.com/blaze.exe"
+        ));
     }
 
     #[test]
@@ -571,10 +590,7 @@ mod tests {
             PathBuf::from("/apps/Blaze-0.8.0-x86_64.exe")
         );
         assert_eq!(
-            resolved_update_target(
-                old_linux,
-                Some("Blaze&calc.exe.AppImage")
-            ),
+            resolved_update_target(old_linux, Some("Blaze&calc.exe.AppImage")),
             old_linux.to_path_buf()
         );
     }
@@ -600,8 +616,14 @@ mod tests {
     fn selects_matching_platform_and_arch_assets() {
         let base = "https://github.com/sh4dowfox4/Blaze/releases/download/v0.3.0";
         let assets = vec![
-            asset("Blaze-0.3.0-x86_64.AppImage", &format!("{base}/Blaze-0.3.0-x86_64.AppImage")),
-            asset("Blaze-0.3.0-aarch64.AppImage", &format!("{base}/Blaze-0.3.0-aarch64.AppImage")),
+            asset(
+                "Blaze-0.3.0-x86_64.AppImage",
+                &format!("{base}/Blaze-0.3.0-x86_64.AppImage"),
+            ),
+            asset(
+                "Blaze-0.3.0-aarch64.AppImage",
+                &format!("{base}/Blaze-0.3.0-aarch64.AppImage"),
+            ),
             asset("blaze-x86_64.exe", &format!("{base}/blaze-x86_64.exe")),
             asset("blaze-arm64.exe", &format!("{base}/blaze-arm64.exe")),
         ];

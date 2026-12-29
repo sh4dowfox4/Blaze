@@ -1,16 +1,16 @@
 //! Long-running work: version lists, install, repair and the game itself.
 
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use stl_fetch::{Downloader, Item, Progress, is_sha1};
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +28,7 @@ pub(super) fn load_season_manifest(shared: Arc<Shared>, url: String) {
         let fetched = async {
             let manifest = shared.client.get_json::<SeasonManifest>(&url).await?;
             manifest.validate()?;
-            stl_fetch::write_json(&shared.layout.season_manifest(), &manifest)?;
+            stl_fetch::write_json_async(&shared.layout.season_manifest(), &manifest).await?;
             Ok::<_, anyhow::Error>(manifest)
         }
         .await;
@@ -36,15 +36,18 @@ pub(super) fn load_season_manifest(shared: Arc<Shared>, url: String) {
         let (manifest, error) = match fetched {
             Ok(manifest) => (Some(manifest), None),
             Err(network_error) => {
-                let cached = stl_fetch::read_json::<SeasonManifest>(
-                    &shared.layout.season_manifest(),
-                );
+                let cached =
+                    stl_fetch::read_json_async::<SeasonManifest>(&shared.layout.season_manifest())
+                        .await;
                 match cached {
                     Ok(manifest) if manifest.validate().is_ok() => (
                         Some(manifest),
                         Some(format!("Using the saved server season: {network_error:#}")),
                     ),
-                    _ => (None, Some(format!("Cannot load server season: {network_error:#}"))),
+                    _ => (
+                        None,
+                        Some(format!("Cannot load server season: {network_error:#}")),
+                    ),
                 }
             }
         };
@@ -64,7 +67,11 @@ pub(super) fn install_season(shared: Arc<Shared>, manifest: SeasonManifest) {
     {
         let mut job = shared.job.lock().unwrap();
         let game = shared.game.lock().unwrap();
-        if job.is_some() || game.as_ref().is_some_and(|(running_id, _)| running_id == &id) {
+        if job.is_some()
+            || game
+                .as_ref()
+                .is_some_and(|(running_id, _)| running_id == &id)
+        {
             drop((job, game));
             shared.emit(Event::Error(
                 "Stop the current task or this season instance before installing.".into(),
@@ -96,7 +103,9 @@ pub(super) fn install_season(shared: Arc<Shared>, manifest: SeasonManifest) {
             } else {
                 format!("{error:#}")
             };
-            shared.logger.log(&format!("season install {id}: {message}"));
+            shared
+                .logger
+                .log(&format!("season install {id}: {message}"));
             message
         });
 
@@ -220,13 +229,8 @@ async fn install_season_files(
         shared.emit(Event::JobStage("Downloading season icon"));
         shared.emit(Event::JobLog("Downloading season icon".into()));
         let icon_path = instance_dir.join("season-icon");
-        match season::download_icon(
-            shared.client.inner(),
-            icon_url,
-            &icon_path,
-            cancel.clone(),
-        )
-        .await
+        match season::download_icon(shared.client.inner(), icon_url, &icon_path, cancel.clone())
+            .await
         {
             Ok(()) => instance.icon_path = Some(icon_path),
             Err(error) => {
@@ -261,6 +265,52 @@ pub(super) fn load_versions(shared: Arc<Shared>) {
     });
 }
 
+fn installed_horizon_game_version(layout: &crate::layout::Layout) -> Option<String> {
+    let horizon_dir = layout.root().join("horizon");
+    if let Some(lock) = read_horizon_lock(&horizon_dir) {
+        return Some(lock.version);
+    }
+    let entries = std::fs::read_dir(&horizon_dir).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && let Some(lock) = read_horizon_lock(&entry.path())
+        {
+            return Some(lock.version);
+        }
+    }
+    None
+}
+
+/// Fills in only an empty Minecraft version for Horizon instances. Explicitly
+/// selected versions (for example 26.3) must keep their own Horizon build.
+pub(super) fn sync_horizon_instance_versions(shared: &Arc<Shared>) {
+    let Some(version) = installed_horizon_game_version(&shared.layout) else {
+        return;
+    };
+    let mut changed = false;
+    for mut instance in crate::instance::list(&shared.layout) {
+        if !matches!(instance.loader, Loader::Horizon) || !instance.version.trim().is_empty() {
+            continue;
+        }
+        instance.version = version.clone();
+        match crate::instance::save(&shared.layout, instance) {
+            Ok(saved) => {
+                changed = true;
+                shared.logger.log(&format!(
+                    "Horizon instance {} version filled with {}",
+                    saved.id, version
+                ));
+            }
+            Err(error) => shared.logger.log(&format!(
+                "could not fill Horizon instance version: {error:#}"
+            )),
+        }
+    }
+    if changed {
+        shared.send_instances();
+    }
+}
+
 pub(super) fn load_loader_game_versions(shared: Arc<Shared>, loader: LoaderKind) {
     tokio::spawn(async move {
         let versions = shared
@@ -274,9 +324,16 @@ pub(super) fn load_loader_game_versions(shared: Arc<Shared>, loader: LoaderKind)
 
 pub(super) fn load_loaders(shared: Arc<Shared>, game_version: String, loader: LoaderKind) {
     tokio::spawn(async move {
-        let loaders = shared.planner.loader_versions(loader, &game_version).await
+        let loaders = shared
+            .planner
+            .loader_versions(loader, &game_version)
+            .await
             .map_err(|e| format!("{e:#}"));
-        shared.emit(Event::Loaders { game_version, loader, loaders });
+        shared.emit(Event::Loaders {
+            game_version,
+            loader,
+            loaders,
+        });
     });
 }
 
@@ -285,14 +342,16 @@ pub(super) fn install_default_java(shared: Arc<Shared>) {
 }
 
 fn find_extracted_java_exe(root: &Path, platform: stl_meta::Platform) -> Option<PathBuf> {
-    let exe_name = if platform.os == "windows" {
-        "javaw.exe"
-    } else {
-        "java"
+    let exe_name = match platform.os {
+        "windows" => "javaw.exe",
+        _ => "java",
     };
     let candidates = [
         root.join("bin").join(exe_name),
-        root.join("Contents").join("Home").join("bin").join(exe_name),
+        root.join("Contents")
+            .join("Home")
+            .join("bin")
+            .join(exe_name),
         root.join("jre.bundle")
             .join("Contents")
             .join("Home")
@@ -441,9 +500,8 @@ async fn resolve_custom_java_url(
                         for asset in assets {
                             let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
                             if name.starts_with(&needle_prefix) && name.ends_with(&needle_suffix) {
-                                if let Some(u) = asset
-                                    .get("browser_download_url")
-                                    .and_then(|v| v.as_str())
+                                if let Some(u) =
+                                    asset.get("browser_download_url").and_then(|v| v.as_str())
                                 {
                                     found_url = Some(u.to_owned());
                                     break;
@@ -491,7 +549,9 @@ async fn resolve_custom_java_url(
                         Some(u.to_owned())
                     })
                 })
-                .ok_or_else(|| anyhow::anyhow!("No Azul Zulu Java {version} JRE found for this platform"))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No Azul Zulu Java {version} JRE found for this platform")
+                })?;
             Ok((url, ext))
         }
         "liberica" => {
@@ -527,7 +587,11 @@ async fn resolve_custom_java_url(
                         Some(u.to_owned())
                     })
                 })
-                .ok_or_else(|| anyhow::anyhow!("No BellSoft Liberica Java {version} JRE found for this platform"))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No BellSoft Liberica Java {version} JRE found for this platform"
+                    )
+                })?;
             Ok((url, ext))
         }
         _ => {
@@ -719,9 +783,7 @@ pub(super) fn install_custom_java(
                 let _ = std::fs::remove_file(&archive_clone);
 
                 // If archive extracted into a single wrapper directory, lift its contents up.
-                let top: Vec<_> = std::fs::read_dir(&install_clone)?
-                    .flatten()
-                    .collect();
+                let top: Vec<_> = std::fs::read_dir(&install_clone)?.flatten().collect();
                 if top.len() == 1 && top[0].path().is_dir() {
                     let inner = top[0].path();
                     for item in std::fs::read_dir(&inner)?.flatten() {
@@ -731,8 +793,9 @@ pub(super) fn install_custom_java(
                     let _ = std::fs::remove_dir_all(&inner);
                 }
 
-                let exe = find_extracted_java_exe(&install_clone, platform)
-                    .ok_or_else(|| anyhow::anyhow!("Extracted Java archive does not contain a java executable"))?;
+                let exe = find_extracted_java_exe(&install_clone, platform).ok_or_else(|| {
+                    anyhow::anyhow!("Extracted Java archive does not contain a java executable")
+                })?;
                 if let Err(err) = probe_java_executable(&exe) {
                     let _ = std::fs::remove_dir_all(&install_clone);
                     return Err(err);
@@ -801,7 +864,15 @@ pub(super) fn start(shared: Arc<Shared>, id: String, kind: JobKind, nickname: Op
     let progress = Arc::new(Progress::default());
     *shared.progress.lock().unwrap() = progress.clone();
     let task_id = shared.begin_download_task(
-        format!("{} · {}", if kind == JobKind::Repair { "Repairing Minecraft" } else { "Preparing Minecraft" }, id),
+        format!(
+            "{} · {}",
+            if kind == JobKind::Repair {
+                "Repairing Minecraft"
+            } else {
+                "Preparing Minecraft"
+            },
+            id
+        ),
         progress,
     );
     shared.emit(Event::JobStarted {
@@ -852,7 +923,9 @@ async fn run(
                 if let Some(session) = session {
                     Some(Player::owner(&session))
                 } else {
-                    bail!("Sign in (Microsoft or offline nickname) in Settings → General before launching.");
+                    bail!(
+                        "Sign in (Microsoft or offline nickname) in Settings → General before launching."
+                    );
                 }
             }
         }
@@ -1003,6 +1076,10 @@ async fn run(
     Ok(count)
 }
 
+fn horizon_scan_skips_dir(name: &str) -> bool {
+    matches!(name, "mc" | "builds" | ".local") || name.starts_with(".extract-")
+}
+
 fn find_horizon_executable(dir: &Path, platform: stl_meta::Platform) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut fallback: Option<PathBuf> = None;
@@ -1023,7 +1100,7 @@ fn find_horizon_executable(dir: &Path, platform: stl_meta::Platform) -> Option<P
             } else if name.ends_with(".appimage") || name == "horizon" || name == "horizon-client" {
                 return Some(path);
             }
-        } else if path.is_dir() && fallback.is_none() {
+        } else if path.is_dir() && fallback.is_none() && !horizon_scan_skips_dir(&name) {
             if let Some(inner) = find_horizon_executable(&path, platform) {
                 fallback = Some(inner);
             }
@@ -1046,6 +1123,7 @@ fn find_horizon_prepare_executable(dir: &Path, platform: stl_meta::Platform) -> 
             return Some(path);
         }
         if path.is_dir()
+            && !horizon_scan_skips_dir(&name)
             && let Some(inner) = find_horizon_prepare_executable(&path, platform)
         {
             return Some(inner);
@@ -1263,8 +1341,8 @@ fn parse_missing_horizon_library(output: &str) -> Option<String> {
         let path_tok = after.split_whitespace().next().unwrap_or("");
         let norm = path_tok.replace('\\', "/");
         if let Some(after_libs) = norm.split("/libraries/").nth(1) {
-            let rel = after_libs
-                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | ')'));
+            let rel =
+                after_libs.trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | ')'));
             if !rel.is_empty() && !rel.contains("..") && !rel.starts_with('/') {
                 return Some(rel.to_owned());
             }
@@ -1280,7 +1358,11 @@ fn link_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     }
     if std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).with_context(|| {
-            format!("cannot stage library {} to {}", src.display(), dst.display())
+            format!(
+                "cannot stage library {} to {}",
+                src.display(),
+                dst.display()
+            )
         })?;
     }
     Ok(())
@@ -1295,7 +1377,8 @@ async fn stage_libraries_from_version_json(
     mc_dir: &Path,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let bytes = std::fs::read(version_json)
+    let bytes = tokio::fs::read(version_json)
+        .await
         .with_context(|| format!("cannot read {}", version_json.display()))?;
     let parsed: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid JSON in {}", version_json.display()))?;
@@ -1305,11 +1388,11 @@ async fn stage_libraries_from_version_json(
     let libs_root = mc_dir.join("libraries");
     let maven_root = shared.layout.store().join("maven");
     let platform = shared.planner.platform;
-    std::fs::create_dir_all(&libs_root)?;
+    tokio::fs::create_dir_all(&libs_root).await?;
 
-    let mut missing_downloads: Vec<Item> = Vec::new();
-    let mut link_after: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut seen_dst = std::collections::HashSet::new();
+    let mut missing_downloads: Vec<Item> = Vec::with_capacity(libraries.len());
+    let mut link_after: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(libraries.len());
+    let mut seen_dst = std::collections::HashSet::with_capacity(libraries.len());
 
     let mut queue_entry = |entry: &serde_json::Value| -> Result<()> {
         let Some(rel_path) = entry.get("path").and_then(|v| v.as_str()) else {
@@ -1355,13 +1438,7 @@ async fn stage_libraries_from_version_json(
         if dest != dst {
             link_after.push((dest.clone(), dst));
         }
-        missing_downloads.push(Item::new(
-            url.to_owned(),
-            dest,
-            sha1,
-            size,
-            false,
-        ));
+        missing_downloads.push(Item::new(url.to_owned(), dest, sha1, size, false));
         Ok(())
     };
 
@@ -1380,7 +1457,9 @@ async fn stage_libraries_from_version_json(
     }
 
     if !missing_downloads.is_empty() {
-        shared.emit(Event::JobStage("Downloading Minecraft libraries for Horizon"));
+        shared.emit(Event::JobStage(
+            "Downloading Minecraft libraries for Horizon",
+        ));
         shared.emit(Event::JobLog(format!(
             "Downloading {} missing Minecraft library file(s) for Horizon…",
             missing_downloads.len()
@@ -1391,7 +1470,13 @@ async fn stage_libraries_from_version_json(
         };
         let progress = shared.progress.lock().unwrap().clone();
         downloader
-            .ensure(missing_downloads, shared.index.clone(), false, progress, cancel)
+            .ensure(
+                missing_downloads,
+                shared.index.clone(),
+                false,
+                progress,
+                cancel,
+            )
             .await?;
         if let Err(err) = shared.index.save() {
             shared
@@ -1437,8 +1522,8 @@ async fn download_single_horizon_library(
             candidate_jsons.push(p);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(mc_dir.join("versions")) {
-        for entry in entries.flatten() {
+    if let Ok(mut entries) = tokio::fs::read_dir(mc_dir.join("versions")).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
             let ver = entry.file_name().to_string_lossy().into_owned();
             let p = entry.path().join(format!("{ver}.json"));
             if p.is_file() && !candidate_jsons.contains(&p) {
@@ -1450,7 +1535,7 @@ async fn download_single_horizon_library(
     let norm_target = rel_path.replace('\\', "/");
     let mut found: Option<(String, Option<String>, Option<u64>)> = None;
     'search: for json_path in candidate_jsons {
-        let Ok(bytes) = std::fs::read(&json_path) else {
+        let Ok(bytes) = tokio::fs::read(&json_path).await else {
             continue;
         };
         let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -1463,18 +1548,19 @@ async fn download_single_horizon_library(
             let Some(downloads) = lib.get("downloads") else {
                 continue;
             };
-            let mut entries_to_check: Vec<&serde_json::Value> = Vec::new();
-            if let Some(artifact) = downloads.get("artifact") {
-                entries_to_check.push(artifact);
-            }
-            if let Some(classifiers) = downloads.get("classifiers").and_then(|v| v.as_object()) {
-                entries_to_check.extend(classifiers.values());
-            }
-            for entry in entries_to_check {
+            let classifiers = downloads.get("classifiers").and_then(|v| v.as_object());
+            for entry in downloads
+                .get("artifact")
+                .into_iter()
+                .chain(classifiers.into_iter().flat_map(|map| map.values()))
+            {
                 let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if path.replace('\\', "/") == norm_target {
+                // Avoid allocating a normalized copy unless the entry uses Windows separators.
+                let normalized_matches = path == norm_target
+                    || (path.contains('\\') && path.replace('\\', "/") == norm_target);
+                if normalized_matches {
                     let Some(url) = entry
                         .get("url")
                         .and_then(|v| v.as_str())
@@ -1522,13 +1608,7 @@ async fn download_single_horizon_library(
     };
     downloader
         .ensure(
-            vec![Item::new(
-                url,
-                dest.clone(),
-                sha1,
-                size,
-                false,
-            )],
+            vec![Item::new(url, dest.clone(), sha1, size, false)],
             shared.index.clone(),
             false,
             progress,
@@ -1592,10 +1672,13 @@ async fn download_pinned_server_jar(
     if !is_sha1(expected_sha1) {
         bail!("invalid pinned server.jar sha1: {expected_sha1:?}");
     }
-    let dir = mc_dir.join("versions").join(format!("pinned-{expected_sha1}"));
+    let dir = mc_dir
+        .join("versions")
+        .join(format!("pinned-{expected_sha1}"));
     let dest = dir.join("server.jar");
     if dest.is_file()
-        && stl_fetch::sha1_file(&dest)
+        && stl_fetch::sha1_file_async(&dest)
+            .await
             .map(|a| a.eq_ignore_ascii_case(expected_sha1))
             .unwrap_or(false)
     {
@@ -1646,9 +1729,9 @@ async fn download_pinned_server_jar(
     drop(file);
     progress.files_done.store(1, Ordering::Relaxed);
 
-    let actual = stl_fetch::sha1_file(&tmp)?;
+    let actual = stl_fetch::sha1_file_async(&tmp).await?;
     if !actual.eq_ignore_ascii_case(expected_sha1) {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tokio::fs::remove_file(&tmp).await;
         bail!("pinned server.jar SHA-1 mismatch (expected {expected_sha1}, got {actual})");
     }
     std::fs::rename(&tmp, &dest)?;
@@ -1670,7 +1753,10 @@ fn parse_missing_horizon_server_version(output: &str) -> Option<String> {
 
 fn find_horizon_server_jar(mc_dir: &Path, preferred_ver: &str) -> Option<PathBuf> {
     if !preferred_ver.is_empty() {
-        let p = mc_dir.join("versions").join(preferred_ver).join("server.jar");
+        let p = mc_dir
+            .join("versions")
+            .join(preferred_ver)
+            .join("server.jar");
         if p.is_file() {
             return Some(p);
         }
@@ -1700,7 +1786,8 @@ async fn ensure_horizon_server_jar(
     if !json_path.is_file() {
         return Ok(None);
     }
-    let json_bytes = std::fs::read(&json_path)
+    let json_bytes = tokio::fs::read(&json_path)
+        .await
         .with_context(|| format!("cannot read {}", json_path.display()))?;
     let parsed: serde_json::Value = serde_json::from_slice(&json_bytes)
         .with_context(|| format!("invalid JSON in {}", json_path.display()))?;
@@ -1715,7 +1802,8 @@ async fn ensure_horizon_server_jar(
 
     if dest.is_file() {
         let valid = match expected_sha1 {
-            Some(sha) if is_sha1(sha) => stl_fetch::sha1_file(&dest)
+            Some(sha) if is_sha1(sha) => stl_fetch::sha1_file_async(&dest)
+                .await
                 .map(|actual| actual.eq_ignore_ascii_case(sha))
                 .unwrap_or(false),
             _ => true,
@@ -1725,7 +1813,9 @@ async fn ensure_horizon_server_jar(
         }
     }
 
-    shared.emit(Event::JobStage("Downloading Minecraft server.jar for Horizon"));
+    shared.emit(Event::JobStage(
+        "Downloading Minecraft server.jar for Horizon",
+    ));
     shared.emit(Event::JobLog(format!(
         "Downloading Minecraft {mc_version} server.jar from {url}"
     )));
@@ -1770,14 +1860,15 @@ async fn ensure_horizon_server_jar(
     if let Some(sha) = expected_sha1
         && is_sha1(sha)
     {
-        let actual = stl_fetch::sha1_file(&tmp)?;
+        let actual = stl_fetch::sha1_file_async(&tmp).await?;
         if !actual.eq_ignore_ascii_case(sha) {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = tokio::fs::remove_file(&tmp).await;
             bail!("downloaded server.jar SHA-1 mismatch (expected {sha}, got {actual})");
         }
     }
 
-    std::fs::rename(&tmp, &dest)
+    tokio::fs::rename(&tmp, &dest)
+        .await
         .with_context(|| format!("cannot save server.jar to {}", dest.display()))?;
     Ok(Some(dest))
 }
@@ -1792,7 +1883,10 @@ struct HorizonLock {
 }
 
 fn read_horizon_lock(horizon_root: &Path) -> Option<HorizonLock> {
-    let lock_path = horizon_root.join("research-lock.json");
+    read_horizon_lock_file(&horizon_root.join("research-lock.json"))
+}
+
+fn read_horizon_lock_file(lock_path: &Path) -> Option<HorizonLock> {
     let bytes = std::fs::read(lock_path).ok()?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let mc = json.get("minecraft")?;
@@ -1802,16 +1896,8 @@ fn read_horizon_lock(horizon_root: &Path) -> Option<HorizonLock> {
         .as_str()?
         .trim()
         .to_ascii_lowercase();
-    let client_sha1 = mc
-        .get("client_sha1")?
-        .as_str()?
-        .trim()
-        .to_ascii_lowercase();
-    let server_sha1 = mc
-        .get("server_sha1")?
-        .as_str()?
-        .trim()
-        .to_ascii_lowercase();
+    let client_sha1 = mc.get("client_sha1")?.as_str()?.trim().to_ascii_lowercase();
+    let server_sha1 = mc.get("server_sha1")?.as_str()?.trim().to_ascii_lowercase();
     let java_major = mc
         .get("java_major")
         .and_then(|v| v.as_u64())
@@ -1921,9 +2007,9 @@ async fn ensure_horizon_assets(
         )
         .await
     {
-        shared
-            .logger
-            .log(&format!("warning: horizon asset index download failed: {err:#}"));
+        shared.logger.log(&format!(
+            "warning: horizon asset index download failed: {err:#}"
+        ));
         return;
     }
     let Ok(index_bytes) = std::fs::read(&index_path) else {
@@ -1936,8 +2022,8 @@ async fn ensure_horizon_assets(
         return;
     };
     let objects_dir = assets_src.join("objects");
-    let mut items = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(objects.len());
+    let mut seen = std::collections::HashSet::with_capacity(objects.len());
     for obj in objects.values() {
         let Some(hash) = obj
             .get("hash")
@@ -1993,12 +2079,13 @@ async fn ensure_horizon_pinned_minecraft(
 ) -> Result<(serde_json::Value, PathBuf)> {
     let ver = &lock.version;
     let ver_dir = mc_dir.join("versions").join(ver);
-    std::fs::create_dir_all(&ver_dir)?;
+    tokio::fs::create_dir_all(&ver_dir).await?;
 
     // 1. Exact pinned Mojang version JSON.
     let manifest_path = ver_dir.join(format!("{ver}.json"));
     let manifest_ok = manifest_path.is_file()
-        && stl_fetch::sha1_file(&manifest_path)
+        && stl_fetch::sha1_file_async(&manifest_path)
+            .await
             .map(|a| a.eq_ignore_ascii_case(&lock.manifest_sha1))
             .unwrap_or(false);
     if !manifest_ok {
@@ -2006,7 +2093,9 @@ async fn ensure_horizon_pinned_minecraft(
             "https://piston-meta.mojang.com/v1/packages/{}/{ver}.json",
             lock.manifest_sha1
         );
-        shared.emit(Event::JobStage("Fetching pinned Minecraft manifest for Horizon"));
+        shared.emit(Event::JobStage(
+            "Fetching pinned Minecraft manifest for Horizon",
+        ));
         shared.emit(Event::JobLog(format!(
             "Downloading pinned Minecraft {ver} manifest from {url}"
         )));
@@ -2016,19 +2105,20 @@ async fn ensure_horizon_pinned_minecraft(
             .await
             .with_context(|| format!("failed to download pinned manifest {url}"))?;
         let tmp = ver_dir.join(format!("{ver}.json.tmp"));
-        std::fs::write(&tmp, &raw)?;
-        let actual = stl_fetch::sha1_file(&tmp)?;
+        tokio::fs::write(&tmp, &raw).await?;
+        let actual = stl_fetch::sha1_file_async(&tmp).await?;
         if !actual.eq_ignore_ascii_case(&lock.manifest_sha1) {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = tokio::fs::remove_file(&tmp).await;
             bail!(
                 "pinned manifest SHA-1 mismatch for {ver} (expected {}, got {actual})",
                 lock.manifest_sha1
             );
         }
-        std::fs::rename(&tmp, &manifest_path)?;
+        tokio::fs::rename(&tmp, &manifest_path).await?;
     }
 
-    let manifest_bytes = std::fs::read(&manifest_path)
+    let manifest_bytes = tokio::fs::read(&manifest_path)
+        .await
         .with_context(|| format!("cannot read {}", manifest_path.display()))?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .with_context(|| format!("invalid JSON in {}", manifest_path.display()))?;
@@ -2042,7 +2132,8 @@ async fn ensure_horizon_pinned_minecraft(
     // 2. Pinned client JAR.
     let client_path = ver_dir.join(format!("{ver}.jar"));
     let client_ok = client_path.is_file()
-        && stl_fetch::sha1_file(&client_path)
+        && stl_fetch::sha1_file_async(&client_path)
+            .await
             .map(|a| a.eq_ignore_ascii_case(&lock.client_sha1))
             .unwrap_or(false);
     if !client_ok {
@@ -2058,8 +2149,12 @@ async fn ensure_horizon_pinned_minecraft(
                 .and_then(|v| v.as_str())
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or(&fallback_url);
-            let size = client_obj.and_then(|c| c.get("size")).and_then(|v| v.as_u64());
-            shared.emit(Event::JobStage("Downloading Minecraft client.jar for Horizon"));
+            let size = client_obj
+                .and_then(|c| c.get("size"))
+                .and_then(|v| v.as_u64());
+            shared.emit(Event::JobStage(
+                "Downloading Minecraft client.jar for Horizon",
+            ));
             shared.emit(Event::JobLog(format!(
                 "Downloading pinned Minecraft {ver} client.jar from {url}"
             )));
@@ -2089,7 +2184,8 @@ async fn ensure_horizon_pinned_minecraft(
     // 3. Pinned server JAR.
     let server_path = ver_dir.join("server.jar");
     let server_ok = server_path.is_file()
-        && stl_fetch::sha1_file(&server_path)
+        && stl_fetch::sha1_file_async(&server_path)
+            .await
             .map(|a| a.eq_ignore_ascii_case(&lock.server_sha1))
             .unwrap_or(false);
     if !server_ok {
@@ -2103,8 +2199,12 @@ async fn ensure_horizon_pinned_minecraft(
             .and_then(|v| v.as_str())
             .filter(|u| !u.trim().is_empty())
             .unwrap_or(&fallback_url);
-        let size = server_obj.and_then(|s| s.get("size")).and_then(|v| v.as_u64());
-        shared.emit(Event::JobStage("Downloading Minecraft server.jar for Horizon"));
+        let size = server_obj
+            .and_then(|s| s.get("size"))
+            .and_then(|v| v.as_u64());
+        shared.emit(Event::JobStage(
+            "Downloading Minecraft server.jar for Horizon",
+        ));
         shared.emit(Event::JobLog(format!(
             "Downloading pinned Minecraft {ver} server.jar from {url}"
         )));
@@ -2184,8 +2284,7 @@ async fn ensure_horizon_java(
     }
 
     if found_exe.is_none() {
-        let default_path =
-            PathBuf::from(shared.settings.lock().unwrap().default_java_path.trim());
+        let default_path = PathBuf::from(shared.settings.lock().unwrap().default_java_path.trim());
         if default_path.is_file()
             && crate::gc::infer_java_major_from_path(&default_path) == Some(java_major)
         {
@@ -2310,21 +2409,17 @@ async fn run_horizon_prepare_cmd(
             "PATH",
             format!("{}{sep}{}", bin_dir.display(), existing.to_string_lossy()),
         );
-        shared.logger.log(&format!(
-            "horizon-prepare JAVA_HOME={}",
-            home.display()
-        ));
+        shared
+            .logger
+            .log(&format!("horizon-prepare JAVA_HOME={}", home.display()));
     }
 
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let child = cmd.spawn().with_context(|| {
-        format!(
-            "cannot run horizon-prepare at {}",
-            prepare_exe.display()
-        )
-    })?;
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("cannot run horizon-prepare at {}", prepare_exe.display()))?;
 
     let output = tokio::select! {
         _ = cancel.cancelled() => bail!("cancelled"),
@@ -2367,7 +2462,9 @@ async fn run_horizon_sounds_cmd(
     cancel: CancellationToken,
 ) {
     shared.emit(Event::JobStage("Copying Horizon sounds"));
-    shared.emit(Event::JobLog("Copying sounds into Horizon resources…".into()));
+    shared.emit(Event::JobLog(
+        "Copying sounds into Horizon resources…".into(),
+    ));
     let mut cmd = tokio::process::Command::new(prepare_exe);
     cmd.arg("sounds")
         .arg("--root")
@@ -2512,14 +2609,8 @@ async fn ensure_horizon_resources_prepared(
         {
             let hint_ver = parse_imported_horizon_client_version(&err_text)
                 .unwrap_or_else(|| preferred_ver.clone());
-            if download_single_horizon_library(
-                shared,
-                &mc_dir,
-                &hint_ver,
-                &rel_lib,
-                cancel.clone(),
-            )
-            .await?
+            if download_single_horizon_library(shared, &mc_dir, &hint_ver, &rel_lib, cancel.clone())
+                .await?
             {
                 last_err = match run_horizon_prepare_cmd(
                     shared,
@@ -2569,7 +2660,9 @@ async fn ensure_horizon_resources_prepared(
         if let Some((url, dest)) = parse_horizon_pinned_manifest_hint(&err_text)
             && fetched_manifests.insert(url.clone())
         {
-            shared.emit(Event::JobStage("Fetching pinned Mojang manifest for Horizon"));
+            shared.emit(Event::JobStage(
+                "Fetching pinned Mojang manifest for Horizon",
+            ));
             shared.emit(Event::JobLog(format!(
                 "Downloading raw Mojang manifest {url} -> {}",
                 dest.display()
@@ -2646,17 +2739,21 @@ async fn ensure_horizon_resources_prepared(
                 }
                 if let Ok(Some(jar)) =
                     ensure_horizon_server_jar(shared, &imported_ver, &mc_dir, cancel.clone()).await
-                    && stl_fetch::sha1_file(&jar)
+                    && stl_fetch::sha1_file_async(&jar)
+                        .await
                         .map(|a| a.eq_ignore_ascii_case(&expected_sha1))
                         .unwrap_or(false)
                 {
                     server_jar = Some(jar);
                 }
             }
-            let already_matches = server_jar
-                .as_deref()
-                .and_then(|p| stl_fetch::sha1_file(p).ok())
-                .is_some_and(|a| a.eq_ignore_ascii_case(&expected_sha1));
+            let already_matches = match server_jar.as_deref() {
+                Some(path) => stl_fetch::sha1_file_async(path)
+                    .await
+                    .ok()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&expected_sha1)),
+                None => false,
+            };
             if !already_matches {
                 server_jar = Some(
                     download_pinned_server_jar(shared, &mc_dir, &expected_sha1, cancel.clone())
@@ -2694,6 +2791,411 @@ async fn ensure_horizon_resources_prepared(
     Ok(())
 }
 
+const HORIZON_RELEASES_API: &str = "https://api.github.com/repos/horizon-rust/horizon/releases";
+const HORIZON_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/horizon-rust/horizon/releases/latest";
+const HORIZON_MAIN_LOCK_URL: &str =
+    "https://raw.githubusercontent.com/horizon-rust/horizon/main/research-lock.json";
+const HORIZON_RELEASE_STAMP_FILE: &str = ".horizon-release.json";
+const HORIZON_RELEASE_CHECK_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HorizonReleaseStamp {
+    channel: String,
+    identity: String,
+    checked_unix: u64,
+}
+
+struct HorizonReleaseAsset {
+    name: String,
+    url: String,
+    identity: String,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_horizon_release_stamp(horizon_dir: &Path) -> Option<HorizonReleaseStamp> {
+    let bytes = std::fs::read(horizon_dir.join(HORIZON_RELEASE_STAMP_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_horizon_release_stamp(horizon_dir: &Path, stamp: &HorizonReleaseStamp) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(stamp) {
+        let _ = std::fs::write(horizon_dir.join(HORIZON_RELEASE_STAMP_FILE), bytes);
+    }
+}
+
+fn select_horizon_asset(
+    assets: &[serde_json::Value],
+    platform: stl_meta::Platform,
+) -> Option<HorizonReleaseAsset> {
+    let want_arm = matches!(platform.arch, "arm64" | "aarch64");
+    let os = platform.os.to_ascii_lowercase();
+    let preferred: &[&str] = match (os.as_str(), want_arm) {
+        ("windows", true) => &["horizon-windows-arm64.zip"],
+        ("windows", false) => &["horizon-windows-x64.zip"],
+        ("osx", true) => &["horizon-macos-arm64.zip"],
+        ("osx", false) => &["horizon-macos-x64.zip"],
+        ("linux", true) => &["horizon-linux-arm64.tar.gz"],
+        ("linux", false) => &[
+            "horizon-linux-x86_64.tar.gz",
+            "horizon-linux-musl-x86_64.tar.gz",
+        ],
+        _ => &[],
+    };
+    let asset_from = |asset: &serde_json::Value| -> Option<HorizonReleaseAsset> {
+        let name = asset.get("name").and_then(|v| v.as_str())?.to_owned();
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())?
+            .to_owned();
+        let identity = asset
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .or_else(|| asset.get("updated_at").and_then(|v| v.as_str()))
+            .map(str::to_owned)
+            .or_else(|| {
+                asset
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .map(|size| size.to_string())
+            })
+            .unwrap_or_default();
+        Some(HorizonReleaseAsset {
+            name,
+            url,
+            identity,
+        })
+    };
+    for wanted in preferred {
+        for asset in assets {
+            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if name.eq_ignore_ascii_case(wanted) {
+                return asset_from(asset);
+            }
+        }
+    }
+    // Fallback for renamed/extension variants: never pick the server,
+    // source archive or signature files.
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("server")
+            || lower.contains("source")
+            || lower.contains("sha256")
+            || lower.ends_with(".json")
+            || lower.ends_with(".sig")
+            || lower.ends_with(".appimage")
+        {
+            continue;
+        }
+        let os_ok = match os.as_str() {
+            "windows" => lower.starts_with("horizon-windows"),
+            "osx" => lower.starts_with("horizon-macos"),
+            _ => lower.starts_with("horizon-linux"),
+        };
+        if !os_ok {
+            continue;
+        }
+        let is_arm = lower.contains("arm64") || lower.contains("aarch64");
+        if is_arm != want_arm && (is_arm || lower.contains("x86_64") || lower.contains("x64")) {
+            continue;
+        }
+        if lower.ends_with(".zip") || lower.ends_with(".tar.gz") {
+            return asset_from(asset);
+        }
+    }
+    None
+}
+
+async fn fetch_horizon_release(
+    client: &reqwest::Client,
+    tag: &str,
+) -> Result<(String, Vec<serde_json::Value>)> {
+    let url = if tag.trim().is_empty() {
+        HORIZON_LATEST_RELEASE_API.to_owned()
+    } else {
+        format!("{HORIZON_RELEASES_API}/tags/{tag}")
+    };
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .context("failed to query Horizon GitHub Releases API")?
+        .error_for_status()
+        .context("Horizon GitHub Releases API returned an error")?;
+    let release: serde_json::Value = response
+        .json()
+        .await
+        .context("invalid Horizon release JSON")?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(tag)
+        .to_owned();
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if assets.is_empty() {
+        bail!("Horizon release has no downloadable assets");
+    }
+    Ok((tag, assets))
+}
+
+async fn fetch_horizon_lock_version(client: &reqwest::Client, url: &str) -> Option<String> {
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let lock: serde_json::Value = response.json().await.ok()?;
+    lock.get("minecraft")?
+        .get("version")?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| stl_fetch::is_plain_name(value))
+        .map(str::to_owned)
+}
+
+async fn horizon_release_supports_version(
+    client: &reqwest::Client,
+    tag: &str,
+    target: &str,
+) -> bool {
+    let url =
+        format!("https://raw.githubusercontent.com/horizon-rust/horizon/{tag}/research-lock.json");
+    fetch_horizon_lock_version(client, &url).await.as_deref() == Some(target)
+}
+
+async fn horizon_release_for_version(
+    client: &reqwest::Client,
+    target: &str,
+) -> Result<(String, String, Vec<serde_json::Value>)> {
+    let target = target.trim();
+    let main_version = fetch_horizon_lock_version(client, HORIZON_MAIN_LOCK_URL).await;
+    if target.is_empty() || main_version.as_deref() == Some(target) {
+        let (tag, assets) = fetch_horizon_release(client, "nightly").await?;
+        return Ok((tag, "nightly".to_owned(), assets));
+    }
+
+    let mut checked = std::collections::HashSet::new();
+    if let Ok((tag, assets)) = fetch_horizon_release(client, "").await {
+        checked.insert(tag.clone());
+        if horizon_release_supports_version(client, &tag, target).await {
+            let channel = if tag.starts_with("nightly") {
+                "nightly"
+            } else {
+                "stable"
+            };
+            return Ok((tag, channel.to_owned(), assets));
+        }
+    }
+
+    for page in 1..=3 {
+        let url = format!("{HORIZON_RELEASES_API}?per_page=100&page={page}");
+        let response = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .context("failed to query Horizon GitHub Releases API")?
+            .error_for_status()
+            .context("Horizon GitHub Releases API returned an error")?;
+        let releases: serde_json::Value = response
+            .json()
+            .await
+            .context("invalid Horizon releases JSON")?;
+        let Some(list) = releases.as_array() else {
+            break;
+        };
+        if list.is_empty() {
+            break;
+        }
+        for release in list {
+            if release
+                .get("draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if tag.starts_with("launcher@")
+                || tag.starts_with("sdk-")
+                || tag.starts_with("mod-index-")
+                || tag == "nightly"
+                || !checked.insert(tag.to_owned())
+            {
+                continue;
+            }
+            let assets = release
+                .get("assets")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if assets.is_empty() {
+                continue;
+            }
+            if horizon_release_supports_version(client, tag, target).await {
+                let channel = if tag.starts_with("nightly") {
+                    "nightly"
+                } else {
+                    "stable"
+                };
+                return Ok((tag.to_owned(), channel.to_owned(), assets));
+            }
+        }
+    }
+    bail!("No Horizon release supports Minecraft {target}");
+}
+
+fn sanitize_horizon_build_version(value: &str) -> String {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn horizon_build_root(horizon_dir: &Path, version: &str) -> PathBuf {
+    horizon_dir
+        .join("builds")
+        .join(sanitize_horizon_build_version(version))
+}
+
+fn horizon_build_version(build_root: &Path) -> Option<String> {
+    if let Some(lock) = read_horizon_lock(build_root) {
+        return Some(lock.version);
+    }
+    let entries = std::fs::read_dir(build_root).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if horizon_scan_skips_dir(&name) {
+            continue;
+        }
+        if let Some(lock) = read_horizon_lock(&entry.path()) {
+            return Some(lock.version);
+        }
+    }
+    None
+}
+
+fn find_horizon_build_for_version(
+    horizon_dir: &Path,
+    version: &str,
+    platform: stl_meta::Platform,
+) -> Option<(PathBuf, PathBuf)> {
+    let mut roots = vec![horizon_dir.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(horizon_dir.join("builds")) {
+        let mut builds = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        builds.sort();
+        roots.extend(builds);
+    }
+    for root in roots {
+        let Some(build_version) = horizon_build_version(&root) else {
+            continue;
+        };
+        if !version.trim().is_empty() && build_version != version.trim() {
+            continue;
+        }
+        if let Some(exe) = find_horizon_executable(&root, platform) {
+            return Some((exe, root));
+        }
+    }
+    None
+}
+
+fn copy_horizon_path(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_horizon_path(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
+/// Moves a freshly extracted Horizon archive over the installed copy while
+/// preserving the prepared resources and caches inside `.local`.
+fn merge_extracted_horizon(extracted: &Path, destination: &Path) -> Result<PathBuf> {
+    let entries: Vec<_> = std::fs::read_dir(extracted)?.flatten().collect();
+    let dirs: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.path().is_dir())
+        .collect();
+    let (source_root, target_root) = if entries.len() == 1 && dirs.len() == 1 {
+        (dirs[0].path(), destination.join(dirs[0].file_name()))
+    } else {
+        (extracted.to_path_buf(), destination.to_path_buf())
+    };
+    std::fs::create_dir_all(&target_root)?;
+    for entry in std::fs::read_dir(&source_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".local" {
+            continue;
+        }
+        let dest = target_root.join(&name);
+        let existing_meta = std::fs::symlink_metadata(&dest).ok();
+        if existing_meta.is_some() {
+            if dest.is_dir() {
+                let _ = std::fs::remove_dir_all(&dest);
+            } else {
+                let _ = std::fs::remove_file(&dest);
+            }
+        }
+        if std::fs::rename(entry.path(), &dest).is_err() {
+            copy_horizon_path(&entry.path(), &dest)?;
+        }
+    }
+    Ok(target_root)
+}
+
 async fn resolve_horizon_binary(
     shared: &Arc<Shared>,
     instance: &Instance,
@@ -2714,90 +3216,109 @@ async fn resolve_horizon_binary(
 
     let horizon_dir = shared.layout.root.join("horizon");
     let platform = shared.planner.platform;
-    if !repair && let Some(existing) = find_horizon_executable(&horizon_dir, platform) {
-        return Ok((existing, 0));
-    }
-
-    shared.emit(Event::JobStage("Fetching Horizon (Rust) release"));
-    let api = "https://api.github.com/repos/horizon-rust/horizon/releases/latest";
-    let response = shared
-        .client
-        .inner()
-        .get(api)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .context("failed to query Horizon GitHub Releases API")?
-        .error_for_status()
-        .context("Horizon GitHub Releases API returned an error")?;
-    let release: serde_json::Value = response
-        .json()
-        .await
-        .context("invalid Horizon release JSON")?;
-    let assets = release
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Horizon latest release has no downloadable assets"))?;
-
-    let want_arm = matches!(platform.arch, "arm64" | "aarch64");
-    let matches_arch = |lower: &str| -> bool {
-        let is_arm = lower.contains("aarch64") || lower.contains("arm64");
-        let is_x64 = lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64");
-        if is_arm {
-            want_arm
-        } else if is_x64 {
-            !want_arm
-        } else {
-            true
-        }
+    let target_version = instance.version.trim().to_owned();
+    let installed_build = find_horizon_build_for_version(&horizon_dir, &target_version, platform);
+    let existing = if repair {
+        None
+    } else {
+        installed_build.clone()
     };
-    let exts: &[&str] = match platform.os {
-        "windows" => &[".zip", ".exe"],
-        "osx" => &[".zip", ".tar.gz"],
-        _ => &[".tar.gz", ".appimage"],
-    };
+    let now = now_unix_secs();
 
-    let mut chosen: Option<(String, String)> = None;
-    for ext in exts {
-        for asset in assets {
-            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(ext) || !matches_arch(&lower) {
-                continue;
-            }
-            if lower.contains("server") {
-                continue;
-            }
-            if let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) {
-                chosen = Some((name.to_owned(), url.to_owned()));
-                break;
-            }
+    if let Some((exe, build_root)) = &existing {
+        let stamp = read_horizon_release_stamp(build_root);
+        let is_nightly = stamp
+            .as_ref()
+            .map(|stamp| stamp.channel == "nightly")
+            .unwrap_or_else(|| build_root == &horizon_dir);
+        if !is_nightly {
+            return Ok((exe.clone(), 0));
         }
-        if chosen.is_some() {
-            break;
+        let recently_checked = stamp.as_ref().is_some_and(|stamp| {
+            now.saturating_sub(stamp.checked_unix) < HORIZON_RELEASE_CHECK_SECS
+        });
+        if recently_checked {
+            return Ok((exe.clone(), 0));
         }
     }
 
-    let (asset_name, download_url) = chosen.ok_or_else(|| {
-        anyhow::anyhow!(
+    let release = match horizon_release_for_version(shared.client.inner(), &target_version).await {
+        Ok(release) => release,
+        Err(error) => {
+            if let Some((existing, _)) = existing {
+                shared.logger.log(&format!(
+                    "Horizon release check failed, keeping installed binary: {error:#}"
+                ));
+                return Ok((existing, 0));
+            }
+            return Err(error);
+        }
+    };
+    let (tag, channel, assets) = release;
+    let Some(asset) = select_horizon_asset(&assets, platform) else {
+        if let Some((existing, _)) = existing {
+            shared
+                .logger
+                .log("No compatible Horizon asset found; keeping installed binary");
+            return Ok((existing, 0));
+        }
+        bail!(
             "No compatible Horizon binary found for {}/{}. Set a custom Horizon executable path in instance settings.",
             platform.os,
             platform.arch
-        )
-    })?;
+        );
+    };
+    let identity = format!("{tag}:{}:{}", asset.name, asset.identity);
+    let destination_root = if channel == "nightly" {
+        horizon_dir.clone()
+    } else if let Some((_, root)) = &existing {
+        root.clone()
+    } else {
+        horizon_build_root(&horizon_dir, &target_version)
+    };
 
-    if repair && horizon_dir.exists() {
-        let _ = std::fs::remove_dir_all(&horizon_dir);
+    if let Some((exe, root)) = &existing
+        && root == &destination_root
+        && let Some(stamp) = read_horizon_release_stamp(&destination_root)
+        && stamp.channel == channel
+        && stamp.identity == identity
+    {
+        write_horizon_release_stamp(
+            &destination_root,
+            &HorizonReleaseStamp {
+                channel,
+                identity,
+                checked_unix: now,
+            },
+        );
+        return Ok((exe.clone(), 0));
     }
-    std::fs::create_dir_all(&horizon_dir)?;
 
-    shared.emit(Event::JobStage("Downloading Horizon (Rust)"));
-    let dest_file = horizon_dir.join(&asset_name);
+    if repair
+        && let Some((old_exe, _)) = installed_build
+        && let Some(parent) = old_exe.parent()
+        && parent != horizon_dir
+        && parent != destination_root
+    {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+    std::fs::create_dir_all(&destination_root)?;
+
+    shared.emit(Event::JobStage(if existing.is_some() {
+        "Updating Horizon (Rust)"
+    } else {
+        "Fetching Horizon (Rust) release"
+    }));
+    shared.logger.log(&format!(
+        "downloading Horizon asset {} from {} (Minecraft {target_version})",
+        asset.name, asset.url
+    ));
+
+    let dest_file = destination_root.join(&asset.name);
     let dl_resp = shared
         .client
         .inner()
-        .get(&download_url)
+        .get(&asset.url)
         .send()
         .await
         .context("failed to download Horizon binary")?
@@ -2831,10 +3352,14 @@ async fn resolve_horizon_binary(
     drop(file);
     progress.files_done.store(1, Ordering::Relaxed);
 
-    let lower = asset_name.to_ascii_lowercase();
+    let lower = asset.name.to_ascii_lowercase();
+    let extract_dir = destination_root.join(format!(".extract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)?;
+
     let exe = if lower.ends_with(".zip") {
         let arc = dest_file.clone();
-        let out_dir = horizon_dir.clone();
+        let out_dir = extract_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<PathBuf> {
             let f = std::fs::File::open(&arc)?;
             let mut zip = zip::ZipArchive::new(f)?;
@@ -2861,7 +3386,7 @@ async fn resolve_horizon_binary(
         .await??
     } else if lower.ends_with(".tar.gz") {
         let arc = dest_file.clone();
-        let out_dir = horizon_dir.clone();
+        let out_dir = extract_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<PathBuf> {
             let status = std::process::Command::new("tar")
                 .arg("-xzf")
@@ -2882,13 +3407,38 @@ async fn resolve_horizon_binary(
         dest_file
     };
 
+    let _ = exe;
+    let merged_root = tokio::task::spawn_blocking({
+        let extract_dir = extract_dir.clone();
+        let destination_root = destination_root.clone();
+        move || -> Result<PathBuf> {
+            let root = merge_extracted_horizon(&extract_dir, &destination_root)?;
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            Ok(root)
+        }
+    })
+    .await??;
+
+    let installed = find_horizon_executable(&merged_root, platform)
+        .or_else(|| find_horizon_executable(&destination_root, platform))
+        .ok_or_else(|| anyhow::anyhow!("Horizon archive did not contain an executable"))?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755));
     }
 
-    Ok((exe, 1))
+    write_horizon_release_stamp(
+        &destination_root,
+        &HorizonReleaseStamp {
+            channel,
+            identity,
+            checked_unix: now,
+        },
+    );
+
+    Ok((installed, 1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2902,8 +3452,11 @@ async fn run_horizon(
     started: Instant,
     cancel: CancellationToken,
 ) -> Result<usize> {
-    let (horizon_exe, count) = resolve_horizon_binary(shared, instance, repair, cancel.clone()).await?;
-    ensure_horizon_resources_prepared(shared, instance, &horizon_exe, repair, cancel.clone()).await?;
+    let (horizon_exe, count) =
+        resolve_horizon_binary(shared, instance, repair, cancel.clone()).await?;
+    ensure_horizon_resources_prepared(shared, instance, &horizon_exe, repair, cancel.clone())
+        .await?;
+    sync_horizon_instance_versions(shared);
     if player.is_none() {
         return Ok(count);
     }
@@ -2913,6 +3466,7 @@ async fn run_horizon(
 
     let game_dir = shared.layout.instance(id);
     std::fs::create_dir_all(&game_dir).context("cannot create the instance directory")?;
+    crate::instance::migrate_horizon_instance(&game_dir);
 
     let wrapper_raw = instance
         .wrapper_command
@@ -3015,17 +3569,15 @@ async fn run_horizon(
     Ok(count)
 }
 
-
-pub(super) fn import_external_instances(
-    shared: Arc<Shared>,
-    imports: Vec<ExternalInstanceImport>,
-) {
+pub(super) fn import_external_instances(shared: Arc<Shared>, imports: Vec<ExternalInstanceImport>) {
     if imports.is_empty() {
         shared.emit(Event::InstancesImported(Ok(Vec::new())));
         return;
     }
     let progress = Arc::new(Progress::default());
-    progress.files_total.store(imports.len() as u64, Ordering::Relaxed);
+    progress
+        .files_total
+        .store(imports.len() as u64, Ordering::Relaxed);
     let task_id = shared.begin_download_task(
         format!("Importing {} instance(s)", imports.len()),
         progress.clone(),
@@ -3095,8 +3647,8 @@ fn read_mrpack_manifest(archive_path: &Path) -> Result<MrpackManifest> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("Modpack manifest is unexpectedly large.");
     }
-    let manifest: MrpackManifest = serde_json::from_slice(&bytes)
-        .context("Cannot parse modrinth.index.json")?;
+    let manifest: MrpackManifest =
+        serde_json::from_slice(&bytes).context("Cannot parse modrinth.index.json")?;
     if manifest.format_version != 1 || manifest.game != "minecraft" {
         bail!("Unsupported modpack format or game. Expected Modrinth format v1 for Minecraft.");
     }
@@ -3177,7 +3729,12 @@ fn allowed_mrpack_url(raw: &str) -> Result<()> {
         "mediafilez.forgecdn.net",
         "mediafiles.forgecdn.net",
     ];
-    if !allowed.iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+    if !allowed.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
         bail!("Modpack download host is not allowed: {host}");
     }
     Ok(())
@@ -3189,34 +3746,51 @@ fn mrpack_instance(manifest: &MrpackManifest, mut instance: Instance) -> Result<
         .get("minecraft")
         .context("Modpack manifest does not specify a Minecraft version")?;
     instance.name = if instance.name.trim().is_empty() {
-        manifest.name.clone().or_else(|| manifest.version_id.clone()).unwrap_or_else(|| "Imported Modpack".into())
+        manifest
+            .name
+            .clone()
+            .or_else(|| manifest.version_id.clone())
+            .unwrap_or_else(|| "Imported Modpack".into())
     } else {
         instance.name.trim().to_owned()
     };
     instance.version = game_version.clone();
-    instance.loader = if let Some(version) = manifest.dependencies.get("fabric-loader") {
-        Loader::Fabric { version: version.clone() }
-    } else if let Some(version) = manifest.dependencies.get("forge") {
-        Loader::Forge { version: version.clone() }
-    } else if let Some(version) = manifest.dependencies.get("neoforge") {
-        Loader::NeoForge { version: version.clone() }
-    } else if manifest.dependencies.contains_key("quilt-loader") {
-        bail!("This modpack requires a mod loader that is not supported by this Blaze build yet.");
-    } else {
-        Loader::Vanilla
+    instance.loader = match (
+        manifest.dependencies.get("fabric-loader"),
+        manifest.dependencies.get("forge"),
+        manifest.dependencies.get("neoforge"),
+    ) {
+        (Some(version), _, _) => Loader::Fabric {
+            version: version.clone(),
+        },
+        (_, Some(version), _) => Loader::Forge {
+            version: version.clone(),
+        },
+        (_, _, Some(version)) => Loader::NeoForge {
+            version: version.clone(),
+        },
+        _ if manifest.dependencies.contains_key("quilt-loader") => {
+            bail!(
+                "This modpack requires a mod loader that is not supported by this Blaze build yet."
+            );
+        }
+        _ => Loader::Vanilla,
     };
     Ok(instance)
 }
 
 fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Result<Vec<Item>> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(manifest.files.len());
     for file in &manifest.files {
         if file.env.as_ref().and_then(|env| env.client.as_deref()) == Some("unsupported") {
             continue;
         }
         let relative = safe_mrpack_relative_path(&file.path)?;
         reject_reserved_mrpack_path(&relative)?;
-        let sha1 = file.hashes.get("sha1").context("Modpack file is missing its SHA-1 hash")?;
+        let sha1 = file
+            .hashes
+            .get("sha1")
+            .context("Modpack file is missing its SHA-1 hash")?;
         if !is_sha1(sha1) {
             bail!("Modpack contains an invalid SHA-1 hash for {}", file.path);
         }
@@ -3227,7 +3801,10 @@ fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Resu
             .cloned()
             .collect();
         let Some((primary_url, fallback_urls)) = allowed_urls.split_first() else {
-            bail!("Modpack file has no supported HTTPS download URL: {}", file.path);
+            bail!(
+                "Modpack file has no supported HTTPS download URL: {}",
+                file.path
+            );
         };
         if file.file_size.is_some_and(|size| size > 1024 * 1024 * 1024) {
             bail!("Modpack file is larger than 1 GiB: {}", file.path);
@@ -3247,6 +3824,33 @@ fn mrpack_download_items(manifest: &MrpackManifest, instance_dir: &Path) -> Resu
 fn extract_mrpack_overrides(archive_path: &Path, instance_dir: &Path) -> Result<usize> {
     const MAX_OVERRIDE_BYTES: u64 = 1024 * 1024 * 1024;
     extract_mrpack_overrides_with_limit(archive_path, instance_dir, MAX_OVERRIDE_BYTES)
+}
+
+/// Reads the optional `pack.png` avatar at the archive root and saves it as
+/// the imported instance icon.
+fn extract_mrpack_icon(archive_path: &Path, instance_dir: &Path) -> Result<Option<PathBuf>> {
+    const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+    let file = File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid .mrpack ZIP archive")?;
+    let Ok(mut entry) = archive.by_name("pack.png") else {
+        return Ok(None);
+    };
+    if entry.size() > MAX_ICON_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    (&mut entry)
+        .take(MAX_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ICON_BYTES {
+        return Ok(None);
+    }
+    let Some(extension) = crate::detect_image_extension(&bytes) else {
+        return Ok(None);
+    };
+    let icon_path = instance_dir.join(format!("icon.{extension}"));
+    std::fs::write(&icon_path, &bytes)?;
+    Ok(Some(icon_path))
 }
 
 fn extract_mrpack_overrides_with_limit(
@@ -3281,7 +3885,9 @@ fn extract_zip_overrides_with_limit(
         let relative_name = prefixes
             .iter()
             .find_map(|prefix| entry_name.strip_prefix(prefix));
-        let Some(relative_name) = relative_name else { continue };
+        let Some(relative_name) = relative_name else {
+            continue;
+        };
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
@@ -3365,10 +3971,82 @@ pub(super) fn install_catalog_modpack(
             &request,
             progress,
             cancel.clone(),
+            None,
         )
         .await;
         shared.finish_download_task(task_id);
         emit_catalog_modpack_result(&shared, request_id, display_name, cancel, result);
+    });
+}
+
+pub(super) fn update_catalog_modpack(
+    shared: Arc<Shared>,
+    request_id: u64,
+    instance_id: String,
+    request: crate::catalog::CatalogAutoInstallRequest,
+) {
+    let cancel = CancellationToken::new();
+    let display_name = if request.project_title.trim().is_empty() {
+        "modpack".to_owned()
+    } else {
+        request.project_title.clone()
+    };
+    let progress = Arc::new(Progress::default());
+    let task_id = shared.begin_cancellable_download_task(
+        format!("Updating modpack · {display_name}"),
+        progress.clone(),
+        cancel.clone(),
+    );
+    shared.emit(Event::CatalogInstallStarted {
+        request_id,
+        instance: instance_id.clone(),
+        project_title: display_name.clone(),
+    });
+
+    tokio::spawn(async move {
+        let result = match crate::instance::load(&shared.layout, &instance_id) {
+            Ok(existing) => install_catalog_modpack_files(
+                &shared,
+                request_id,
+                task_id,
+                &request,
+                progress,
+                cancel.clone(),
+                Some(existing),
+            )
+            .await
+            .map(|(id, count)| (id, count)),
+            Err(error) => Err(error),
+        };
+        shared.finish_download_task(task_id);
+        let cancel_for_message = cancel.clone();
+        match result {
+            Ok((updated_id, _count)) => {
+                shared.send_instances();
+                shared.emit(Event::CatalogModpackUpdated {
+                    request_id,
+                    instance: updated_id,
+                    project_title: display_name,
+                    result: Ok(()),
+                });
+            }
+            Err(error) => {
+                let message = if cancel_for_message.is_cancelled() {
+                    "Cancelled.".to_owned()
+                } else {
+                    format!("{error:#}")
+                };
+                shared
+                    .logger
+                    .log(&format!("catalog modpack update: {message}"));
+                shared.emit(Event::CatalogModpackUpdated {
+                    request_id,
+                    instance: instance_id,
+                    project_title: display_name,
+                    result: Err(message),
+                });
+            }
+        }
     });
 }
 
@@ -3402,9 +4080,11 @@ pub(super) fn install_catalog_modpack_version(
             request_id,
             task_id,
             request.provider,
+            &request.project_id,
             &request.project_title,
             &request.version,
             icon_url.as_deref(),
+            None,
             progress,
             cancel.clone(),
         )
@@ -3458,6 +4138,7 @@ async fn install_catalog_modpack_files(
     request: &crate::catalog::CatalogAutoInstallRequest,
     progress: Arc<Progress>,
     cancel: CancellationToken,
+    target_instance: Option<Instance>,
 ) -> Result<(String, usize)> {
     shared.set_download_task_stage(task_id, "Fetching modpack versions");
     let versions_req = crate::catalog::CatalogVersionsRequest {
@@ -3470,24 +4151,36 @@ async fn install_catalog_modpack_files(
     };
     let versions = tokio::select! {
         _ = cancel.cancelled() => bail!("cancelled"),
-        res = crate::catalog::versions(&shared.client, &versions_req) => res?,
+        res = crate::catalog::versions(&shared.client, &shared.layout, &versions_req) => res?,
     };
     let expected_ext = match request.provider {
-        crate::catalog::CatalogProvider::Modrinth => ".mrpack",
-        crate::catalog::CatalogProvider::CurseForge => ".zip",
+        crate::catalog::CatalogProvider::Modrinth => "mrpack",
+        crate::catalog::CatalogProvider::CurseForge => "zip",
+        crate::catalog::CatalogProvider::Custom | crate::catalog::CatalogProvider::CustomMine => {
+            "mrpack"
+        }
+        crate::catalog::CatalogProvider::Horizon => "hpack",
     };
     let chosen = versions
         .iter()
-        .filter(|v| v.file_name.to_ascii_lowercase().ends_with(expected_ext))
+        .filter(|v| {
+            v.file_name
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(expected_ext))
+        })
         .max_by(|left, right| {
             crate::catalog::release_channel_priority(&left.version_type)
-                .cmp(&crate::catalog::release_channel_priority(&right.version_type))
+                .cmp(&crate::catalog::release_channel_priority(
+                    &right.version_type,
+                ))
                 .then_with(|| left.updated.cmp(&right.updated))
         })
         .or_else(|| {
             versions.iter().max_by(|left, right| {
                 crate::catalog::release_channel_priority(&left.version_type)
-                    .cmp(&crate::catalog::release_channel_priority(&right.version_type))
+                    .cmp(&crate::catalog::release_channel_priority(
+                        &right.version_type,
+                    ))
                     .then_with(|| left.updated.cmp(&right.updated))
             })
         })
@@ -3498,9 +4191,11 @@ async fn install_catalog_modpack_files(
         request_id,
         task_id,
         request.provider,
+        &request.project_id,
         &request.project_title,
         chosen,
         request.icon_url.as_deref(),
+        target_instance,
         progress,
         cancel,
     )
@@ -3623,14 +4318,19 @@ async fn install_catalog_modpack_chosen(
     request_id: u64,
     task_id: u64,
     provider: crate::catalog::CatalogProvider,
+    project_id: &str,
     project_title: &str,
     chosen: &crate::catalog::CatalogVersion,
     icon_url: Option<&str>,
+    target_instance: Option<Instance>,
     progress: Arc<Progress>,
     cancel: CancellationToken,
 ) -> Result<(String, usize)> {
     crate::catalog::validate_download_url(provider, &chosen.download_url)?;
-    let is_mrpack = chosen.file_name.to_ascii_lowercase().ends_with(".mrpack");
+    let is_mrpack = chosen
+        .file_name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mrpack"));
     let ext = if is_mrpack { "mrpack" } else { "zip" };
     let tmp_dir = shared.layout.root.join("updates");
     tokio::fs::create_dir_all(&tmp_dir).await?;
@@ -3640,9 +4340,10 @@ async fn install_catalog_modpack_chosen(
     ));
 
     shared.set_download_task_stage(task_id, "Downloading modpack archive");
-    shared
-        .logger
-        .log(&format!("modpack download: {project_title} ({})", chosen.file_name));
+    shared.logger.log(&format!(
+        "modpack download: {project_title} ({})",
+        chosen.file_name
+    ));
     if let Err(err) = download_modpack_archive_with_retry(
         shared.client.inner(),
         &chosen.download_url,
@@ -3657,16 +4358,34 @@ async fn install_catalog_modpack_chosen(
         return Err(err);
     }
 
-    let mut draft = Instance::default();
-    draft.name = project_title.to_owned();
+    let mut draft = match target_instance {
+        Some(instance) => instance,
+        None => {
+            let mut draft = Instance::default();
+            draft.name = project_title.to_owned();
+            draft
+        }
+    };
+    draft.modpack = Some(crate::instance::ModpackOrigin {
+        provider: provider.as_str().to_owned(),
+        project_id: project_id.to_owned(),
+        title: project_title.to_owned(),
+    });
     shared.set_download_task_stage(task_id, "Installing modpack & downloading mods…");
     progress.files_total.store(0, Ordering::Relaxed);
     progress.files_done.store(0, Ordering::Relaxed);
     progress.bytes_total.store(0, Ordering::Relaxed);
     progress.bytes_done.store(0, Ordering::Relaxed);
     let result = if is_mrpack {
-        install_mrpack_files(shared, &tmp_archive, draft, progress, Some(task_id), cancel.clone())
-            .await
+        install_mrpack_files(
+            shared,
+            &tmp_archive,
+            draft,
+            progress,
+            Some(task_id),
+            cancel.clone(),
+        )
+        .await
     } else {
         install_curseforge_modpack_zip(
             shared,
@@ -3711,7 +4430,11 @@ async fn install_catalog_modpack_chosen(
                 bytes.extend_from_slice(&chunk);
             }
             if !too_big && !bytes.is_empty() {
-                let lower_path = raw_icon.split('?').next().unwrap_or(raw_icon).to_ascii_lowercase();
+                let lower_path = raw_icon
+                    .split('?')
+                    .next()
+                    .unwrap_or(raw_icon)
+                    .to_ascii_lowercase();
                 let ext = if lower_path.ends_with(".webp") {
                     "webp"
                 } else if lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg") {
@@ -3719,7 +4442,10 @@ async fn install_catalog_modpack_chosen(
                 } else {
                     "png"
                 };
-                let icon_path = shared.layout.instance(instance_id).join(format!("icon.{ext}"));
+                let icon_path = shared
+                    .layout
+                    .instance(instance_id)
+                    .join(format!("icon.{ext}"));
                 if tokio::fs::write(&icon_path, &bytes).await.is_ok()
                     && let Ok(mut inst) = crate::instance::load(&shared.layout, instance_id)
                 {
@@ -3785,8 +4511,14 @@ struct CfFileMeta {
 
 /// The proxy and CurseForge may ask for a backoff longer than the 15-second
 /// clamp used by regular CDN downloads (`stl_fetch::parse_retry_after`).
-fn parse_curseforge_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+fn parse_curseforge_retry_after(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
     let secs: u64 = raw.parse().ok()?;
     Some(std::time::Duration::from_secs(secs.clamp(1, 60)))
 }
@@ -3812,11 +4544,17 @@ async fn response_error_detail(resp: reqwest::Response) -> String {
             break;
         }
     }
-    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-    if detail.is_empty() {
+    let mut collapsed = String::with_capacity(detail.len());
+    for word in detail.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    if collapsed.is_empty() {
         format!("HTTP {status}")
     } else {
-        format!("HTTP {status}: {detail}")
+        format!("HTTP {status}: {collapsed}")
     }
 }
 
@@ -3956,9 +4694,9 @@ async fn download_curseforge_file(
             return Err("cancelled".to_owned());
         }
         if attempt > 0 {
-            let delay = next_delay
-                .take()
-                .unwrap_or_else(|| std::time::Duration::from_millis(800u64 << (attempt - 1).min(4)));
+            let delay = next_delay.take().unwrap_or_else(|| {
+                std::time::Duration::from_millis(800u64 << (attempt - 1).min(4))
+            });
             tokio::select! {
                 _ = cancel.cancelled() => return Err("cancelled".to_owned()),
                 _ = tokio::time::sleep(delay) => {}
@@ -4006,19 +4744,28 @@ async fn download_curseforge_file(
             && let Err(e) = tokio::fs::create_dir_all(parent).await
         {
             if added_total > 0 {
-                progress.bytes_total.fetch_sub(added_total, Ordering::Relaxed);
+                progress
+                    .bytes_total
+                    .fetch_sub(added_total, Ordering::Relaxed);
             }
             last_err = e.to_string();
             continue;
         }
         let mut part_os = dest.as_os_str().to_owned();
-        part_os.push(format!(".{}.{}-{}.part", std::process::id(), job.pid, job.fid));
+        part_os.push(format!(
+            ".{}.{}-{}.part",
+            std::process::id(),
+            job.pid,
+            job.fid
+        ));
         let tmp = PathBuf::from(part_os);
         let mut file = match tokio::fs::File::create(&tmp).await {
             Ok(f) => f,
             Err(e) => {
                 if added_total > 0 {
-                    progress.bytes_total.fetch_sub(added_total, Ordering::Relaxed);
+                    progress
+                        .bytes_total
+                        .fetch_sub(added_total, Ordering::Relaxed);
                 }
                 last_err = e.to_string();
                 continue;
@@ -4043,7 +4790,9 @@ async fn download_curseforge_file(
                 Ok(bytes) => {
                     hasher.update(&bytes);
                     received = received.saturating_add(bytes.len() as u64);
-                    progress.bytes_done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    progress
+                        .bytes_done
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await {
                         ok = false;
                         last_err = e.to_string();
@@ -4061,7 +4810,11 @@ async fn download_curseforge_file(
         drop(file);
         if ok {
             let actual_sha1 = format!("{:x}", hasher.finalize());
-            if job.sha1.as_deref().is_some_and(|exp| !exp.eq_ignore_ascii_case(&actual_sha1)) {
+            if job
+                .sha1
+                .as_deref()
+                .is_some_and(|exp| !exp.eq_ignore_ascii_case(&actual_sha1))
+            {
                 last_err = "SHA-1 mismatch".to_owned();
             } else if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
                 last_err = format!("rename failed: {e}");
@@ -4071,7 +4824,9 @@ async fn download_curseforge_file(
         }
         progress.bytes_done.fetch_sub(received, Ordering::Relaxed);
         if added_total > 0 {
-            progress.bytes_total.fetch_sub(added_total, Ordering::Relaxed);
+            progress
+                .bytes_total
+                .fetch_sub(added_total, Ordering::Relaxed);
         }
         let _ = tokio::fs::remove_file(&tmp).await;
         if last_err == "cancelled" {
@@ -4093,6 +4848,7 @@ async fn install_curseforge_modpack_zip(
     if cancel.is_cancelled() {
         bail!("cancelled");
     }
+    let is_new_instance = draft.id.is_empty();
     if let Some(tid) = task_id {
         shared.set_download_task_stage(tid, "Reading CurseForge manifest");
     }
@@ -4116,10 +4872,11 @@ async fn install_curseforge_modpack_zip(
                 }
                 serde_json::from_slice(&buf).context("invalid modpack manifest.json")?
             };
-            if let Some(name) = manifest
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
+            if draft.id.is_empty()
+                && let Some(name) = manifest
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
             {
                 draft.name = name.trim().to_owned();
             }
@@ -4192,7 +4949,7 @@ async fn install_curseforge_modpack_zip(
     let outcome = async {
         let mut downloaded = 0usize;
         let mut cached_hits = 0usize;
-        let mut failed_entries: Vec<(u64, u64, String)> = Vec::new();
+        let mut failed_entries: Vec<(u64, u64, String)> = Vec::with_capacity(mod_refs.len());
         let mods_cache = shared.layout.store().join("mods-cache");
 
         if !mod_refs.is_empty() {
@@ -4311,8 +5068,10 @@ async fn install_curseforge_modpack_zip(
                     .collect()
                     .await;
 
-            let mut to_cache: Vec<(PathBuf, String)> = Vec::new();
-            let mut failed_first: Vec<(CurseforgeDownload, String)> = Vec::new();
+            let result_count = results.len();
+            let mut to_cache: Vec<(PathBuf, String)> = Vec::with_capacity(result_count);
+            let mut failed_first: Vec<(CurseforgeDownload, String)> =
+                Vec::with_capacity(result_count);
             for (job, result) in results {
                 match result {
                     Ok((dest, hash)) => {
@@ -4457,7 +5216,9 @@ async fn install_curseforge_modpack_zip(
     match outcome {
         Ok(count) => Ok((instance_id, count)),
         Err(error) => {
-            let _ = crate::instance::delete(&shared.layout, &instance_id);
+            if is_new_instance {
+                let _ = crate::instance::delete(&shared.layout, &instance_id);
+            }
             Err(error)
         }
     }
@@ -4465,28 +5226,36 @@ async fn install_curseforge_modpack_zip(
 
 pub(super) fn install_mrpack(shared: Arc<Shared>, archive: PathBuf, instance: Instance) {
     let cancel = CancellationToken::new();
-    let display_name = if instance.name.trim().is_empty() { "modpack".to_owned() } else { instance.name.clone() };
+    let display_name = if instance.name.trim().is_empty() {
+        "modpack".to_owned()
+    } else {
+        instance.name.clone()
+    };
     {
         let mut job = shared.job.lock().unwrap();
         let game = shared.game.lock().unwrap();
         if job.is_some() || game.is_some() {
             drop((job, game));
-            shared.emit(Event::Error("Stop the current task or game before importing a modpack.".into()));
+            shared.emit(Event::Error(
+                "Stop the current task or game before importing a modpack.".into(),
+            ));
             return;
         }
         *job = Some((display_name.clone(), cancel.clone()));
     }
     let progress = Arc::new(Progress::default());
     *shared.progress.lock().unwrap() = progress.clone();
-    let task_id = shared.begin_download_task(
-        format!("Installing modpack · {}", display_name),
-        progress,
-    );
-    shared.emit(Event::JobStarted { instance: display_name.clone(), kind: JobKind::ModpackInstall });
+    let task_id =
+        shared.begin_download_task(format!("Installing modpack · {}", display_name), progress);
+    shared.emit(Event::JobStarted {
+        instance: display_name.clone(),
+        kind: JobKind::ModpackInstall,
+    });
 
     tokio::spawn(async move {
         let progress = shared.progress.lock().unwrap().clone();
-        let result = install_mrpack_files(&shared, &archive, instance, progress, None, cancel.clone()).await;
+        let result =
+            install_mrpack_files(&shared, &archive, instance, progress, None, cancel.clone()).await;
         *shared.job.lock().unwrap() = None;
         shared.finish_download_task(task_id);
         match result {
@@ -4496,7 +5265,11 @@ pub(super) fn install_mrpack(shared: Arc<Shared>, archive: PathBuf, instance: In
                 shared.emit(Event::JobFinished(Ok(count)));
             }
             Err(error) => {
-                let message = if cancel.is_cancelled() { "Cancelled.".to_owned() } else { format!("{error:#}") };
+                let message = if cancel.is_cancelled() {
+                    "Cancelled.".to_owned()
+                } else {
+                    format!("{error:#}")
+                };
                 shared.logger.log(&format!("mrpack import: {message}"));
                 shared.emit(Event::JobFinished(Err(message)));
             }
@@ -4512,10 +5285,13 @@ async fn install_mrpack_files(
     task_id: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<(String, usize)> {
-    if cancel.is_cancelled() { bail!("cancelled"); }
+    if cancel.is_cancelled() {
+        bail!("cancelled");
+    }
+    let is_new_instance = draft.id.is_empty();
     let archive_for_read = archive.to_path_buf();
-    let manifest = tokio::task::spawn_blocking(move || read_mrpack_manifest(&archive_for_read))
-        .await??;
+    let manifest =
+        tokio::task::spawn_blocking(move || read_mrpack_manifest(&archive_for_read)).await??;
     let instance = mrpack_instance(&manifest, draft)?;
     let saved = crate::instance::save(&shared.layout, instance)?;
     let instance_id = saved.id.clone();
@@ -4589,9 +5365,17 @@ async fn install_mrpack_files(
         shared.emit(Event::JobStage("Applying modpack overrides"));
         let archive_for_extract = archive.to_path_buf();
         let instance_dir_for_extract = instance_dir.clone();
-        let extracted = tokio::task::spawn_blocking(move || {
-            extract_mrpack_overrides(&archive_for_extract, &instance_dir_for_extract)
+        let (extracted, icon_path) = tokio::task::spawn_blocking(move || -> Result<(usize, Option<PathBuf>)> {
+            let extracted = extract_mrpack_overrides(&archive_for_extract, &instance_dir_for_extract)?;
+            let icon = extract_mrpack_icon(&archive_for_extract, &instance_dir_for_extract)?;
+            Ok((extracted, icon))
         }).await??;
+        if let Some(icon_path) = icon_path
+            && let Ok(mut inst) = crate::instance::load(&shared.layout, &instance_id)
+        {
+            inst.icon_path = Some(icon_path);
+            let _ = crate::instance::save(&shared.layout, inst);
+        }
         shared.emit(Event::JobLog(format!("Downloaded {downloaded} files ({cached_hits} from cache) and applied {extracted} override files")));
         Ok::<usize, anyhow::Error>(downloaded + cached_hits + extracted)
     }.await;
@@ -4599,7 +5383,9 @@ async fn install_mrpack_files(
     match result {
         Ok(count) => Ok((instance_id, count)),
         Err(error) => {
-            let _ = crate::instance::delete(&shared.layout, &instance_id);
+            if is_new_instance {
+                let _ = crate::instance::delete(&shared.layout, &instance_id);
+            }
             Err(error)
         }
     }
@@ -4626,12 +5412,19 @@ mod tests {
     #[test]
     fn mrpack_overrides_reject_reserved_instance_json() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        for reserved in ["overrides/instance.json", "client-overrides/INSTANCE.JSON", "overrides/.blaze-foo"] {
+        for reserved in [
+            "overrides/instance.json",
+            "client-overrides/INSTANCE.JSON",
+            "overrides/.blaze-foo",
+        ] {
             let zip_path = tmp.path().join("pack.mrpack");
             let dest = tmp.path().join("inst");
             std::fs::create_dir_all(&dest).expect("mkdir");
             write_zip(&zip_path, &[(reserved, b"{}", None)]);
-            assert!(extract_mrpack_overrides(&zip_path, &dest).is_err(), "{reserved}");
+            assert!(
+                extract_mrpack_overrides(&zip_path, &dest).is_err(),
+                "{reserved}"
+            );
         }
     }
 
@@ -4661,7 +5454,10 @@ mod tests {
         let zip_path = tmp.path().join("big.mrpack");
         let dest = tmp.path().join("inst");
         std::fs::create_dir_all(&dest).expect("mkdir");
-        write_zip(&zip_path, &[("overrides/config/a.txt", b"0123456789abcdef", None)]);
+        write_zip(
+            &zip_path,
+            &[("overrides/config/a.txt", b"0123456789abcdef", None)],
+        );
         assert!(extract_mrpack_overrides_with_limit(&zip_path, &dest, 8).is_err());
         assert!(!dest.join("config/a.txt").exists());
     }
@@ -4699,8 +5495,41 @@ mod tests {
     #[test]
     fn parses_missing_horizon_server_version() {
         let sample = "error: No 26.3 server jar. Horizon does not download the game: download the 26.3 server jar yourself.";
-        assert_eq!(parse_missing_horizon_server_version(sample).as_deref(), Some("26.3"));
+        assert_eq!(
+            parse_missing_horizon_server_version(sample).as_deref(),
+            Some("26.3")
+        );
         assert!(parse_missing_horizon_server_version("other error").is_none());
+    }
+
+    #[test]
+    fn selects_horizon_nightly_assets_per_platform() {
+        let assets = serde_json::json!([
+            {"name": "horizon-server-linux-x86_64.tar.gz", "browser_download_url": "https://example.invalid/server", "size": 1},
+            {"name": "horizon-linux-musl-x86_64.tar.gz", "browser_download_url": "https://example.invalid/musl", "size": 2},
+            {"name": "horizon-linux-x86_64.tar.gz", "browser_download_url": "https://example.invalid/linux", "size": 3},
+            {"name": "horizon-windows-x64.zip", "browser_download_url": "https://example.invalid/win", "size": 4},
+            {"name": "horizon-windows-arm64.zip", "browser_download_url": "https://example.invalid/winarm", "size": 5},
+            {"name": "horizon-macos-arm64.zip", "browser_download_url": "https://example.invalid/macarm", "size": 6},
+            {"name": "horizon-macos-x64.zip", "browser_download_url": "https://example.invalid/mac", "size": 7},
+            {"name": "horizon-source.tar.gz", "browser_download_url": "https://example.invalid/source", "size": 8}
+        ]);
+        let assets = assets.as_array().unwrap();
+        let linux = select_horizon_asset(assets, stl_meta::Platform::LINUX).unwrap();
+        assert_eq!(linux.name, "horizon-linux-x86_64.tar.gz");
+        let mac_arm = select_horizon_asset(
+            assets,
+            stl_meta::Platform {
+                os: "osx",
+                arch: "aarch64",
+            },
+        )
+        .unwrap();
+        assert_eq!(mac_arm.name, "horizon-macos-arm64.zip");
+        let win_arm = select_horizon_asset(assets, stl_meta::Platform::WINDOWS_ARM64).unwrap();
+        assert_eq!(win_arm.name, "horizon-windows-arm64.zip");
+        let win = select_horizon_asset(assets, stl_meta::Platform::WINDOWS).unwrap();
+        assert_eq!(win.name, "horizon-windows-x64.zip");
     }
 
     #[test]
@@ -4713,7 +5542,9 @@ mod tests {
         );
         assert_eq!(
             dest,
-            PathBuf::from("/home/u/.local/share/blaze/horizon/horizon-linux-x86_64/.local/minecraft/26.3/manifest.json")
+            PathBuf::from(
+                "/home/u/.local/share/blaze/horizon/horizon-linux-x86_64/.local/minecraft/26.3/manifest.json"
+            )
         );
         assert!(parse_horizon_pinned_manifest_hint("unrelated error").is_none());
     }
@@ -4721,9 +5552,16 @@ mod tests {
     #[test]
     fn parses_missing_minecraft_version_from_horizon_prepare() {
         let sample = "error: Missing /home/sh4dowfox4/.minecraft/versions/26.3/26.3.json. Horizon does not download the game.";
-        assert_eq!(parse_missing_horizon_version(sample).as_deref(), Some("26.3"));
-        let win_sample = r"error: Missing C:\Users\u\AppData\Roaming\.minecraft\versions\26.4.1\26.4.1.json.";
-        assert_eq!(parse_missing_horizon_version(win_sample).as_deref(), Some("26.4.1"));
+        assert_eq!(
+            parse_missing_horizon_version(sample).as_deref(),
+            Some("26.3")
+        );
+        let win_sample =
+            r"error: Missing C:\Users\u\AppData\Roaming\.minecraft\versions\26.4.1\26.4.1.json.";
+        assert_eq!(
+            parse_missing_horizon_version(win_sample).as_deref(),
+            Some("26.4.1")
+        );
         assert_eq!(parse_missing_horizon_version("some other error"), None);
     }
 

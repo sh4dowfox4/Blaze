@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use stl_core::{
     AuthEndpoints, CatalogAutoInstallRequest, CatalogProject, CatalogProvider,
-    CatalogSearchRequest, CatalogVersion, CatalogVersionsRequest, Command, Config, Core,
-    Endpoints, Event, Instance, Loader, TokenStore,
+    CatalogSearchRequest, CatalogVersion, CatalogVersionsRequest, Command, Config, Core, Endpoints,
+    Event, Instance, Loader, TokenStore,
 };
 use stl_meta::Platform;
 
@@ -38,7 +38,10 @@ fn wait_for_search(core: &Core, request_id: u64, timeout: Duration) -> Vec<Catal
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for search {request_id}");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for search {request_id}"
+        );
         match core.wait_event(remaining.min(Duration::from_millis(500))) {
             Some(Event::CatalogSearchResults {
                 request_id: id,
@@ -58,7 +61,10 @@ fn wait_for_versions(core: &Core, request_key: &str, timeout: Duration) -> Vec<C
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for versions {request_key}");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for versions {request_key}"
+        );
         match core.wait_event(remaining.min(Duration::from_millis(500))) {
             Some(Event::CatalogVersionsLoaded {
                 request_key: key,
@@ -86,12 +92,18 @@ fn wait_for_saved_instance(core: &Core, timeout: Duration) -> String {
     }
 }
 
-fn wait_for_catalog_install(core: &Core, request_id: u64, timeout: Duration) -> Result<String, String> {
+fn wait_for_catalog_install(
+    core: &Core,
+    request_id: u64,
+    timeout: Duration,
+) -> Result<String, String> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!("timed out waiting for catalog install request {request_id}"));
+            return Err(format!(
+                "timed out waiting for catalog install request {request_id}"
+            ));
         }
         match core.wait_event(remaining.min(Duration::from_millis(500))) {
             Some(Event::CatalogInstallFinished {
@@ -133,6 +145,7 @@ fn live_modrinth_selective_mod_and_duplicate_check() {
             game_version: "1.21.1".into(),
             loader: "Fabric".into(),
             environment: String::new(),
+            account: String::new(),
             limit: 5,
             offset: 0,
             sort: "downloads".into(),
@@ -141,7 +154,10 @@ fn live_modrinth_selective_mod_and_duplicate_check() {
     let hits = wait_for_search(&core, 1, Duration::from_secs(20));
     assert!(!hits.is_empty(), "expected Sodium search hits");
     let sodium = &hits[0];
-    println!("[modrinth] top hit: {} ({})", sodium.title, sodium.project_id);
+    println!(
+        "[modrinth] top hit: {} ({})",
+        sodium.title, sodium.project_id
+    );
 
     // 2. Auto-install latest compatible version
     core.send(Command::InstallCatalogAuto {
@@ -187,8 +203,14 @@ fn live_modrinth_selective_mod_and_duplicate_check() {
         },
     });
     let dup_res = wait_for_catalog_install(&core, 11, Duration::from_secs(60));
-    assert!(dup_res.is_err(), "expected duplicate error when .disabled file exists");
-    println!("[modrinth] duplicate .disabled protection OK: {}", dup_res.unwrap_err());
+    assert!(
+        dup_res.is_err(),
+        "expected duplicate error when .disabled file exists"
+    );
+    println!(
+        "[modrinth] duplicate .disabled protection OK: {}",
+        dup_res.unwrap_err()
+    );
 }
 
 #[test]
@@ -217,6 +239,7 @@ fn live_curseforge_selective_mod_and_loader_separation() {
             game_version: "1.21.1".into(),
             loader: "Fabric".into(),
             environment: String::new(),
+            account: String::new(),
             limit: 5,
             offset: 0,
             sort: "downloads".into(),
@@ -228,7 +251,10 @@ fn live_curseforge_selective_mod_and_loader_separation() {
         .iter()
         .find(|p| p.title.eq_ignore_ascii_case("sodium"))
         .unwrap_or(&hits[0]);
-    println!("[curseforge] hit: {} (id={})", sodium.title, sodium.project_id);
+    println!(
+        "[curseforge] hit: {} (id={})",
+        sodium.title, sodium.project_id
+    );
 
     // 2. Fetch versions with empty loader and verify specific loaders don't also carry "any"
     core.send(Command::LoadCatalogVersions(CatalogVersionsRequest {
@@ -278,7 +304,10 @@ fn live_curseforge_selective_mod_and_loader_separation() {
         .map(|e| e.path())
         .collect();
     assert_eq!(jars.len(), 1, "expected 1 jar in mods/, got {jars:?}");
-    assert!(is_valid_zip(&jars[0]), "downloaded CF jar is not a valid zip");
+    assert!(
+        is_valid_zip(&jars[0]),
+        "downloaded CF jar is not a valid zip"
+    );
     println!("[curseforge] installed {}", jars[0].display());
 }
 
@@ -305,11 +334,18 @@ fn live_modrinth_modpack_async_install() {
     let elapsed = start.elapsed();
 
     let inst_dir = core.instance_folder(&instance_id);
-    assert!(inst_dir.join("instance.json").is_file(), "missing instance.json");
+    assert!(
+        inst_dir.join("instance.json").is_file(),
+        "missing instance.json"
+    );
     let mods_count = std::fs::read_dir(inst_dir.join("mods"))
         .map(|rd| rd.filter_map(|e| e.ok()).count())
         .unwrap_or(0);
-    assert!(mods_count > 0, "expected mods downloaded into {}", inst_dir.display());
+    assert!(
+        mods_count > 0,
+        "expected mods downloaded into {}",
+        inst_dir.display()
+    );
     println!(
         "[mrpack] installed '{instance_id}' with {mods_count} mod files in {:.1}s",
         elapsed.as_secs_f32()
@@ -331,6 +367,7 @@ fn live_curseforge_modpack_async_install() {
             game_version: String::new(),
             loader: String::new(),
             environment: String::new(),
+            account: String::new(),
             limit: 5,
             offset: 0,
             sort: "downloads".into(),
@@ -339,7 +376,10 @@ fn live_curseforge_modpack_async_install() {
     let hits = wait_for_search(&core, 4, Duration::from_secs(20));
     assert!(!hits.is_empty(), "expected CurseForge modpack hits");
     let pack = &hits[0];
-    println!("[cf-modpack] installing '{}' (id={})", pack.title, pack.project_id);
+    println!(
+        "[cf-modpack] installing '{}' (id={})",
+        pack.title, pack.project_id
+    );
 
     core.send(Command::InstallCatalogModpack {
         request_id: 40,
@@ -358,11 +398,18 @@ fn live_curseforge_modpack_async_install() {
     let elapsed = start.elapsed();
 
     let inst_dir = core.instance_folder(&instance_id);
-    assert!(inst_dir.join("instance.json").is_file(), "missing instance.json");
+    assert!(
+        inst_dir.join("instance.json").is_file(),
+        "missing instance.json"
+    );
     let mods_count = std::fs::read_dir(inst_dir.join("mods"))
         .map(|rd| rd.filter_map(|e| e.ok()).count())
         .unwrap_or(0);
-    assert!(mods_count > 0, "expected mods downloaded into {}", inst_dir.display());
+    assert!(
+        mods_count > 0,
+        "expected mods downloaded into {}",
+        inst_dir.display()
+    );
     println!(
         "[cf-modpack] installed '{instance_id}' with {mods_count} mod files in {:.1}s",
         elapsed.as_secs_f32()

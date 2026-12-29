@@ -4,11 +4,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use stl_fetch::{Item, is_plain_name, is_sha1, read_json, safe_join, sha1_bytes, write_json};
+use stl_fetch::{
+    Item, is_plain_name, is_sha1, read_json, read_json_async, safe_join, sha1_bytes,
+    write_json_async,
+};
 use stl_meta::version::Artifact;
 use stl_meta::{
-    AssetIndex, ComponentIndex, ComponentProfile, Coordinate, Endpoints, FabricProfile,
-    Library, MetaCache, Platform, VersionEntry, VersionInfo, VersionManifest, allowed, merge,
+    AssetIndex, ComponentIndex, ComponentProfile, Coordinate, Endpoints, FabricProfile, Library,
+    MetaCache, Platform, VersionEntry, VersionInfo, VersionManifest, allowed, merge,
 };
 
 use crate::instance::{Instance, Loader, LoaderKind, LoaderVersion};
@@ -61,13 +64,11 @@ impl Planner {
     /// The version list and whether it came from the offline cache.
     pub async fn versions(&self) -> Result<(Vec<VersionEntry>, bool)> {
         let url = &self.endpoints.version_manifest;
-        let (manifest, offline): (VersionManifest, _) = self.cache.latest(url, MANIFEST).await?;
-        let versions = manifest
-            .versions
-            .into_iter()
-            .filter(|v| v.supported())
-            .collect();
-        Ok((versions, offline))
+        let (mut manifest, offline): (VersionManifest, _) =
+            self.cache.latest(url, MANIFEST).await?;
+        // Filter in place: avoids allocating a second vector for every entry.
+        manifest.versions.retain(|version| version.supported());
+        Ok((manifest.versions, offline))
     }
 
     /// Supported Minecraft version IDs for a given loader (empty for `Vanilla`, which supports all).
@@ -92,8 +93,8 @@ impl Planner {
                 let url = format!("{base_url}/{uid}/index.json");
                 let name = format!("components/{uid}/index.json");
                 let (index, _): (ComponentIndex, _) = self.cache.latest(&url, &name).await?;
-                let mut seen = HashSet::new();
-                let mut out = Vec::new();
+                let mut seen = HashSet::with_capacity(index.versions.len());
+                let mut out = Vec::with_capacity(index.versions.len());
                 for item in index.versions {
                     for req in item.requires {
                         if req.uid == "net.minecraft"
@@ -108,119 +109,88 @@ impl Planner {
             }
             LoaderKind::Horizon => {
                 let cache_path = self.layout.meta().join("horizon/games.json");
-                let mut seen = HashSet::new();
-                let mut versions = Vec::new();
-
-                // 1. Primary source of truth: upstream Horizon `research-lock.json`
-                let lock_url =
-                    "https://raw.githubusercontent.com/horizon-rust/horizon/main/research-lock.json";
-                let remote_ver = async {
-                    let resp = self
-                        .cache
-                        .client
-                        .inner()
-                        .get(lock_url)
-                        .timeout(std::time::Duration::from_secs(15))
-                        .send()
-                        .await
-                        .context("failed to fetch Horizon research-lock.json")?
-                        .error_for_status()
-                        .context("Horizon research-lock.json returned an error")?;
-                    let lock: serde_json::Value = resp
-                        .json()
-                        .await
-                        .context("invalid JSON in Horizon research-lock.json")?;
-                    let ver = lock
-                        .get("minecraft")
-                        .and_then(|m| m.get("version"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|v| is_plain_name(v))
-                        .map(str::to_owned)
-                        .context("Horizon research-lock.json has no minecraft.version")?;
-                    Ok::<String, anyhow::Error>(ver)
-                }
-                .await;
-                if let Ok(ver) = remote_ver
-                    && seen.insert(ver.clone())
-                {
-                    versions.push(ver);
-                }
-
-                // 2. Also include any locally installed Horizon `research-lock.json`
-                let horizon_dir = self.layout.root().join("horizon");
-                let mut local_locks = vec![horizon_dir.join("research-lock.json")];
-                if let Ok(entries) = std::fs::read_dir(&horizon_dir) {
-                    for entry in entries.flatten() {
-                        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                            local_locks.push(entry.path().join("research-lock.json"));
-                        }
-                    }
-                }
-                for lock_path in local_locks {
-                    if let Ok(lock) = read_json::<serde_json::Value>(&lock_path)
-                        && let Some(ver) = lock
-                            .get("minecraft")
-                            .and_then(|m| m.get("version"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|v| is_plain_name(v))
+                let mut seen = HashSet::with_capacity(8);
+                let mut versions: Vec<String> = Vec::with_capacity(8);
+                let push = |value: String, seen: &mut HashSet<String>, out: &mut Vec<String>| {
+                    let value = value.trim().to_owned();
+                    if is_plain_name(&value)
+                        && crate::horizon::game_version_offered(&value)
+                        && seen.insert(value.clone())
                     {
-                        let ver = ver.to_owned();
-                        if seen.insert(ver.clone()) {
-                            versions.push(ver);
-                        }
+                        out.push(value);
+                    }
+                };
+                let client = self.cache.client.inner();
+
+                // Rolling Nightly pinned Minecraft version.
+                if let Some(version) = fetch_horizon_lock_version(
+                    client,
+                    "https://raw.githubusercontent.com/horizon-rust/horizon/main/research-lock.json",
+                )
+                .await
+                {
+                    push(version, &mut seen, &mut versions);
+                }
+
+                // Latest stable release pins the previous supported version (26.3).
+                if let Some(tag) = fetch_latest_horizon_stable_tag(client).await {
+                    let url = format!(
+                        "https://raw.githubusercontent.com/horizon-rust/horizon/{tag}/research-lock.json"
+                    );
+                    if let Some(version) = fetch_horizon_lock_version(client, &url).await {
+                        push(version, &mut seen, &mut versions);
                     }
                 }
+
+                // Locally installed builds, including version-specific builds.
+                // Directory walking and JSON reads are blocking, so keep them off
+                // the async worker threads.
+                let horizon_dir = self.layout.root().join("horizon");
+                let (_, mut versions) = tokio::task::spawn_blocking(move || {
+                    collect_local_horizon_versions(&horizon_dir, 0, &mut seen, &mut versions);
+                    (seen, versions)
+                })
+                .await?;
+                versions.retain(|version| crate::horizon::game_version_offered(version));
 
                 if !versions.is_empty() {
                     versions.sort_by(|a, b| parse_mc_version_key(b).cmp(&parse_mc_version_key(a)));
-                    let _ = write_json(&cache_path, &versions);
+                    let _ = write_json_async(&cache_path, &versions).await;
                     return Ok(versions);
                 }
 
-                // 3. Fallback: non-launcher/non-SDK GitHub releases
-                let api = "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=30";
-                let fetched = async {
-                    let resp = self
-                        .cache
-                        .client
-                        .inner()
-                        .get(api)
-                        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-                        .header("X-GitHub-Api-Version", "2022-11-28")
-                        .timeout(std::time::Duration::from_secs(15))
-                        .send()
-                        .await
-                        .context("failed to query Horizon GitHub releases")?
-                        .error_for_status()
-                        .context("Horizon GitHub API returned an error")?;
-                    let releases: serde_json::Value = resp
-                        .json()
-                        .await
-                        .context("invalid JSON from Horizon GitHub API")?;
-                    let versions = extract_horizon_mc_versions(&releases);
-                    if versions.is_empty() {
-                        bail!("no supported Minecraft versions found in Horizon GitHub releases");
+                if let Ok(mut cached) = read_json_async::<Vec<String>>(&cache_path).await {
+                    cached.retain(|version| crate::horizon::game_version_offered(version));
+                    if !cached.is_empty() {
+                        return Ok(cached);
                     }
-                    Ok::<Vec<String>, anyhow::Error>(versions)
                 }
-                .await;
 
-                match fetched {
-                    Ok(versions) => {
-                        let _ = write_json(&cache_path, &versions);
-                        Ok(versions)
-                    }
-                    Err(err) => {
-                        if let Ok(cached) = read_json::<Vec<String>>(&cache_path)
-                            && !cached.is_empty()
-                        {
-                            return Ok(cached);
-                        }
-                        Err(err)
-                    }
+                // Last resort: scan release names for Minecraft versions.
+                let api = "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=30";
+                let response = self
+                    .cache
+                    .client
+                    .inner()
+                    .get(api)
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                    .context("failed to query Horizon GitHub releases")?
+                    .error_for_status()
+                    .context("Horizon GitHub API returned an error")?;
+                let releases: serde_json::Value = response
+                    .json()
+                    .await
+                    .context("invalid JSON from Horizon GitHub API")?;
+                let versions = extract_horizon_mc_versions(&releases);
+                if versions.is_empty() {
+                    bail!("no supported Minecraft versions found in Horizon GitHub releases");
                 }
+                let _ = write_json_async(&cache_path, &versions).await;
+                Ok(versions)
             }
         }
     }
@@ -266,22 +236,20 @@ impl Planner {
                 let url = format!("{base_url}/{uid}/index.json");
                 let name = format!("components/{uid}/index.json");
                 let (index, _): (ComponentIndex, _) = self.cache.latest(&url, &name).await?;
-                let versions = index
-                    .versions
-                    .into_iter()
-                    .filter(|item| {
-                        item.requires.iter().any(|requirement| {
-                            requirement.uid == "net.minecraft"
-                                && requirement.equals.as_deref() == Some(game_version)
-                        })
-                    })
-                    .map(|item| LoaderVersion {
-                        version: item.version,
-                        recommended: item.recommended,
-                        channel: item.kind,
-                        sha256: Some(item.sha256),
-                    })
-                    .collect();
+                let mut versions = Vec::with_capacity(index.versions.len());
+                for item in index.versions {
+                    if item.requires.iter().any(|requirement| {
+                        requirement.uid == "net.minecraft"
+                            && requirement.equals.as_deref() == Some(game_version)
+                    }) {
+                        versions.push(LoaderVersion {
+                            version: item.version,
+                            recommended: item.recommended,
+                            channel: item.kind,
+                            sha256: Some(item.sha256),
+                        });
+                    }
+                }
                 Ok(versions)
             }
             LoaderKind::Vanilla | LoaderKind::Horizon => Ok(Vec::new()),
@@ -304,15 +272,14 @@ impl Planner {
         let index_url = format!("{base_url}/{uid}/index.json");
         let index_name = format!("components/{uid}/index.json");
         let (index, _): (ComponentIndex, _) = self.cache.latest(&index_url, &index_name).await?;
+        // Precompute once instead of allocating a formatted string for every
+        // candidate profile in the index.
+        let full_version = format!("{game_version}-{loader_version}");
         let entry = index
             .versions
             .into_iter()
             .find(|item| {
-                let version_matches = item.version == loader_version
-                    || item.version == format!("{game_version}-{loader_version}")
-                    || item.version.strip_prefix(&format!("{game_version}-"))
-                        == Some(loader_version);
-                version_matches
+                (item.version == loader_version || item.version == full_version)
                     && item.requires.iter().any(|requirement| {
                         requirement.uid == "net.minecraft"
                             && requirement.equals.as_deref() == Some(game_version)
@@ -324,7 +291,9 @@ impl Planner {
         let profile_version = entry.version.clone();
         let profile_url = format!("{base_url}/{uid}/{profile_version}.json");
         let name = format!("components/{uid}/{profile_version}.json");
-        self.cache.pinned_sha256(&profile_url, &name, &entry.sha256).await
+        self.cache
+            .pinned_sha256(&profile_url, &name, &entry.sha256)
+            .await
     }
 
     /// Looks in the cached list first so that launching needs no network.
@@ -380,7 +349,7 @@ impl Planner {
         )?;
         let cache_path = self.layout.plan(&instance.id);
         if !refresh
-            && let Ok(plan) = read_json::<LaunchPlan>(&cache_path)
+            && let Ok(plan) = read_json_async::<LaunchPlan>(&cache_path).await
             && plan.key == key
             && plan
                 .files
@@ -390,9 +359,17 @@ impl Planner {
             return Ok(plan);
         }
         let plan = self
-            .build(instance, effective_java, effective_gc, effective_vm, &entry, key, refresh)
+            .build(
+                instance,
+                effective_java,
+                effective_gc,
+                effective_vm,
+                &entry,
+                key,
+                refresh,
+            )
             .await?;
-        write_json(&cache_path, &plan)?;
+        write_json_async(&cache_path, &plan).await?;
         Ok(plan)
     }
 
@@ -407,8 +384,7 @@ impl Planner {
         }
         let url = format!(
             "{}/versions/loader/{}/{version}/profile/json",
-            self.endpoints.fabric,
-            entry.id,
+            self.endpoints.fabric, entry.id,
         );
         let name = format!("fabric/{}-{version}.json", entry.id);
         let profile: FabricProfile = self.cache.cached(&url, &name).await?;
@@ -443,7 +419,11 @@ impl Planner {
     /// class path, which aborts BootstrapLauncher. Keeping one canonical
     /// Maven path makes both paths resolve to the exact same file.
     fn component_library_item(&self, artifact: &Artifact, fallback: &str) -> Result<Item> {
-        let path = artifact.path.as_deref().unwrap_or(fallback).trim_start_matches('/');
+        let path = artifact
+            .path
+            .as_deref()
+            .unwrap_or(fallback)
+            .trim_start_matches('/');
         let dest = safe_join(&self.layout.store().join("maven"), path)?;
         Ok(Item::new(
             artifact.url.clone(),
@@ -469,10 +449,7 @@ impl Planner {
             // Legacy (pre-1.9) version JSONs describe libraries as Maven
             // coordinates without `downloads`. Old LWJGL 2 entries use the
             // `natives` map to select a classifier-only native artifact.
-            let repo = library
-                .url
-                .as_deref()
-                .unwrap_or(&self.endpoints.libraries);
+            let repo = library.url.as_deref().unwrap_or(&self.endpoints.libraries);
             if !library.natives.is_empty() {
                 if let Some(classifier) = library.natives.get(self.platform.os) {
                     let classifier = classifier.replace("${arch}", "64");
@@ -547,10 +524,7 @@ impl Planner {
 
         let coordinate = Coordinate::parse(&library.name)?;
         let fallback = coordinate.path();
-        let repo = library
-            .url
-            .as_deref()
-            .unwrap_or(&self.endpoints.libraries);
+        let repo = library.url.as_deref().unwrap_or(&self.endpoints.libraries);
 
         if let Some(downloads) = &library.downloads {
             if let Some(artifact) = &downloads.artifact {
@@ -567,10 +541,8 @@ impl Planner {
                     .classifiers
                     .get(&classifier)
                     .with_context(|| format!("{} has no {classifier}", library.name))?;
-                let native_fallback = format!(
-                    "natives/{classifier}-{}",
-                    fallback.replace('/', "-")
-                );
+                let native_fallback =
+                    format!("natives/{classifier}-{}", fallback.replace('/', "-"));
                 let item = self.component_library_item(artifact, &native_fallback)?;
                 natives.push(Native {
                     jar: item.dest.clone(),
@@ -629,16 +601,18 @@ impl Planner {
     ) -> Result<LaunchPlan> {
         let info = self.version_info(instance, entry).await?;
         let component = match &instance.loader {
-            Loader::Forge { version } => {
-                Some(self.component_profile(LoaderKind::Forge, &entry.id, version).await?)
-            }
-            Loader::NeoForge { version } => {
-                Some(self.component_profile(LoaderKind::NeoForge, &entry.id, version).await?)
-            }
+            Loader::Forge { version } => Some(
+                self.component_profile(LoaderKind::Forge, &entry.id, version)
+                    .await?,
+            ),
+            Loader::NeoForge { version } => Some(
+                self.component_profile(LoaderKind::NeoForge, &entry.id, version)
+                    .await?,
+            ),
             _ => None,
         };
         let component_keys: HashSet<String> = if let Some(profile) = &component {
-            let mut keys = HashSet::new();
+            let mut keys = HashSet::with_capacity(profile.libraries.len());
             for library in &profile.libraries {
                 if allowed(&library.rules, self.platform) {
                     keys.insert(Coordinate::parse(&library.name)?.key());
@@ -648,7 +622,13 @@ impl Planner {
         } else {
             HashSet::new()
         };
-        let (mut files, mut classpath, mut natives) = (Vec::new(), Vec::new(), Vec::new());
+        let library_slots = info.libraries.len()
+            + component
+                .as_ref()
+                .map_or(0, |profile| profile.libraries.len());
+        let mut files = Vec::with_capacity(library_slots + 8);
+        let mut classpath = Vec::with_capacity(library_slots + 1);
+        let mut natives = Vec::with_capacity(library_slots.min(16));
         for library in &info.libraries {
             if !component_keys.is_empty()
                 && component_keys.contains(&Coordinate::parse(&library.name)?.key())
@@ -702,14 +682,16 @@ impl Planner {
                     artifact.size,
                     false,
                 );
-                if library.name.ends_with(":installer")
-                    || artifact.url.ends_with("-installer.jar")
+                if library.name.ends_with(":installer") || artifact.url.ends_with("-installer.jar")
                 {
                     installer_jar = Some(item.dest.clone());
                 }
                 files.push(item);
             }
-            if profile.main_class.to_ascii_lowercase().contains("forgewrapper")
+            if profile
+                .main_class
+                .to_ascii_lowercase()
+                .contains("forgewrapper")
                 && installer_jar.is_none()
             {
                 bail!(
@@ -730,6 +712,9 @@ impl Planner {
             }
             let name = format!("assets/{}.json", index.id);
             let assets: AssetIndex = self.cache.pinned(&index.url, &name, &index.sha1).await?;
+            if assets.is_virtual || assets.map_to_resources {
+                asset_copies.reserve(assets.objects.len());
+            }
             files.push(Item::new(
                 index.url.clone(),
                 self.layout
@@ -781,7 +766,8 @@ impl Planner {
             asset_index_name = "legacy".to_owned();
         }
 
-        let mut jvm_args = vec![format!("-Xmx{}M", instance.memory_mb)];
+        let mut jvm_args = Vec::with_capacity(16);
+        jvm_args.push(format!("-Xmx{}M", instance.memory_mb));
         // Some mods issue blocking HttpURLConnection requests during startup
         // without their own timeouts. If the remote host is unreachable, the
         // OS TCP timeout can stall mod loading behind the loading screen for
@@ -802,7 +788,10 @@ impl Planner {
                     self.layout.store().join("maven").display()
                 ));
                 jvm_args.push(format!("-Dforgewrapper.installer={}", installer.display()));
-                jvm_args.push(format!("-Dforgewrapper.minecraft={}", client.dest.display()));
+                jvm_args.push(format!(
+                    "-Dforgewrapper.minecraft={}",
+                    client.dest.display()
+                ));
             }
             let arguments = match profile.minecraft_arguments.as_deref() {
                 Some(arguments) => arguments,
@@ -823,9 +812,21 @@ impl Planner {
         } else {
             bail!("version {} has no launch arguments", info.id);
         };
-        replace_game_argument(&mut game_args, "--width", Some(instance.window_width.to_string()));
-        replace_game_argument(&mut game_args, "--height", Some(instance.window_height.to_string()));
-        replace_game_argument(&mut game_args, "--fullscreen", instance.fullscreen.then(String::new));
+        replace_game_argument(
+            &mut game_args,
+            "--width",
+            Some(instance.window_width.to_string()),
+        );
+        replace_game_argument(
+            &mut game_args,
+            "--height",
+            Some(instance.window_height.to_string()),
+        );
+        replace_game_argument(
+            &mut game_args,
+            "--fullscreen",
+            instance.fullscreen.then(String::new),
+        );
         if let Some(profile) = &component {
             // Legacy Forge/NeoForge profiles run LaunchWrapper directly and
             // declare their tweak classes separately from minecraftArguments.
@@ -918,7 +919,6 @@ impl Planner {
     }
 }
 
-
 /// Baseline JVM arguments for version JSONs published before 1.13, which
 /// omit the modern `arguments.jvm` list. Without these the JVM has neither
 /// LWJGL natives on `java.library.path` nor the Minecraft classpath.
@@ -1005,7 +1005,7 @@ fn parse_mc_version_key(version: &str) -> (u32, u32, u32) {
 /// sorted from newest to oldest.
 fn extract_horizon_mc_versions(releases: &serde_json::Value) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     let Some(arr) = releases.as_array() else {
         return out;
     };
@@ -1014,9 +1014,7 @@ fn extract_horizon_mc_versions(releases: &serde_json::Value) -> Vec<String> {
             continue;
         }
         let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
-        if tag.starts_with("launcher@")
-            || tag.starts_with("sdk-")
-            || tag.starts_with("mod-index-")
+        if tag.starts_with("launcher@") || tag.starts_with("sdk-") || tag.starts_with("mod-index-")
         {
             continue;
         }
@@ -1040,8 +1038,87 @@ fn extract_horizon_mc_versions(releases: &serde_json::Value) -> Vec<String> {
             scan_mc_versions(body, &mut seen, &mut out);
         }
     }
+    out.retain(|version| crate::horizon::game_version_offered(version));
     out.sort_by(|a, b| parse_mc_version_key(b).cmp(&parse_mc_version_key(a)));
     out
+}
+
+async fn fetch_horizon_lock_version(client: &reqwest::Client, url: &str) -> Option<String> {
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let lock: serde_json::Value = response.json().await.ok()?;
+    lock.get("minecraft")?
+        .get("version")?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| is_plain_name(value))
+        .map(str::to_owned)
+}
+
+async fn fetch_latest_horizon_stable_tag(client: &reqwest::Client) -> Option<String> {
+    let response = client
+        .get("https://api.github.com/repos/horizon-rust/horizon/releases/latest")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let release: serde_json::Value = response.json().await.ok()?;
+    release
+        .get("tag_name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+}
+
+fn collect_local_horizon_versions(
+    directory: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == "mc" || name == ".local" || name.starts_with(".extract-") {
+            continue;
+        }
+        if path.is_file() && name == "research-lock.json" {
+            if let Ok(lock) = read_json::<serde_json::Value>(&path)
+                && let Some(version) = lock
+                    .get("minecraft")
+                    .and_then(|value| value.get("version"))
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| is_plain_name(value))
+            {
+                let version = version.to_owned();
+                if seen.insert(version.clone()) {
+                    out.push(version);
+                }
+            }
+            continue;
+        }
+        if path.is_dir() {
+            collect_local_horizon_versions(&path, depth + 1, seen, out);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1064,8 +1141,26 @@ mod tests {
         b.playtime_seconds = 3600;
         b.icon_path = Some("/tmp/icon.png".into());
 
-        let ka = plan_cache_key(&a, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap();
-        let kb = plan_cache_key(&b, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap();
+        let ka = plan_cache_key(
+            &a,
+            None,
+            "auto",
+            "hotspot",
+            "abc",
+            Platform::LINUX,
+            Path::new("/data"),
+        )
+        .unwrap();
+        let kb = plan_cache_key(
+            &b,
+            None,
+            "auto",
+            "hotspot",
+            "abc",
+            Platform::LINUX,
+            Path::new("/data"),
+        )
+        .unwrap();
         assert_eq!(ka, kb);
     }
 
@@ -1074,30 +1169,122 @@ mod tests {
         let mut base = Instance::default();
         base.id = "i-test".into();
         base.version = "1.21.1".into();
-        let k0 = plan_cache_key(&base, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap();
+        let k0 = plan_cache_key(
+            &base,
+            None,
+            "auto",
+            "hotspot",
+            "abc",
+            Platform::LINUX,
+            Path::new("/data"),
+        )
+        .unwrap();
 
         let mut mem = base.clone();
         mem.memory_mb = 8192;
-        assert_ne!(k0, plan_cache_key(&mem, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap());
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &mem,
+                None,
+                "auto",
+                "hotspot",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
 
         let mut ver = base.clone();
         ver.version = "1.20.4".into();
-        assert_ne!(k0, plan_cache_key(&ver, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap());
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &ver,
+                None,
+                "auto",
+                "hotspot",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
 
         let mut loader = base.clone();
-        loader.loader = Loader::Fabric { version: "0.16.0".into() };
-        assert_ne!(k0, plan_cache_key(&loader, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap());
+        loader.loader = Loader::Fabric {
+            version: "0.16.0".into(),
+        };
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &loader,
+                None,
+                "auto",
+                "hotspot",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
 
         let mut jvm = base.clone();
         jvm.jvm_args = "-XX:+UseG1GC".into();
-        assert_ne!(k0, plan_cache_key(&jvm, None, "auto", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap());
-
-        assert_ne!(k0, plan_cache_key(&base, None, "g1gc", "hotspot", "abc", Platform::LINUX, Path::new("/data")).unwrap());
-        assert_ne!(k0, plan_cache_key(&base, None, "auto", "graalvm", "abc", Platform::LINUX, Path::new("/data")).unwrap());
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &jvm,
+                None,
+                "auto",
+                "hotspot",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
 
         assert_ne!(
             k0,
-            plan_cache_key(&base, None, "auto", "hotspot", "abc", Platform::LINUX_ARM64, Path::new("/data")).unwrap()
+            plan_cache_key(
+                &base,
+                None,
+                "g1gc",
+                "hotspot",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &base,
+                None,
+                "auto",
+                "graalvm",
+                "abc",
+                Platform::LINUX,
+                Path::new("/data")
+            )
+            .unwrap()
+        );
+
+        assert_ne!(
+            k0,
+            plan_cache_key(
+                &base,
+                None,
+                "auto",
+                "hotspot",
+                "abc",
+                Platform::LINUX_ARM64,
+                Path::new("/data")
+            )
+            .unwrap()
         );
         assert_ne!(
             k0,
@@ -1161,6 +1348,6 @@ mod tests {
             }
         ]);
         let versions = extract_horizon_mc_versions(&sample);
-        assert_eq!(versions, vec!["26.4.1", "26.3"]);
+        assert_eq!(versions, vec!["26.4.1"]);
     }
 }

@@ -100,7 +100,8 @@ pub(crate) fn launch_spec(
     let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
     let assets_root = layout.assets();
     let game_assets = plan.game_assets.as_ref().unwrap_or(&assets_root);
-    let classpath: Vec<String> = plan.classpath.iter().map(|p| path(p)).collect();
+    let mut classpath = Vec::with_capacity(plan.classpath.len());
+    classpath.extend(plan.classpath.iter().map(|p| path(p)));
     let values = HashMap::from([
         ("auth_player_name", player.name.clone()),
         ("auth_uuid", player.uuid.clone()),
@@ -115,10 +116,9 @@ pub(crate) fn launch_spec(
         ("clientid", String::new()),
         (
             "user_type",
-            if player.demo || player.offline {
-                "legacy"
-            } else {
-                "msa"
+            match (player.demo, player.offline) {
+                (true, _) | (_, true) => "legacy",
+                (false, false) => "msa",
             }
             .to_owned(),
         ),
@@ -139,17 +139,18 @@ pub(crate) fn launch_spec(
         ("launcher_version", env!("CARGO_PKG_VERSION").to_owned()),
     ]);
     let fill = |a: &String| crate::args::substitute(a, &values);
-    let mut args: Vec<String> = plan.jvm_args.iter().map(fill).collect();
+    let mut args = Vec::with_capacity(plan.jvm_args.len() + 1 + plan.game_args.len() + 2);
+    args.extend(plan.jvm_args.iter().map(fill));
     args.push(plan.main_class.clone());
     args.extend(plan.game_args.iter().map(fill));
 
     append_server_quick_play_args(&mut args, instance);
 
-    let mut secrets = Vec::new();
-    if player.demo {
-        args.push("--demo".into());
-    } else if !player.offline {
-        secrets.push(player.token.clone());
+    let mut secrets = Vec::with_capacity(1);
+    match (player.demo, player.offline) {
+        (true, _) => args.push("--demo".into()),
+        (false, false) => secrets.push(player.token.clone()),
+        (false, true) => {}
     }
 
     let wrapper_raw = instance
@@ -172,7 +173,6 @@ pub(crate) fn launch_spec(
         secrets,
     })
 }
-
 
 /// Adds Minecraft Quick Play arguments only to server-season instances.
 fn append_server_quick_play_args(args: &mut Vec<String>, instance: &Instance) {

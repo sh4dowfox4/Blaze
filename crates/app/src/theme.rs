@@ -145,10 +145,26 @@ pub fn apply(ctx: &egui::Context) {
             "../../../assets/fonts/NotoSansSymbols2-Regular.ttf"
         ))),
     );
+    // CJK coverage (Japanese, Chinese, Korean and kana/kanji) plus monochrome
+    // emoji so user-provided language packs and titles never render as boxes.
+    fonts.font_data.insert(
+        "noto_cjk".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../assets/fonts/NotoSansCJK-Regular.ttc"
+        ))),
+    );
+    fonts.font_data.insert(
+        "noto_emoji".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../assets/fonts/NotoEmoji-Regular.ttf"
+        ))),
+    );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         let entry = fonts.families.entry(family).or_default();
+        entry.push("noto_cjk".to_owned());
         entry.push("noto_symbols".to_owned());
         entry.push("noto_symbols2".to_owned());
+        entry.push("noto_emoji".to_owned());
     }
     ctx.set_fonts(fonts);
 
@@ -200,7 +216,6 @@ impl ButtonPalette {
             active_stroke: Stroke::NONE,
         }
     }
-
 
     pub fn filled(fill: Color32) -> Self {
         Self {
@@ -314,14 +329,22 @@ impl egui::Widget for HoverButton {
         ui.scope(|scope| {
             let widgets = &mut scope.visuals_mut().widgets;
             apply_visual(&mut widgets.inactive, palette.fill, palette.stroke);
-            apply_visual(&mut widgets.hovered, palette.hover_fill, palette.hover_stroke);
-            apply_visual(&mut widgets.active, palette.active_fill, palette.active_stroke);
+            apply_visual(
+                &mut widgets.hovered,
+                palette.hover_fill,
+                palette.hover_stroke,
+            );
+            apply_visual(
+                &mut widgets.active,
+                palette.active_fill,
+                palette.active_stroke,
+            );
 
             // Grow spacers on both sides keep the label horizontally centered inside
             // fixed-width buttons even when the parent layout is left-aligned
             // (for example popup menus or settings forms).
-            let mut button =
-                egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow())).min_size(min_size);
+            let mut button = egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow()))
+                .min_size(min_size);
             if let Some(radius) = corner_radius {
                 button = button.corner_radius(radius);
             }
@@ -378,7 +401,6 @@ pub fn soft(text: impl Into<egui::WidgetText>) -> HoverButton {
     HoverButton::new(text, ButtonPalette::soft())
 }
 
-
 pub fn danger(text: impl Into<egui::WidgetText>) -> HoverButton {
     HoverButton::new(text, ButtonPalette::danger())
 }
@@ -393,7 +415,10 @@ pub fn tonal(
     inactive_fill: Color32,
     accent_color: Color32,
 ) -> HoverButton {
-    HoverButton::new(text, ButtonPalette::tonal(active, inactive_fill, accent_color))
+    HoverButton::new(
+        text,
+        ButtonPalette::tonal(active, inactive_fill, accent_color),
+    )
 }
 
 pub fn filled(text: impl Into<egui::WidgetText>, fill: Color32) -> HoverButton {
@@ -410,7 +435,8 @@ pub fn modal_close_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
     } else {
         SURFACE_HI.gamma_multiply(0.72)
     };
-    ui.painter().circle_filled(rect.center(), rect.width() * 0.5, fill);
+    ui.painter()
+        .circle_filled(rect.center(), rect.width() * 0.5, fill);
     ui.painter().circle_stroke(
         rect.center(),
         rect.width() * 0.5,
@@ -418,13 +444,23 @@ pub fn modal_close_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
     );
     let half = 5.0;
     let center = rect.center();
-    let color = if response.hovered() { Color32::WHITE } else { TEXT_MUTED };
+    let color = if response.hovered() {
+        Color32::WHITE
+    } else {
+        TEXT_MUTED
+    };
     ui.painter().line_segment(
-        [center + egui::vec2(-half, -half), center + egui::vec2(half, half)],
+        [
+            center + egui::vec2(-half, -half),
+            center + egui::vec2(half, half),
+        ],
         Stroke::new(1.8, color),
     );
     ui.painter().line_segment(
-        [center + egui::vec2(-half, half), center + egui::vec2(half, -half)],
+        [
+            center + egui::vec2(-half, half),
+            center + egui::vec2(half, -half),
+        ],
         Stroke::new(1.8, color),
     );
     let clicked = response.clicked();
@@ -498,7 +534,8 @@ mod tests {
             let mut output = ctx.run_ui(input, move |ui| {
                 ui.horizontal(|row| {
                     let hover = row.add(neutral("Play").min_size(egui::vec2(80.0, 36.0)));
-                    let plain = row.add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 36.0)));
+                    let plain =
+                        row.add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 36.0)));
                     let rects = (hover.rect, plain.rect);
                     *slot.lock().unwrap() = Some(rects);
                 });
@@ -511,7 +548,10 @@ mod tests {
         let hovered = hover_idle.center();
         run_frame(Some(hovered));
         let (hover_active, _) = run_frame(Some(hovered));
-        assert_eq!(hover_idle, hover_active, "hover must not move the themed button");
+        assert_eq!(
+            hover_idle, hover_active,
+            "hover must not move the themed button"
+        );
         assert_eq!(plain_idle.size(), hover_active.size());
     }
 }

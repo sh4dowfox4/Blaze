@@ -12,6 +12,7 @@ rusqlite.workspace = true
 tokio.workspace = true
 directories.workspace = true
 eframe.workspace = true
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
 stl-core.workspace = true
 reqwest.workspace = true
 image.workspace = true

@@ -38,7 +38,6 @@ pub fn show_modal(
     let mut sign_out = false;
     let mut sign_in_offline: Option<String> = None;
     let mut open_github = false;
-    let russian = state.settings.language == "ru";
 
     let modal = egui::Modal::new(egui::Id::unique("launcher-settings-modal"))
         .backdrop_color(egui::Color32::from_black_alpha(190))
@@ -58,22 +57,18 @@ pub fn show_modal(
                 ui.vertical(|title| {
                     title.spacing_mut().item_spacing.y = 2.0;
                     title.label(
-                        egui::RichText::new(if russian { "Настройки" } else { "Settings" })
+                        egui::RichText::new(crate::i18n::tr("settings.title"))
                             .strong()
                             .size(21.0),
                     );
                     title.label(
-                        egui::RichText::new(if russian {
-                            "Аккаунт, внешний вид, производительность и Java."
-                        } else {
-                            "Account, appearance, performance and Java."
-                        })
-                        .weak()
-                        .size(12.5),
+                        egui::RichText::new(crate::i18n::tr("settings.subtitle"))
+                            .weak()
+                            .size(12.5),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::modal_close_button(ui, if russian { "Закрыть" } else { "Close" }) {
+                    if theme::modal_close_button(ui, &crate::i18n::tr("common.close")) {
                         close = true;
                     }
                 });
@@ -84,26 +79,13 @@ pub fn show_modal(
             ui.horizontal(|tabs| {
                 tabs.spacing_mut().item_spacing.x = 8.0;
                 let tab_specs = [
-                    (
-                        SettingsTab::General,
-                        if russian { "Основные" } else { "General" },
-                    ),
-                    (
-                        SettingsTab::Appearance,
-                        if russian {
-                            "Внешний вид"
-                        } else {
-                            "Appearance"
-                        },
-                    ),
-                    (
-                        SettingsTab::Launcher,
-                        if russian { "Лаунчер" } else { "Launcher" },
-                    ),
+                    (SettingsTab::General, "settings.general"),
+                    (SettingsTab::Appearance, "settings.appearance"),
+                    (SettingsTab::Launcher, "settings.launcher"),
                 ];
-                for (tab, label) in tab_specs {
+                for (tab, label_key) in tab_specs {
                     let active = state.settings_tab == tab;
-                    if tab_button(tabs, label, active).clicked() {
+                    if tab_button(tabs, &crate::i18n::tr(label_key), active).clicked() {
                         state.settings_tab = tab;
                     }
                 }
@@ -128,7 +110,6 @@ pub fn show_modal(
                                 state,
                                 core,
                                 skin,
-                                russian,
                                 &mut open_sign_in,
                                 &mut sign_out,
                                 &mut sign_in_offline,
@@ -136,10 +117,10 @@ pub fn show_modal(
                             );
                         }
                         SettingsTab::Appearance => {
-                            draw_appearance_tab(ui, state, russian);
+                            draw_appearance_tab(ui, state);
                         }
                         SettingsTab::Launcher => {
-                            draw_launcher_tab(ui, state, core, russian);
+                            draw_launcher_tab(ui, state, core);
                         }
                     }
                 });
@@ -148,19 +129,12 @@ pub fn show_modal(
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .button(if russian { "Отмена" } else { "Cancel" })
-                    .clicked()
-                {
+                if ui.button(crate::i18n::tr("common.cancel")).clicked() {
                     close = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(theme::primary(if russian {
-                            "Сохранить"
-                        } else {
-                            "Save settings"
-                        }))
+                        .add(theme::primary(&crate::i18n::tr("settings.save")))
                         .clicked()
                     {
                         save = true;
@@ -210,7 +184,6 @@ fn draw_general_tab(
     state: &mut State,
     core: &Core,
     skin: Option<&egui::TextureHandle>,
-    russian: bool,
     open_sign_in: &mut bool,
     sign_out: &mut bool,
     sign_in_offline: &mut Option<String>,
@@ -219,12 +192,8 @@ fn draw_general_tab(
     // 1. Account / Auth
     section(
         ui,
-        if russian { "Авторизация" } else { "Account" },
-        if russian {
-            "Вход через лицензию Microsoft или оффлайн-ник."
-        } else {
-            "Sign in with a Microsoft account or an offline nickname."
-        },
+        &crate::i18n::tr("settings.account_section_title"),
+        &crate::i18n::tr("settings.account_section_desc"),
         |ui| {
             ui.horizontal(|row| {
                 row.spacing_mut().item_spacing.x = 14.0;
@@ -238,11 +207,10 @@ fn draw_general_tab(
                             ui::truncated_label(info, name, 16.0, true, None, info_width);
                             let short_uuid: String = uuid.chars().take(8).collect();
                             info.label(
-                                egui::RichText::new(if russian {
-                                    format!("Microsoft · Лицензия · ID {short_uuid}…")
-                                } else {
-                                    format!("Microsoft · Licensed · ID {short_uuid}…")
-                                })
+                                egui::RichText::new(
+                                    crate::i18n::tr("settings.account_licensed_id")
+                                        .replace("{id}", &short_uuid),
+                                )
                                 .size(12.0)
                                 .color(theme::accent()),
                             );
@@ -251,71 +219,52 @@ fn draw_general_tab(
                             ui::truncated_label(info, name, 16.0, true, None, info_width);
                             let short_uuid: String = uuid.chars().take(8).collect();
                             info.label(
-                                egui::RichText::new(if russian {
-                                    format!("Оффлайн-профиль · ID {short_uuid}…")
-                                } else {
-                                    format!("Offline profile · ID {short_uuid}…")
-                                })
+                                egui::RichText::new(
+                                    crate::i18n::tr("settings.account_offline_profile_id")
+                                        .replace("{id}", &short_uuid),
+                                )
                                 .size(12.0)
                                 .color(theme::WARNING),
                             );
                         }
                         Account::Checking => {
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Проверка аккаунта…"
-                                } else {
-                                    "Checking account…"
-                                })
-                                .strong()
-                                .size(15.0),
+                                egui::RichText::new(crate::i18n::tr("settings.account_checking"))
+                                    .strong()
+                                    .size(15.0),
                             );
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Пожалуйста, подожди"
-                                } else {
-                                    "Please wait"
-                                })
+                                egui::RichText::new(crate::i18n::tr(
+                                    "settings.account_checking_hint",
+                                ))
                                 .weak()
                                 .size(12.0),
                             );
                         }
                         Account::Requesting | Account::Waiting { .. } => {
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Ожидание входа Microsoft…"
-                                } else {
-                                    "Waiting for Microsoft sign-in…"
-                                })
-                                .strong()
-                                .size(15.0),
+                                egui::RichText::new(crate::i18n::tr("settings.account_waiting_ms"))
+                                    .strong()
+                                    .size(15.0),
                             );
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Завершите авторизацию в браузере"
-                                } else {
-                                    "Finish signing in inside your browser"
-                                })
+                                egui::RichText::new(crate::i18n::tr(
+                                    "settings.account_waiting_ms_hint",
+                                ))
                                 .weak()
                                 .size(12.0),
                             );
                         }
                         Account::SignedOut => {
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Вы не вошли в аккаунт"
-                                } else {
-                                    "Not signed in"
-                                })
-                                .strong()
-                                .size(15.0),
+                                egui::RichText::new(crate::i18n::tr("settings.account_signed_out"))
+                                    .strong()
+                                    .size(15.0),
                             );
                             info.label(
-                                egui::RichText::new(if russian {
-                                    "Войдите через Microsoft или укажите оффлайн-ник ниже."
-                                } else {
-                                    "Sign in with Microsoft or enter an offline nickname below."
-                                })
+                                egui::RichText::new(crate::i18n::tr(
+                                    "settings.account_signed_out_hint",
+                                ))
                                 .weak()
                                 .size(12.0),
                             );
@@ -328,7 +277,7 @@ fn draw_general_tab(
                     |actions| match &state.account {
                         Account::SignedIn { .. } | Account::Offline { .. } => {
                             let sign_out_btn = theme::danger_soft(
-                                egui::RichText::new(if russian { "Выйти" } else { "Sign out" })
+                                egui::RichText::new(crate::i18n::tr("settings.sign_out"))
                                     .color(theme::ERROR),
                             )
                             .corner_radius(egui::CornerRadius::same(8));
@@ -339,11 +288,9 @@ fn draw_general_tab(
                         Account::Checking => {}
                         Account::SignedOut | Account::Requesting | Account::Waiting { .. } => {
                             if actions
-                                .add(theme::primary(if russian {
-                                    "Войти (Microsoft)"
-                                } else {
-                                    "Sign in (Microsoft)"
-                                }))
+                                .add(theme::primary(&crate::i18n::tr(
+                                    "settings.sign_in_microsoft",
+                                )))
                                 .clicked()
                             {
                                 *open_sign_in = true;
@@ -353,40 +300,30 @@ fn draw_general_tab(
                 );
             });
 
-            if matches!(
-                state.account,
-                Account::SignedOut | Account::Offline { .. }
-            ) {
+            if matches!(state.account, Account::SignedOut | Account::Offline { .. }) {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
                 ui.horizontal(|row| {
                     row.spacing_mut().item_spacing.x = 10.0;
                     row.label(
-                        egui::RichText::new(if russian {
-                            "Оффлайн-ник:"
-                        } else {
-                            "Offline nick:"
-                        })
-                        .strong()
-                        .size(13.0),
+                        egui::RichText::new(crate::i18n::tr("settings.offline_nick_label"))
+                            .strong()
+                            .size(13.0),
                     );
                     row.add_sized(
                         [210.0, 34.0],
-                        egui::TextEdit::singleline(&mut state.offline_nick_input).align(egui::Align2::LEFT_CENTER)
-                            .hint_text("Steve"),
+                        egui::TextEdit::singleline(&mut state.offline_nick_input)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .hint_text(crate::i18n::tr("settings.offline_nick_hint")),
                     );
                     let nick = state.offline_nick_input.trim().to_owned();
                     if row
                         .add_enabled(
                             !nick.is_empty(),
-                            theme::neutral(if russian {
-                                "Войти по нику"
-                            } else {
-                                "Use nickname"
-                            })
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .min_size(egui::vec2(0.0, 34.0)),
+                            theme::neutral(crate::i18n::tr("settings.use_nickname"))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .min_size(egui::vec2(0.0, 34.0)),
                         )
                         .clicked()
                     {
@@ -398,13 +335,9 @@ fn draw_general_tab(
                     ui.colored_label(theme::ERROR, err);
                 }
                 ui.label(
-                    egui::RichText::new(if russian {
-                        "От 3 до 16 символов: латинские буквы, цифры или «_»."
-                    } else {
-                        "3 to 16 characters: ASCII letters, digits or '_'."
-                    })
-                    .weak()
-                    .size(11.5),
+                    egui::RichText::new(crate::i18n::tr("settings.offline_nick_help"))
+                        .weak()
+                        .size(11.5),
                 );
             }
         },
@@ -413,36 +346,35 @@ fn draw_general_tab(
     // 2. Language
     section(
         ui,
-        if russian { "Язык" } else { "Language" },
-        if russian {
-            "Язык интерфейса лаунчера."
-        } else {
-            "Launcher interface language."
-        },
+        &crate::i18n::tr("settings.language"),
+        &crate::i18n::tr("settings.language_section_desc"),
         |ui| {
             setting_row(
                 ui,
-                if russian {
-                    "Язык интерфейса"
-                } else {
-                    "Interface language"
-                },
-                if russian {
-                    "Применяется мгновенно ко всем экранам."
-                } else {
-                    "Applies immediately across all screens."
-                },
+                &crate::i18n::tr("settings.interface_language"),
+                &crate::i18n::tr("settings.interface_language_desc"),
                 |row| {
+                    crate::i18n::refresh_custom();
+                    let language_names = crate::i18n::available_languages();
+                    let selected_language = language_names
+                        .iter()
+                        .find(|(code, _)| *code == state.settings.language)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| state.settings.language.clone());
                     egui::ComboBox::from_id_salt("launcher-settings-language")
-                        .selected_text(if state.settings.language == "ru" {
-                            "Русский"
-                        } else {
-                            "English"
-                        })
+                        .selected_text(selected_language)
                         .width(150.0)
                         .show_ui(row, |menu| {
-                            menu.selectable_value(&mut state.settings.language, "en".into(), "English");
-                            menu.selectable_value(&mut state.settings.language, "ru".into(), "Русский");
+                            for (code, name) in &language_names {
+                                let response = menu.selectable_value(
+                                    &mut state.settings.language,
+                                    code.clone(),
+                                    name,
+                                );
+                                if response.changed() {
+                                    crate::i18n::set_language(&state.settings.language);
+                                }
+                            }
                         });
                 },
             );
@@ -452,12 +384,8 @@ fn draw_general_tab(
     // 3. About + GitHub + Updates
     section(
         ui,
-        if russian { "О лаунчере" } else { "About" },
-        if russian {
-            "Версия сборки, проверка обновлений и исходный код."
-        } else {
-            "Build version, updates and source code repository."
-        },
+        &crate::i18n::tr("settings.about"),
+        &crate::i18n::tr("settings.about_desc"),
         |ui| {
             ui.horizontal(|row| {
                 row.label(
@@ -481,11 +409,8 @@ fn draw_general_tab(
                     }
                     right.add_space(6.0);
                     if let Some(info) = state.update_available.as_ref() {
-                        let label = if russian {
-                            format!("Обновить до v{}", info.latest_version)
-                        } else {
-                            format!("Update to v{}", info.latest_version)
-                        };
+                        let label = crate::i18n::tr("settings.update_to_version")
+                            .replace("{version}", &info.latest_version);
                         if right.add(theme::primary(&label)).clicked() {
                             state.settings_open = false;
                             state.update_modal_open = true;
@@ -493,14 +418,10 @@ fn draw_general_tab(
                     } else if state.update_checking {
                         right.add_enabled(
                             false,
-                            theme::neutral(if russian { "Проверка…" } else { "Checking…" }),
+                            theme::neutral(crate::i18n::tr("settings.checking")),
                         );
                     } else if right
-                        .add(theme::neutral(if russian {
-                            "Проверить обновления"
-                        } else {
-                            "Check for updates"
-                        }))
+                        .add(theme::neutral(crate::i18n::tr("settings.check_updates")))
                         .clicked()
                     {
                         core.send(Command::CheckForUpdate { manual: true });
@@ -511,52 +432,28 @@ fn draw_general_tab(
     );
 }
 
-fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
+fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State) {
     // 1. Customization
     section(
         ui,
-        if russian {
-            "Кастомизация"
-        } else {
-            "Customization"
-        },
-        if russian {
-            "Вид главной страницы, анимации и цвет акцента."
-        } else {
-            "Home layout, animations and accent color."
-        },
+        &crate::i18n::tr("settings.customization"),
+        &crate::i18n::tr("settings.customization_desc"),
         |ui| {
             setting_row(
                 ui,
-                if russian {
-                    "Вид инстанций на главной"
-                } else {
-                    "Home instance view"
-                },
-                if russian {
-                    "Отображение списка или плиток."
-                } else {
-                    "Choose between list rows or compact tiles."
-                },
+                &crate::i18n::tr("settings.ui_style"),
+                &crate::i18n::tr("settings.ui_style_desc"),
                 |row| {
-                    let is_tiles = state.settings.home_instance_view == "tiles";
-                    if segmented_pill(
-                        row,
-                        if russian { "Плитки" } else { "Tiles" },
-                        is_tiles,
-                    )
-                    .clicked()
+                    let is_prism = state.settings.ui_style == "prism";
+                    if segmented_pill(row, &crate::i18n::tr("settings.ui_style_prism"), is_prism)
+                        .clicked()
                     {
-                        state.settings.home_instance_view = "tiles".into();
+                        state.settings.ui_style = "prism".into();
                     }
-                    if segmented_pill(
-                        row,
-                        if russian { "Список" } else { "List" },
-                        !is_tiles,
-                    )
-                    .clicked()
+                    if segmented_pill(row, &crate::i18n::tr("settings.ui_style_blaze"), !is_prism)
+                        .clicked()
                     {
-                        state.settings.home_instance_view = "list".into();
+                        state.settings.ui_style = "blaze".into();
                     }
                 },
             );
@@ -567,16 +464,8 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
 
             setting_row(
                 ui,
-                if russian {
-                    "Плавные анимации"
-                } else {
-                    "Smooth animations"
-                },
-                if russian {
-                    "Отключите для экономии ресурсов на слабых устройствах."
-                } else {
-                    "Disable for maximum speed on low-end devices."
-                },
+                &crate::i18n::tr("settings.smooth_animations"),
+                &crate::i18n::tr("settings.smooth_animations_desc"),
                 |row| {
                     let toggle = settings_toggle_switch(row, state.settings.animations_enabled);
                     if toggle.clicked() {
@@ -592,16 +481,8 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
 
             setting_row(
                 ui,
-                if russian {
-                    "Цвет акцента"
-                } else {
-                    "Accent color"
-                },
-                if russian {
-                    "Выберите пресет или свой оттенок."
-                } else {
-                    "Pick a preset swatch or a custom color."
-                },
+                &crate::i18n::tr("settings.accent_color"),
+                &crate::i18n::tr("settings.accent_color_desc"),
                 |row| {
                     let [r, g, b] = state.settings.accent_color;
                     let mut color = egui::Color32::from_rgb(r, g, b);
@@ -615,7 +496,8 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                         let selected = state.settings.accent_color == *rgb;
                         let (rect, response) =
                             row.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                        row.painter().circle_filled(rect.center(), 10.0, swatch_color);
+                        row.painter()
+                            .circle_filled(rect.center(), 10.0, swatch_color);
                         if selected {
                             row.painter().circle_stroke(
                                 rect.center(),
@@ -629,7 +511,10 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                                 egui::Stroke::new(1.5, swatch_color.gamma_multiply(0.8)),
                             );
                         }
-                        if response.on_hover_text(*name).clicked() {
+                        if response
+                            .on_hover_text(crate::i18n::tr(accent_preset_tooltip(*name)))
+                            .clicked()
+                        {
                             state.settings.accent_color = *rgb;
                             theme::set_accent_rgb(*rgb);
                         }
@@ -642,27 +527,15 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
     // 2. Custom background image (blur & dimming)
     section(
         ui,
-        if russian {
-            "Фоновая картинка"
-        } else {
-            "Background image"
-        },
-        if russian {
-            "Установите своё изображение с настройкой блюра и затемнения."
-        } else {
-            "Choose a custom wallpaper with adjustable blur and dimming."
-        },
+        &crate::i18n::tr("settings.background_image"),
+        &crate::i18n::tr("settings.background_image_desc"),
         |ui| {
             let current_bg = state.settings.background_image_path.trim().to_owned();
             if current_bg.is_empty() {
                 ui.label(
-                    egui::RichText::new(if russian {
-                        "Фон не выбран (используется стандартная тёмная тема)."
-                    } else {
-                        "No background selected (using default dark theme)."
-                    })
-                    .weak()
-                    .size(12.0),
+                    egui::RichText::new(crate::i18n::tr("settings.background_empty"))
+                        .weak()
+                        .size(12.0),
                 );
             } else {
                 path_chip(ui, &current_bg);
@@ -670,21 +543,20 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
             ui.add_space(6.0);
             ui.horizontal(|row| {
                 if row
-                    .add(theme::primary(if russian {
-                        "Выбрать изображение…"
-                    } else {
-                        "Choose image…"
-                    }))
+                    .add(theme::primary(&crate::i18n::tr("settings.choose_image")))
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                        .add_filter(
+                            crate::i18n::tr("settings.image_filter"),
+                            &["png", "jpg", "jpeg", "webp"],
+                        )
                         .pick_file()
                 {
                     state.settings.background_image_path = path.display().to_string();
                 }
                 if !current_bg.is_empty()
                     && row
-                        .button(if russian { "Убрать фон" } else { "Clear" })
+                        .button(crate::i18n::tr("settings.clear_background"))
                         .clicked()
                 {
                     state.settings.background_image_path.clear();
@@ -692,8 +564,8 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
             });
 
             let background_path = state.settings.background_image_path.trim().to_owned();
-            let has_background = !background_path.is_empty()
-                && std::path::Path::new(&background_path).is_file();
+            let has_background =
+                !background_path.is_empty() && std::path::Path::new(&background_path).is_file();
             if has_background {
                 ui.add_space(10.0);
                 ui.separator();
@@ -703,18 +575,16 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                 state.settings.background_blur = state.settings.background_blur.clamp(0.0, 24.0);
                 ui.horizontal(|row| {
                     row.label(
-                        egui::RichText::new(if russian {
-                            "Размытие (блюр)"
-                        } else {
-                            "Blur"
-                        })
-                        .strong(),
+                        egui::RichText::new(crate::i18n::tr("settings.background_blur")).strong(),
                     );
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
                         row.label(
-                            egui::RichText::new(format!("{:.0} px", state.settings.background_blur))
-                                .strong()
-                                .color(theme::accent()),
+                            egui::RichText::new(format!(
+                                "{:.0} px",
+                                state.settings.background_blur
+                            ))
+                            .strong()
+                            .color(theme::accent()),
                         );
                     });
                 });
@@ -734,12 +604,7 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
                 let mut dim_pct = state.settings.background_dim * 100.0;
                 ui.horizontal(|row| {
                     row.label(
-                        egui::RichText::new(if russian {
-                            "Затемнение"
-                        } else {
-                            "Dimming"
-                        })
-                        .strong(),
+                        egui::RichText::new(crate::i18n::tr("settings.background_dim")).strong(),
                     );
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
                         row.label(
@@ -757,33 +622,18 @@ fn draw_appearance_tab(ui: &mut egui::Ui, state: &mut State, russian: bool) {
     );
 }
 
-fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian: bool) {
+fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core) {
     // 1. Performance & Downloads
     section(
         ui,
-        if russian {
-            "Производительность и загрузки"
-        } else {
-            "Performance & Downloads"
-        },
-        if russian {
-            "Выделение ОЗУ по умолчанию и число параллельных загрузок."
-        } else {
-            "Default RAM allocation and parallel download concurrency."
-        },
+        &crate::i18n::tr("settings.performance_downloads"),
+        &crate::i18n::tr("settings.performance_downloads_desc"),
         |ui| {
             let max_memory = crate::screens::editor::max_instance_memory_mb();
             state.settings.default_memory_mb =
                 state.settings.default_memory_mb.clamp(1024, max_memory);
             ui.horizontal(|row| {
-                row.label(
-                    egui::RichText::new(if russian {
-                        "ОЗУ по умолчанию"
-                    } else {
-                        "Default RAM"
-                    })
-                    .strong(),
-                );
+                row.label(egui::RichText::new(crate::i18n::tr("settings.default_ram")).strong());
                 row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
                     row.label(
                         egui::RichText::new(format!(
@@ -798,11 +648,10 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             });
             draw_visible_memory_slider(ui, &mut state.settings.default_memory_mb, max_memory);
             ui.label(
-                egui::RichText::new(if russian {
-                    format!("Максимум: {max_memory} MB · 2 GB оставлено системе")
-                } else {
-                    format!("Maximum: {max_memory} MB · 2 GB reserved for the system")
-                })
+                egui::RichText::new(
+                    crate::i18n::tr("settings.default_ram_max_hint")
+                        .replace("{max}", &max_memory.to_string()),
+                )
                 .weak()
                 .size(11.5),
             );
@@ -814,20 +663,14 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             state.settings.concurrency = state.settings.concurrency.clamp(4, 64);
             ui.horizontal(|row| {
                 row.label(
-                    egui::RichText::new(if russian {
-                        "Параллельные загрузки"
-                    } else {
-                        "Parallel downloads"
-                    })
-                    .strong(),
+                    egui::RichText::new(crate::i18n::tr("settings.parallel_downloads")).strong(),
                 );
                 row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
                     row.label(
-                        egui::RichText::new(if russian {
-                            format!("{} потоков", state.settings.concurrency)
-                        } else {
-                            format!("{} files", state.settings.concurrency)
-                        })
+                        egui::RichText::new(
+                            crate::i18n::tr("settings.parallel_downloads_value")
+                                .replace("{count}", &state.settings.concurrency.to_string()),
+                        )
                         .strong()
                         .color(theme::accent()),
                     );
@@ -835,13 +678,9 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             });
             draw_visible_concurrency_slider(ui, &mut state.settings.concurrency);
             ui.label(
-                egui::RichText::new(if russian {
-                    "Количество файлов, скачиваемых одновременно (4–64)."
-                } else {
-                    "Number of files downloaded simultaneously (4–64)."
-                })
-                .weak()
-                .size(11.5),
+                egui::RichText::new(crate::i18n::tr("settings.parallel_downloads_desc"))
+                    .weak()
+                    .size(11.5),
             );
         },
     );
@@ -850,31 +689,19 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
     section(
         ui,
         "Java",
-        if russian {
-            "Выбор установленной Java, загрузка кастомного рантайма, GC и раннера (по умолчанию для новых инстанций)."
-        } else {
-            "Select Java, download custom runtimes, GC and wrapper (defaults for new instances)."
-        },
+        &crate::i18n::tr("settings.java_section_desc"),
         |ui| {
             let system_javas = crate::screens::editor::detected_java();
             let managed_javas = core.installed_java_runtimes();
 
             ui.label(
-                egui::RichText::new(if russian {
-                    "Java по умолчанию"
-                } else {
-                    "Default Java"
-                })
-                .strong()
-                .size(13.5),
+                egui::RichText::new(crate::i18n::tr("settings.default_java"))
+                    .strong()
+                    .size(13.5),
             );
             ui.add_space(2.0);
             let selected_label = if state.settings.default_java_path.trim().is_empty() {
-                if russian {
-                    "Автоматически (управляется Blaze)".to_owned()
-                } else {
-                    "Automatic (Blaze managed)".to_owned()
-                }
+                crate::i18n::tr("settings.java_automatic")
             } else if let Some((comp, _)) = managed_javas
                 .iter()
                 .find(|(_, p)| p.display().to_string() == state.settings.default_java_path)
@@ -892,11 +719,7 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                     if menu
                         .selectable_label(
                             state.settings.default_java_path.trim().is_empty(),
-                            if russian {
-                                "Автоматически (управляется Blaze)"
-                            } else {
-                                "Automatic (Blaze managed)"
-                            },
+                            crate::i18n::tr("settings.java_automatic"),
                         )
                         .clicked()
                     {
@@ -905,13 +728,9 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                     if !managed_javas.is_empty() {
                         menu.separator();
                         menu.label(
-                            egui::RichText::new(if russian {
-                                "Скачанные рантаймы"
-                            } else {
-                                "Downloaded runtimes"
-                            })
-                            .weak()
-                            .small(),
+                            egui::RichText::new(crate::i18n::tr("settings.downloaded_runtimes"))
+                                .weak()
+                                .small(),
                         );
                         for (component, path) in &managed_javas {
                             let path_str = path.display().to_string();
@@ -931,18 +750,15 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                     if !system_javas.is_empty() {
                         menu.separator();
                         menu.label(
-                            egui::RichText::new(if russian {
-                                "Системная Java"
-                            } else {
-                                "System Java"
-                            })
-                            .weak()
-                            .small(),
+                            egui::RichText::new(crate::i18n::tr("settings.system_java"))
+                                .weak()
+                                .small(),
                         );
                         for path in system_javas {
                             let path_str = path.display().to_string();
                             let selected = state.settings.default_java_path == path_str;
-                            if ui::selectable_truncated(menu, selected, path_str.clone()).clicked() {
+                            if ui::selectable_truncated(menu, selected, path_str.clone()).clicked()
+                            {
                                 state.settings.default_java_path = path_str;
                             }
                         }
@@ -954,24 +770,16 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             ui.add_space(10.0);
 
             ui.label(
-                egui::RichText::new(if russian {
-                    "Скачать кастомную Java"
-                } else {
-                    "Download custom Java"
-                })
-                .strong()
-                .size(13.5),
+                egui::RichText::new(crate::i18n::tr("settings.download_custom_java"))
+                    .strong()
+                    .size(13.5),
             );
             ui.add_space(6.0);
 
             setting_row(
                 ui,
-                if russian { "Версия Java" } else { "Java version" },
-                if russian {
-                    "Выберите мажорную версию рантайма."
-                } else {
-                    "Choose the major runtime version."
-                },
+                &crate::i18n::tr("settings.java_version"),
+                &crate::i18n::tr("settings.java_version_desc"),
                 |row| {
                     egui::ComboBox::from_id_salt("launcher-java-version")
                         .selected_text(format!("Java {}", state.settings.java_version))
@@ -992,12 +800,8 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
 
             setting_row(
                 ui,
-                if russian { "Сборщик Java" } else { "Java distribution" },
-                if russian {
-                    "Поставщик сборок (Temurin, Zulu, Liberica, Mojang)."
-                } else {
-                    "Runtime vendor (Temurin, Zulu, Liberica, Mojang)."
-                },
+                &crate::i18n::tr("settings.java_distribution"),
+                &crate::i18n::tr("settings.java_distribution_desc"),
                 |row| {
                     let dist_label = match state.settings.java_distribution.as_str() {
                         "temurin" => "Adoptium Temurin",
@@ -1056,12 +860,8 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
 
             setting_row(
                 ui,
-                if russian { "Виртуальная машина" } else { "Virtual Machine" },
-                if russian {
-                    "OpenJ9 доступен для Temurin, GraalVM — для GraalVM CE (Java 17/21/25)."
-                } else {
-                    "OpenJ9 is available with Temurin, GraalVM with GraalVM CE (Java 17/21/25)."
-                },
+                &crate::i18n::tr("settings.java_vm"),
+                &crate::i18n::tr("settings.java_vm_desc"),
                 |row| {
                     let vm_label = match state.settings.java_vm.as_str() {
                         "openj9" => "OpenJ9",
@@ -1116,37 +916,25 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             );
             setting_row(
                 ui,
-                if russian {
-                    "Сборщик мусора (GC)"
-                } else {
-                    "Garbage Collector (GC)"
-                },
-                if russian {
-                    "По умолчанию для всех новых инстанций (с проверкой Java)."
-                } else {
-                    "Default for new instances (checked against Java version)."
-                },
+                &crate::i18n::tr("settings.gc"),
+                &crate::i18n::tr("settings.gc_desc"),
                 |row| {
                     let selected_gc_label = stl_core::GC_OPTIONS
                         .iter()
                         .find(|(id, _, _)| *id == state.settings.default_gc)
-                        .map(|(_, en, ru)| if russian { *ru } else { *en })
-                        .unwrap_or(if russian {
-                            "Автоматически (по умолчанию)"
-                        } else {
-                            "Automatic (JVM default)"
-                        });
+                        .map(|(id, _, _)| crate::i18n::tr(gc_option_key(id)))
+                        .unwrap_or_else(|| crate::i18n::tr("settings.gc_auto"));
                     egui::ComboBox::from_id_salt("launcher-default-gc")
                         .selected_text(selected_gc_label)
                         .width(230.0)
                         .show_ui(row, |menu| {
-                            for (id, en, ru) in stl_core::GC_OPTIONS {
+                            for (id, _, _) in stl_core::GC_OPTIONS {
                                 let compat = stl_core::check_gc_compatibility(
                                     id,
                                     effective_java_ver,
                                     &state.settings.java_vm,
                                 );
-                                let label = if russian { *ru } else { *en };
+                                let label = crate::i18n::tr(gc_option_key(id));
                                 if let Err(reason) = compat {
                                     menu.add_enabled_ui(false, |m| {
                                         let _ = m
@@ -1166,11 +954,12 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             );
             if let Err(reason) = current_gc_check {
                 ui.label(
-                    egui::RichText::new(if russian {
-                        format!("⚠ Несовместимо с Java {effective_java_ver} ({}): {reason}", state.settings.java_vm)
-                    } else {
-                        format!("⚠ Incompatible with Java {effective_java_ver} ({}): {reason}", state.settings.java_vm)
-                    })
+                    egui::RichText::new(
+                        crate::i18n::tr("settings.gc_incompatible")
+                            .replace("{java}", &effective_java_ver.to_string())
+                            .replace("{vm}", &state.settings.java_vm)
+                            .replace("{reason}", &reason.to_string()),
+                    )
                     .color(theme::WARNING)
                     .size(11.5),
                 );
@@ -1178,37 +967,28 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
 
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(if russian {
-                    "Раннер (Wrapper) по умолчанию"
-                } else {
-                    "Default wrapper / runner"
-                })
-                .strong()
-                .size(13.0),
+                egui::RichText::new(crate::i18n::tr("settings.default_wrapper"))
+                    .strong()
+                    .size(13.0),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut state.settings.default_wrapper_command).align(egui::Align2::LEFT_CENTER)
-                    .hint_text("gamemoderun / mangohud / prime-run")
+                egui::TextEdit::singleline(&mut state.settings.default_wrapper_command)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .hint_text(crate::i18n::tr("settings.wrapper_hint"))
                     .desired_width(f32::INFINITY),
             );
             ui.label(
-                egui::RichText::new(if russian {
-                    "Команда перед запуском Java (применяется по умолчанию ко всем новым инстанциям)."
-                } else {
-                    "Command prepended before Java (inherited by instances without an override)."
-                })
-                .weak()
-                .size(11.0),
+                egui::RichText::new(crate::i18n::tr("settings.wrapper_desc"))
+                    .weak()
+                    .size(11.0),
             );
 
             ui.add_space(8.0);
             ui.horizontal(|row| {
                 if row
-                    .add(theme::primary(if russian {
-                        "Скачать и выбрать"
-                    } else {
-                        "Download & select"
-                    }))
+                    .add(theme::primary(&crate::i18n::tr(
+                        "settings.download_and_select",
+                    )))
                     .clicked()
                 {
                     core.send(Command::InstallCustomJava {
@@ -1218,11 +998,10 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                     });
                 }
                 row.label(
-                    egui::RichText::new(if russian {
-                        format!("Установлено Blaze: {}", managed_javas.len())
-                    } else {
-                        format!("Blaze runtimes: {}", managed_javas.len())
-                    })
+                    egui::RichText::new(
+                        crate::i18n::tr("settings.blaze_runtimes_count")
+                            .replace("{count}", &managed_javas.len().to_string()),
+                    )
                     .weak()
                     .size(12.0),
                 );
@@ -1270,11 +1049,9 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                                                 .corner_radius(egui::CornerRadius::same(12))
                                                 .min_size(egui::vec2(26.0, 26.0)),
                                             )
-                                            .on_hover_text(if russian {
-                                                "Удалить этот рантайм Java"
-                                            } else {
-                                                "Delete this Java runtime"
-                                            })
+                                            .on_hover_text(crate::i18n::tr(
+                                                "settings.delete_java_runtime",
+                                            ))
                                             .clicked()
                                         {
                                             delete_component = Some(component.clone());
@@ -1294,16 +1071,17 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
                             {
                                 state.settings.default_java_path.clear();
                             }
-                            state.push_notice(crate::state::Notice::info(if russian {
-                                format!("Удалена Java: {}", stl_core::format_java_runtime_name(&comp))
-                            } else {
-                                format!("Removed Java: {}", stl_core::format_java_runtime_name(&comp))
-                            }));
+                            state.push_notice(crate::state::Notice::info(
+                                crate::i18n::tr("settings.java_removed")
+                                    .replace("{name}", &stl_core::format_java_runtime_name(&comp)),
+                            ));
                         }
                         Err(err) => {
-                            state.push_notice(crate::state::Notice::error(format!(
-                                "Failed to remove Java: {err:#}"
-                            )));
+                            let error = format!("{err:#}");
+                            state.push_notice(crate::state::Notice::error(
+                                crate::i18n::tr("settings.java_remove_failed")
+                                    .replace("{error}", &error),
+                            ));
                         }
                     }
                 }
@@ -1316,12 +1094,8 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
     // 3. Storage
     section(
         ui,
-        if russian { "Хранилище" } else { "Storage" },
-        if russian {
-            "Расположение всех инстанций."
-        } else {
-            "Location of all Minecraft instances."
-        },
+        &crate::i18n::tr("settings.storage"),
+        &crate::i18n::tr("settings.storage_desc"),
         |ui| {
             let current_path = if state.settings.instances_directory.trim().is_empty() {
                 core.instances_directory().display().to_string()
@@ -1331,36 +1105,49 @@ fn draw_launcher_tab(ui: &mut egui::Ui, state: &mut State, core: &Core, russian:
             path_chip(ui, &current_path);
             ui.add_space(4.0);
             ui.horizontal(|row| {
-                if row
-                    .button(if russian { "Обзор…" } else { "Browse…" })
-                    .clicked()
+                if row.button(crate::i18n::tr("settings.browse")).clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_folder()
                 {
                     state.settings.instances_directory = path.display().to_string();
                 }
-                if row
-                    .button(if russian {
-                        "Открыть папку"
-                    } else {
-                        "Open folder"
-                    })
-                    .clicked()
-                {
+                if row.button(crate::i18n::tr("home.open_folder")).clicked() {
                     let target = std::path::PathBuf::from(&current_path);
                     crate::screens::instances::open_instance_folder(&target);
                 }
             });
             ui.label(
-                egui::RichText::new(if russian {
-                    "При смене папки существующие инстанции безопасно копируются."
-                } else {
-                    "Existing instances are safely copied when changing the folder."
-                })
-                .weak()
-                .size(11.5),
+                egui::RichText::new(crate::i18n::tr("settings.storage_note"))
+                    .weak()
+                    .size(11.5),
             );
         },
     );
+}
+
+fn accent_preset_tooltip(name: &str) -> &'static str {
+    match name {
+        "Blaze Orange" => "settings.accent_blaze_orange",
+        "Blaze Gold" => "settings.accent_blaze_gold",
+        "Emerald" => "settings.accent_emerald",
+        "Sky" => "settings.accent_sky",
+        "Violet" => "settings.accent_violet",
+        "Rose" => "settings.accent_rose",
+        _ => "settings.accent_blaze_orange",
+    }
+}
+
+fn gc_option_key(id: &str) -> &'static str {
+    match id {
+        "auto" => "settings.gc_auto",
+        "g1gc" => "settings.gc_g1gc",
+        "zgc" => "settings.gc_zgc",
+        "zgc_gen" => "settings.gc_zgc_gen",
+        "shenandoah" => "settings.gc_shenandoah",
+        "parallel" => "settings.gc_parallel",
+        "serial" => "settings.gc_serial",
+        "cms" => "settings.gc_cms",
+        _ => "settings.gc_auto",
+    }
 }
 
 fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -1371,7 +1158,10 @@ fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     };
     ui.add(
         theme::tonal(
-            egui::RichText::new(label).color(text_color).strong().size(13.0),
+            egui::RichText::new(label)
+                .color(text_color)
+                .strong()
+                .size(13.0),
             active,
             theme::SURFACE,
             theme::accent(),
@@ -1421,8 +1211,16 @@ fn github_button(ui: &mut egui::Ui) -> egui::Response {
         egui::pos2(head.x + 3.3, head.y - 5.2),
         egui::pos2(head.x + 1.0, head.y - 3.4),
     ];
-    painter.add(egui::Shape::convex_polygon(left_ear, bg, egui::Stroke::NONE));
-    painter.add(egui::Shape::convex_polygon(right_ear, bg, egui::Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(
+        left_ear,
+        bg,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        right_ear,
+        bg,
+        egui::Stroke::NONE,
+    ));
     // Shoulders/body cutout
     painter.rect_filled(
         egui::Rect::from_center_size(
@@ -1436,7 +1234,7 @@ fn github_button(ui: &mut egui::Ui) -> egui::Response {
     painter.text(
         egui::pos2(rect.left() + 33.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        "GitHub",
+        crate::i18n::tr("settings.github"),
         egui::FontId::proportional(12.5),
         fg,
     );
@@ -1475,7 +1273,10 @@ fn segmented_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respons
     };
     ui.add(
         theme::tonal(
-            egui::RichText::new(label).color(text_color).strong().size(12.5),
+            egui::RichText::new(label)
+                .color(text_color)
+                .strong()
+                .size(12.5),
             active,
             theme::BG,
             theme::accent(),
@@ -1513,7 +1314,8 @@ fn settings_toggle_switch(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     } else {
         fill
     };
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(12), fill);
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(12), fill);
     let knob_x = rect.left() + 12.0 + (rect.width() - 24.0) * t;
     ui.painter().circle_filled(
         egui::pos2(knob_x, rect.center().y),

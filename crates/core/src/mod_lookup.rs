@@ -6,6 +6,7 @@
 //! Mod and shaderpack types use distinct provider filters and cache namespaces.
 //! If no exact match can be established, the caller keeps its local file data.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::instance::InstanceFile;
 use crate::layout::Layout;
-use stl_fetch::{HttpClient, read_json, write_json, write_atomic};
+use stl_fetch::{HttpClient, read_json_async, write_atomic, write_atomic_async, write_json_async};
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 const CURSEFORGE_API: &str = "https://api.stserver.ru/v1";
@@ -77,13 +78,16 @@ pub(crate) async fn resolve_installed_project(
     // hash must never accidentally reuse metadata from another catalog type.
     let cache_root = layout.meta().join(profile.cache_directory);
     let cache_file = cache_root.join(format!("{}.json", sha1.to_ascii_lowercase()));
-    if let Ok(cached) = read_json::<CachedLookup>(&cache_file) {
+    if let Ok(cached) = read_json_async::<CachedLookup>(&cache_file).await {
         let ttl = if cached.matched.is_some() {
             CACHE_TTL_SECONDS
         } else {
             MISS_CACHE_TTL_SECONDS
         };
-        let has_project_id = cached.matched.as_ref().is_none_or(|matched| matched.project_id.is_some());
+        let has_project_id = cached
+            .matched
+            .as_ref()
+            .is_none_or(|matched| matched.project_id.is_some());
         if has_project_id && now_unix().saturating_sub(cached.checked_at) < ttl {
             return materialize_cached_match(&cache_root, sha1, cached.matched);
         }
@@ -92,7 +96,14 @@ pub(crate) async fn resolve_installed_project(
     let local_names = local_search_names(file);
     let mut lookup_failed = false;
 
-    let mut matched = match modrinth_by_hash(client.inner(), sha1, profile.modrinth_type, profile.modrinth_path).await {
+    let mut matched = match modrinth_by_hash(
+        client.inner(),
+        sha1,
+        profile.modrinth_type,
+        profile.modrinth_path,
+    )
+    .await
+    {
         Ok(value) => value,
         Err(_) => {
             lookup_failed = true;
@@ -100,7 +111,14 @@ pub(crate) async fn resolve_installed_project(
         }
     };
     if matched.is_none() {
-        match modrinth_by_name(client.inner(), &local_names, profile.modrinth_type, profile.modrinth_path).await {
+        match modrinth_by_name(
+            client.inner(),
+            &local_names,
+            profile.modrinth_type,
+            profile.modrinth_path,
+        )
+        .await
+        {
             Ok(value) => matched = value,
             Err(_) => lookup_failed = true,
         }
@@ -111,7 +129,9 @@ pub(crate) async fn resolve_installed_project(
             jar_path,
             profile.curseforge_class_id,
             profile.curseforge_path,
-        ).await {
+        )
+        .await
+        {
             Ok(value) => matched = value,
             Err(_) => lookup_failed = true,
         }
@@ -122,7 +142,9 @@ pub(crate) async fn resolve_installed_project(
             &local_names,
             profile.curseforge_class_id,
             profile.curseforge_path,
-        ).await {
+        )
+        .await
+        {
             Ok(value) => matched = value,
             Err(_) => lookup_failed = true,
         }
@@ -137,7 +159,7 @@ pub(crate) async fn resolve_installed_project(
         checked_at: now_unix(),
         matched: matched.clone(),
     };
-    let _ = write_json(&cache_file, &cached);
+    let _ = write_json_async(&cache_file, &cached).await;
 
     materialize_cached_match(&cache_root, sha1, matched)
 }
@@ -176,7 +198,10 @@ fn local_search_names(file: &InstanceFile) -> Vec<String> {
     if let Some(mod_id) = file.mod_id.as_deref() {
         candidates.push(mod_id.to_owned());
     }
-    if let Some(stem) = Path::new(&file.filename).file_stem().and_then(|stem| stem.to_str()) {
+    if let Some(stem) = Path::new(&file.filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+    {
         candidates.push(stem.to_owned());
         if file.category == "shaderpacks" {
             let versionless = strip_shaderpack_version_suffix(stem);
@@ -186,14 +211,15 @@ fn local_search_names(file: &InstanceFile) -> Vec<String> {
         }
     }
 
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(candidates.len());
+    let mut seen = HashSet::with_capacity(candidates.len());
     for candidate in candidates {
         let candidate = candidate.trim();
         if candidate.is_empty() {
             continue;
         }
         let normalized = normalize_name(candidate);
-        if normalized.len() < 3 || names.iter().any(|name: &String| normalize_name(name) == normalized) {
+        if normalized.len() < 3 || !seen.insert(normalized) {
             continue;
         }
         names.push(candidate.to_owned());
@@ -212,36 +238,45 @@ fn strip_shaderpack_version_suffix(value: &str) -> String {
             .chars()
             .next()
             .is_some_and(|character| matches!(character, 'v' | 'V' | 'r' | 'R'));
-        let suffix = raw_suffix
-            .trim_start_matches(|character| matches!(character, 'v' | 'V' | 'r' | 'R'));
+        let suffix =
+            raw_suffix.trim_start_matches(|character| matches!(character, 'v' | 'V' | 'r' | 'R'));
         let has_digit = suffix.chars().any(|character| character.is_ascii_digit());
         let version_like = !suffix.is_empty()
             && (suffix.contains('.') || has_version_marker)
-            && suffix
-                .chars()
-                .all(|character| character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'x' | 'X'));
+            && suffix.chars().all(|character| {
+                character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'x' | 'X')
+            });
         if has_digit && version_like {
             candidate_cut = Some(index);
         }
     }
     candidate_cut
-        .map(|index| value[..index]
-            .trim_end_matches(|character| matches!(character, '-' | '_' | ' '))
-            .to_owned())
+        .map(|index| {
+            value[..index]
+                .trim_end_matches(|character| matches!(character, '-' | '_' | ' '))
+                .to_owned()
+        })
         .filter(|candidate| !candidate.is_empty())
         .unwrap_or_else(|| value.to_owned())
 }
 
 fn normalize_name(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() {
+            out.push(character.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
-fn exact_name_match(candidate: &Value, names: &[String], title_keys: &[&str], slug_keys: &[&str]) -> bool {
-    let mut candidates = Vec::new();
+fn exact_name_match(
+    candidate: &Value,
+    names: &[String],
+    title_keys: &[&str],
+    slug_keys: &[&str],
+) -> bool {
+    let mut candidates = Vec::with_capacity(title_keys.len() + slug_keys.len());
     for key in title_keys.iter().chain(slug_keys.iter()) {
         if let Some(value) = candidate.get(*key).and_then(Value::as_str) {
             candidates.push(normalize_name(value));
@@ -344,8 +379,9 @@ async fn modrinth_project_author(client: &Client, project_id: &str) -> Option<St
     let members = response.json::<Value>().await.ok()?;
     let members = members.as_array()?;
     let lead = members.iter().find(|member| {
-        string(member, &["role"])
-            .is_some_and(|role| matches!(role.to_ascii_lowercase().as_str(), "project lead" | "owner"))
+        string(member, &["role"]).is_some_and(|role| {
+            matches!(role.to_ascii_lowercase().as_str(), "project lead" | "owner")
+        })
     });
     lead.or_else(|| members.first())
         .and_then(|member| member.get("user"))
@@ -364,11 +400,14 @@ async fn modrinth_by_name(
             .query(&[
                 ("query", query.as_str()),
                 ("limit", "10"),
-                ("facets", if expected_project_type == "shader" {
-                    "[[\"project_type:shader\"]]"
-                } else {
-                    "[[\"project_type:mod\"]]"
-                }),
+                (
+                    "facets",
+                    if expected_project_type == "shader" {
+                        "[[\"project_type:shader\"]]"
+                    } else {
+                        "[[\"project_type:mod\"]]"
+                    },
+                ),
             ])
             .send()
             .await?;
@@ -423,7 +462,10 @@ async fn curseforge_by_fingerprint(
         return Ok(None);
     }
     if !response.status().is_success() {
-        anyhow::bail!("CurseForge fingerprint lookup returned HTTP {}", response.status());
+        anyhow::bail!(
+            "CurseForge fingerprint lookup returned HTTP {}",
+            response.status()
+        );
     }
     let payload: Value = response.json().await?;
     let exact = payload
@@ -480,9 +522,10 @@ async fn curseforge_by_name(
         else {
             continue;
         };
-        let Some(project) = results.iter().find(|project| {
-            exact_name_match(project, names, &["name"], &["slug"])
-        }) else {
+        let Some(project) = results
+            .iter()
+            .find(|project| exact_name_match(project, names, &["name"], &["slug"]))
+        else {
             continue;
         };
         let Some(mod_id) = string(project, &["id"]) else {
@@ -493,7 +536,9 @@ async fn curseforge_by_name(
         // that do not expose the detail route for a particular project.
         match curseforge_project(client, &mod_id, None, expected_class_id, project_path).await {
             Ok(Some(details)) => return Ok(Some(details)),
-            Ok(None) | Err(_) => return curseforge_project_from_search(project, &mod_id, project_path),
+            Ok(None) | Err(_) => {
+                return curseforge_project_from_search(project, &mod_id, project_path);
+            }
         }
     }
     Ok(None)
@@ -515,7 +560,9 @@ async fn curseforge_project(
     }
     let payload: Value = response.json().await?;
     let project = payload.get("data").unwrap_or(&payload);
-    if project.get("classId").and_then(Value::as_u64)
+    if project
+        .get("classId")
+        .and_then(Value::as_u64)
         .is_some_and(|class_id| class_id != expected_class_id as u64)
     {
         return Ok(None);
@@ -529,13 +576,13 @@ async fn curseforge_project(
         .and_then(Value::as_array)
         .and_then(|authors| authors.first())
         .and_then(|author| string(author, &["name", "username"]));
-    let icon_url = project
-        .get("logo")
-        .and_then(|logo| string(logo, &["url"]));
+    let icon_url = project.get("logo").and_then(|logo| string(logo, &["url"]));
     let slug = string(project, &["slug"]);
     let project_url = string(project.get("links").unwrap_or(project), &["websiteUrl"])
         .filter(|url| is_curseforge_project_url(url))
-        .or_else(|| slug.map(|slug| format!("https://www.curseforge.com/minecraft/{project_path}/{slug}")))
+        .or_else(|| {
+            slug.map(|slug| format!("https://www.curseforge.com/minecraft/{project_path}/{slug}"))
+        })
         .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/{project_path}/{mod_id}"));
 
     Ok(Some(CachedModMatch {
@@ -567,7 +614,9 @@ fn curseforge_project_from_search(
     let slug = string(project, &["slug"]);
     let project_url = string(project.get("links").unwrap_or(project), &["websiteUrl"])
         .filter(|url| is_curseforge_project_url(url))
-        .or_else(|| slug.map(|slug| format!("https://www.curseforge.com/minecraft/{project_path}/{slug}")))
+        .or_else(|| {
+            slug.map(|slug| format!("https://www.curseforge.com/minecraft/{project_path}/{slug}"))
+        })
         .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/{project_path}/{mod_id}"));
     Ok(Some(CachedModMatch {
         name,
@@ -589,7 +638,9 @@ fn materialize_cached_match(
         return Ok(None);
     };
     let icon_path = matched.icon_url.as_ref().and_then(|_| {
-        let path = cache_root.join("icons").join(format!("{}.png", sha1.to_ascii_lowercase()));
+        let path = cache_root
+            .join("icons")
+            .join(format!("{}.png", sha1.to_ascii_lowercase()));
         path.is_file().then_some(path)
     });
     Ok(Some(InstalledModMetadata {
@@ -602,6 +653,83 @@ fn materialize_cached_match(
         project_id: matched.project_id,
         icon_url: matched.icon_url,
     }))
+}
+
+pub(crate) async fn extract_horizon_mod_icon(
+    layout: &Layout,
+    category: &str,
+    sha1: &str,
+    hmod_path: &Path,
+) -> Result<Option<PathBuf>> {
+    if sha1.len() != 40 || !sha1.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid installed mod SHA-1");
+    }
+    let Some(profile) = lookup_profile(category) else {
+        anyhow::bail!("unsupported installed project category");
+    };
+    let path = layout
+        .meta()
+        .join(profile.cache_directory)
+        .join("icons")
+        .join(format!("{}.png", sha1.to_ascii_lowercase()));
+    if path.is_file() {
+        return Ok(Some(path));
+    }
+    let source = hmod_path.to_path_buf();
+    let target = path.clone();
+    let extracted = tokio::task::spawn_blocking(move || -> Result<bool> {
+        use std::io::Read as _;
+        let file =
+            File::open(&source).with_context(|| format!("cannot open {}", source.display()))?;
+        let mut archive = zip::ZipArchive::new(file).context("not a ZIP .hmod archive")?;
+        let mut icon_bytes = None;
+        for candidate in ["icon.png", "pack.png", "icon.jpg", "icon.webp"] {
+            let Ok(mut entry) = archive.by_name(candidate) else {
+                continue;
+            };
+            if entry.size() > MAX_ICON_BYTES {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(entry.size().min(MAX_ICON_BYTES) as usize);
+            (&mut entry)
+                .take(MAX_ICON_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok();
+            if bytes.is_empty() || bytes.len() as u64 > MAX_ICON_BYTES {
+                continue;
+            }
+            icon_bytes = Some(bytes);
+            break;
+        }
+        let Some(bytes) = icon_bytes else {
+            return Ok(false);
+        };
+        let preview = process_icon_bytes(&bytes)?;
+        write_atomic(&target, &preview)?;
+        Ok(true)
+    })
+    .await
+    .context("Horizon icon extraction worker failed")??;
+    Ok(extracted.then_some(path))
+}
+
+fn process_icon_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let decoded = image::load_from_memory(bytes)
+        .context("could not decode project icon")?
+        .to_rgba8();
+    let side = decoded.width().min(decoded.height());
+    if side == 0 {
+        anyhow::bail!("project icon has zero dimensions");
+    }
+    let x = (decoded.width() - side) / 2;
+    let y = (decoded.height() - side) / 2;
+    let square = image::imageops::crop_imm(&decoded, x, y, side, side).to_image();
+    let preview = image::imageops::resize(&square, 96, 96, image::imageops::FilterType::Triangle);
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(preview)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .context("could not encode project icon preview")?;
+    Ok(encoded.into_inner())
 }
 
 pub(crate) async fn download_installed_project_icon(
@@ -641,18 +769,20 @@ async fn download_project_icon(client: &Client, icon_url: &str, path: &Path) -> 
             | "media.forgecdn.net"
             | "mediafilez.forgecdn.net"
             | "mediafiles.forgecdn.net"
+            | "horizon-rust.github.io"
     );
-    if !allowed || parsed.path().to_ascii_lowercase().ends_with(".svg") {
+    if !allowed || has_svg_extension(parsed.path()) {
         anyhow::bail!("project icon host is not trusted");
     }
     let mut response = client.get(parsed).send().await?.error_for_status()?;
     if !is_allowed_icon_url(response.url()) {
         anyhow::bail!("project icon redirected to an untrusted host");
     }
-    if response.content_length().is_some_and(|length| length > MAX_ICON_BYTES) {
+    let content_length = response.content_length();
+    if content_length.is_some_and(|length| length > MAX_ICON_BYTES) {
         anyhow::bail!("project icon is too large");
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(content_length.unwrap_or(0).min(MAX_ICON_BYTES) as usize);
     while let Some(chunk) = response.chunk().await? {
         if bytes.len().saturating_add(chunk.len()) as u64 > MAX_ICON_BYTES {
             anyhow::bail!("project icon is too large");
@@ -662,33 +792,16 @@ async fn download_project_icon(client: &Client, icon_url: &str, path: &Path) -> 
     if bytes.is_empty() {
         anyhow::bail!("project icon has an invalid size");
     }
-    let preview_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-        let decoded = image::load_from_memory(&bytes)
-            .context("could not decode project icon")?
-            .to_rgba8();
-        let side = decoded.width().min(decoded.height());
-        if side == 0 {
-            anyhow::bail!("project icon has zero dimensions");
-        }
-        let x = (decoded.width() - side) / 2;
-        let y = (decoded.height() - side) / 2;
-        let square = image::imageops::crop_imm(&decoded, x, y, side, side).to_image();
-        let preview = image::imageops::resize(
-            &square,
-            96,
-            96,
-            image::imageops::FilterType::Triangle,
-        );
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(preview)
-            .write_to(&mut encoded, image::ImageFormat::Png)
-            .context("could not encode project icon preview")?;
-        Ok(encoded.into_inner())
-    })
-    .await
-    .context("project icon preview worker failed")??;
-    write_atomic(path, &preview_bytes)?;
+    let preview_bytes = tokio::task::spawn_blocking(move || process_icon_bytes(&bytes))
+        .await
+        .context("project icon preview worker failed")??;
+    write_atomic_async(path, preview_bytes).await?;
     Ok(())
+}
+
+fn has_svg_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
 }
 
 fn is_allowed_icon_url(url: &Url) -> bool {
@@ -701,29 +814,38 @@ fn is_allowed_icon_url(url: &Url) -> bool {
                     | "media.forgecdn.net"
                     | "mediafilez.forgecdn.net"
                     | "mediafiles.forgecdn.net"
+                    | "horizon-rust.github.io"
             )
         )
-        && !url.path().to_ascii_lowercase().ends_with(".svg")
+        && !has_svg_extension(url.path())
 }
 
 fn is_curseforge_project_url(value: &str) -> bool {
     Url::parse(value).is_ok_and(|url| {
         url.scheme() == "https"
-            && matches!(url.host_str(), Some("curseforge.com" | "www.curseforge.com"))
+            && matches!(
+                url.host_str(),
+                Some("curseforge.com" | "www.curseforge.com")
+            )
     })
 }
 
 fn string(value: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
         let value = value.get(*key)?;
-        value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
             .or_else(|| value.as_u64().map(|number| number.to_string()))
             .or_else(|| value.as_i64().map(|number| number.to_string()))
     })
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 /// CurseForge's file fingerprint is MurmurHash2 (seed 1) over file bytes with
@@ -736,7 +858,9 @@ fn curseforge_fingerprint(path: &Path) -> io::Result<u32> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let count = first.read(&mut buffer)?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         for byte in &buffer[..count] {
             if !is_curseforge_whitespace(*byte) {
                 length = length.saturating_add(1);
@@ -750,9 +874,13 @@ fn curseforge_fingerprint(path: &Path) -> io::Result<u32> {
     let mut second = BufReader::new(File::open(path)?);
     loop {
         let count = second.read(&mut buffer)?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         for byte in &buffer[..count] {
-            if is_curseforge_whitespace(*byte) { continue; }
+            if is_curseforge_whitespace(*byte) {
+                continue;
+            }
             block[used] = *byte;
             used += 1;
             if used == 4 {
@@ -797,10 +925,39 @@ fn is_curseforge_whitespace(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        curseforge_fingerprint, exact_name_match, is_curseforge_whitespace,
-        lookup_profile, normalize_name, strip_shaderpack_version_suffix,
+        curseforge_fingerprint, exact_name_match, extract_horizon_mod_icon,
+        is_curseforge_whitespace, lookup_profile, normalize_name, strip_shaderpack_version_suffix,
     };
+    use crate::layout::Layout;
     use serde_json::json;
+    use std::io::Write as _;
+
+    #[tokio::test]
+    async fn extracts_horizon_mod_icon_from_hmod_archive() {
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        let hmod = tmp.path().join("zoom.hmod");
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 200, 120, 255]));
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let file = std::fs::File::create(&hmod).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("icon.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+        zip.finish().unwrap();
+
+        let layout = Layout::new(tmp.path().join("data"));
+        let sha1 = "a".repeat(40);
+        let icon = extract_horizon_mod_icon(&layout, "mods", &sha1, &hmod)
+            .await
+            .expect("extract icon")
+            .expect("icon present");
+        assert!(icon.is_file());
+        let decoded = image::open(&icon).expect("valid PNG icon");
+        assert_eq!((decoded.width(), decoded.height()), (96, 96));
+    }
 
     #[test]
     fn normalizes_project_names_without_spaces_or_punctuation() {
@@ -811,8 +968,18 @@ mod tests {
     #[test]
     fn exact_matching_does_not_accept_similar_but_different_projects() {
         let candidate = json!({ "title": "Sodium Extra", "slug": "sodium-extra" });
-        assert!(!exact_name_match(&candidate, &["Sodium".into()], &["title"], &["slug"]));
-        assert!(exact_name_match(&candidate, &["Sodium Extra".into()], &["title"], &["slug"]));
+        assert!(!exact_name_match(
+            &candidate,
+            &["Sodium".into()],
+            &["title"],
+            &["slug"]
+        ));
+        assert!(exact_name_match(
+            &candidate,
+            &["Sodium Extra".into()],
+            &["title"],
+            &["slug"]
+        ));
     }
 
     #[test]
@@ -867,5 +1034,4 @@ mod tests {
             "Sildurs Vibrant Shaders".to_owned(),
         );
     }
-
 }
